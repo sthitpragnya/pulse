@@ -222,6 +222,10 @@ later ruling changed an earlier one, only the current rule is written here.
 - **R88 (Pipeline).** Days on Home, in digests and on the metric page are days in the metric's zone, and a value that has not
   settled is marked `early figure` everywhere. Changing a metric's zone rebuilds its daily totals from the raw values
   that are kept.
+- **R90 (Pipeline).** An alert keeps the condition it fired on (`op`, `threshold`, `stale_minutes`, copied to `alerts`), and
+  its messages, Home and the metric page say it: `MRR is $600, below $1,000`.
+- **R91 (all).** `src/metrics/query.ts` has `summarizeMany`, one query for many metrics and periods, with exactly the values
+  of `summarize`. Pipeline adds it.
 - **R74 (Connectors).** A connector is told the metric's zone: `window.timeZone`, for `fetch` and for the preview, whose
   request takes an optional `timeZone`. A date or time without an offset is read in that zone. A whole number is read as
   Unix time, in seconds or milliseconds. A day or week metric on a connector that cannot tell its own zone needs a
