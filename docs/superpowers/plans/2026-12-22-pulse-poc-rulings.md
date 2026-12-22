@@ -224,6 +224,7 @@ later ruling changed an earlier one, only the current rule is written here.
   of a day or week metric starts with the last full period.
 - **R76 (Connectors).** Work on a reply never blocks the server: linear in its size, with a limit on path steps and on
   values, and a readable reason past a limit.
+- **R85 (Connectors).** A generic connection holds at most 10 secrets, together at most 32 KB.
 - **R77 (Connectors).** Changing a metric to day or week sets `for_minutes` to 0 on people's personal rules, in the same
   transaction and without telling the admin that any exist. Default rules in the request are still refused (R57).
 - **R64 (Ask).** The number guard exempts no metric name. A name that holds a digit, a number word or a percent sign, such
