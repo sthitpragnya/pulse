@@ -202,6 +202,10 @@ later ruling changed an earlier one, only the current rule is written here.
 - **R68 (Pipeline, Task 16).** The worker starts the fetch tick without waiting for it, so a hanging tool never delays
   alerts, digests or other fetches; on shutdown it waits for running fetches to end. A failing source waits longer after
   each failure, counted from when the fetch ended.
+- **R73 (Pipeline).** For a day or week metric every fetch window starts at the usual point or at now minus two periods,
+  the settle time and one day, whichever is earlier, so the last settled period is always read again. This may pass the
+  7-day cap. A `for_minutes` run ends at a silence longer than 3 times the cadence or 3 times the usual spacing of the
+  metric's recent points, whichever is longer.
 - **R64 (Ask).** The number guard exempts no metric name. A name that holds a digit, a number word or a percent sign, such
   as `p95 latency`, reaches a reply only through a reference that the server fills in. This replaces the plan's rule that
   visible names are removed before the check.
