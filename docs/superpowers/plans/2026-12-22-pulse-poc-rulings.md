@@ -188,6 +188,11 @@ later ruling changed an earlier one, only the current rule is written here.
 - **R57 (Connectors, Pipeline).** `FetchSource` throws `SourceError` (`src/contracts/connector.ts`) when the reason may be
   shown. Pipeline stores that `reason` in `last_error`; for any other error it stores `Fetch failed` and logs the error.
   The route that creates or edits a rule refuses `for_minutes` on day and week metrics.
+- **R64 (Ask).** The number guard exempts no metric name. A name that holds a digit, a number word or a percent sign, such
+  as `p95 latency`, reaches a reply only through a reference that the server fills in. This replaces the plan's rule that
+  visible names are removed before the check.
+- **R65 (Ask).** A call to the model is never retried automatically. A call that fails or times out is booked against the
+  monthly limit at its highest possible cost, since the provider may still bill it.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
 - **R56 (Task 17).** `docker-compose.yml` runs Postgres with `fsync=off`, for local development only. Production never uses
   that file for its database.
