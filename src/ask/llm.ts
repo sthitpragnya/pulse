@@ -72,7 +72,7 @@ function azure(ai: NonNullable<Env['ai']>, timeout: number): Llm {
       } catch (error) {
         // Not passed on: a provider's message can quote the prompt.
         const status = error instanceof APIError ? error.status : undefined;
-        throw new Error(`the AI provider call failed${status ? ` with status ${status}` : ''}`);
+        throw Object.assign(new Error(`the AI provider call failed${status ? ` with status ${status}` : ''}`), { status });
       }
       const message = response.choices?.[0]?.message;
       const usage = response.usage;

@@ -7,7 +7,7 @@ import { log } from '../lib/log.ts';
 import { formatValue } from '../metrics/format.ts';
 import { comparisonPeriod, type PeriodName, periodTimeZone, resolvePeriod } from '../metrics/periods.ts';
 import { compare, findMetrics, getMetric, type MetricSummary, summarize } from '../metrics/query.ts';
-import { parseExact } from './exact.ts';
+import { parseExact, PERIODS } from './exact.ts';
 import { renderReply } from './guard.ts';
 import { createInterpret, type Interpretation } from './interpret.ts';
 import { CapReached, metered, ModelFailed, startQuestion } from './limits.ts';
@@ -18,12 +18,19 @@ const MAX_QUESTION = 500;
 const MAX_STEPS = 5;
 const MAX_CALLS_PER_STEP = 5;
 const MAX_OPTIONS = 5;
+const MAX_IN_FLIGHT = 3; // per person, so one person cannot hold the database pool
+const DEADLINE_MS = 60_000;
 
 const TRY = 'Try: signups last-week';
 const refused = (text: string): AskReply => ({ kind: 'refused', text });
 const AI_OFF = `AI is off. ${TRY}`;
 // The same for a hidden metric, an invented one and one that was just taken away.
 const NOT_FOUND = `I could not find a metric for that. ${TRY}`;
+const UNSUPPORTED = `I can only answer for these periods: ${PERIODS.map((p) => p.replaceAll('-', ' ')).join(', ')}.`;
+const BUSY = 'I am still answering your earlier questions. Try again in a moment.';
+
+/** A name or typed text as an exact command compares them. */
+const plain = (s: string) => s.trim().split(/\s+/).join(' ').toLowerCase();
 
 const SYSTEM =
   'You answer a question about business metrics in a sentence or two of plain text, using the tools. The user ' +
@@ -31,11 +38,35 @@ const SYSTEM =
   'Never write a number, percentage, date or period yourself, and no number words. Tool results give a reference ' +
   'beside each value, period and metric name (ref, nameRef): write it as {{v7}}, with the ref’s own id, and it is ' +
   'filled in for you. Always use the references for names, numbers and periods. Put words between two references. ' +
-  'Put no sign, currency or unit next to a reference.';
+  'Put no sign, currency or unit next to a reference. Name the metric and the period asked for by their ' +
+  'references, and cite at least one value or draw a chart.';
 
 type Query = Extract<Interpretation, { kind: 'query' }>;
 /** A reply about to be sent: the metrics it is about, and what to log. */
 type Outcome = { reply: AskReply; ids: string[]; interpretation?: unknown; fallback?: boolean };
+type Tools = ReturnType<typeof createTools>;
+
+/** The last chart drawn of exactly what was asked about. */
+const chartFor = (tools: Tools, query: Query) =>
+  tools.charts.findLast((chart) => {
+    const of = tools.chartsOf.get(chart)!;
+    return of.period === query.period && of.ids.every((id) => query.metricIds.includes(id));
+  });
+
+/**
+ * The metrics a draft says it is about, or null when it may not be sent (R78): it must name the metric and the period
+ * asked for, and give a value or a chart. Every value needs its own metric and period beside it.
+ */
+function about(draft: string, tools: Tools, query: Query): string[] | null {
+  const cited = new Set([...draft.matchAll(/\{\{(v\d+)\}\}/g)].map((m) => m[1]!));
+  const values = [...cited].flatMap((id) => tools.claims.get(id) ?? []);
+  if (!values.every((v) => v.period === query.period && v.needs.every((id) => cited.has(id)))) return null;
+  if (![...cited].some((id) => tools.periodRefs.get(id) === query.period)) return null;
+  const named = [...tools.nameRefs].filter(([, ref]) => cited.has(ref)).map(([metric]) => metric);
+  if (!named.some((id) => query.metricIds.includes(id))) return null;
+  return values.length || chartFor(tools, query) ? named : null;
+}
+
 
 /** jsonb refuses NUL and half a surrogate pair, both of which a model can write. */
 const storable = (s: string) => s.replaceAll('\0', '').toWellFormed();
@@ -48,10 +79,15 @@ const json = (value: unknown) =>
         : v,
   );
 
-export function createAsk(deps: AppDeps, llm: Llm | null = createLlm(deps.env.ai)): Ask {
+export function createAsk(
+  deps: AppDeps,
+  llm: Llm | null = createLlm(deps.env.ai),
+  { deadlineMs = DEADLINE_MS } = {},
+): Ask {
   const { db } = deps;
+  const inFlight = new Map<string, number>();
 
-  return async (input) => {
+  const answer: Ask = async (input) => {
     const { personId, question, metricId } = input;
     const read = <T>(fn: (tx: Tx) => Promise<T>) => db.asPerson(personId, fn);
     const [person] = await read((tx) =>
@@ -68,7 +104,10 @@ export function createAsk(deps: AppDeps, llm: Llm | null = createLlm(deps.env.ai
     if (!rowId) return refused('That is a lot of questions for one hour. Try again a little later.');
 
     const now = new Date();
-    const tools = createTools(read, { timeZone: person.timeZone, now });
+    const deadline = now.getTime() + deadlineMs;
+    const shared = new Set<string>(); // names that more than one visible metric has
+    const label = (m: MetricSummary) => (shared.has(plain(m.name)) ? `${m.name} (${m.slug})` : m.name);
+    const tools = createTools(read, { timeZone: person.timeZone, now, label });
     const toolCalls: { name: string; input: unknown }[] = [];
 
     /** The server's own words: names and values straight from the data. */
@@ -85,8 +124,9 @@ export function createAsk(deps: AppDeps, llm: Llm | null = createLlm(deps.env.ai
       });
       // What the model read before this answer replaced its draft counts too (R9).
       const ids = [...new Set([...used, ...tools.ids])];
+      const chart = chartFor(tools, query);
       const reply: AskReply = lines.length
-        ? { kind: 'answer', text: lines.join('\n'), metricIds: ids }
+        ? { kind: 'answer', text: lines.join('\n'), metricIds: used, ...(chart && { chart }) }
         : refused(NOT_FOUND);
       return { reply, ids, interpretation: query, fallback };
     }
@@ -95,7 +135,7 @@ export function createAsk(deps: AppDeps, llm: Llm | null = createLlm(deps.env.ai
       const zone = periodTimeZone(metric, person!.timeZone);
       const current = resolvePeriod(name, zone, now);
       const show = (v: number | null) => (v === null ? 'no data' : formatValue(v, metric.unit));
-      const head = `${metric.name}, ${current.label}: `;
+      const head = `${label(metric)}, ${current.label}: `;
       if (!comparison) return head + show((await summarize(tx, metric.id, current))!.value);
       const earlier = comparisonPeriod(current, name, comparison, zone);
       const { a, b, deltaPct } = (await compare(tx, metric.id, current, earlier))!;
@@ -114,11 +154,14 @@ export function createAsk(deps: AppDeps, llm: Llm | null = createLlm(deps.env.ai
       for (let step = 0; step <= MAX_STEPS; step++) {
         const out = await model.call({ system: SYSTEM, messages, tools: tools.defs });
         if (!out.toolCalls.length) {
-          const rendered = renderReply(storable(out.text).trim(), tools.refs, tools.names);
-          if (!rendered.ok || !rendered.text) break;
-          // Everything the model was shown counts: its reply may name any of it (R9).
+          const draft = storable(out.text).trim();
+          const rendered = renderReply(draft, tools.refs, tools.names);
+          const metricIds = about(draft, tools, query);
+          if (!rendered.ok || !metricIds) break;
+          // For the log, everything the model was shown counts: its reply may name any of it (R9).
           const ids = [...new Set([...query.metricIds, ...tools.ids])];
-          const reply: AskReply = { kind: 'answer', text: rendered.text, metricIds: ids };
+          const chart = chartFor(tools, query);
+          const reply: AskReply = { kind: 'answer', text: rendered.text, metricIds, ...(chart && { chart }) };
           return { reply, ids, interpretation: query };
         }
         if (step === MAX_STEPS) break;
@@ -135,56 +178,103 @@ export function createAsk(deps: AppDeps, llm: Llm | null = createLlm(deps.env.ai
       return template(query, true);
     }
 
+    /** Several metrics fit: ask which. The labels tell equal names apart. */
+    function which(metrics: MetricSummary[], interpretation: Interpretation): Outcome {
+      const options = metrics.map((m) => ({ metricId: m.id, label: label(m) }));
+      const reply: AskReply = { kind: 'clarify', text: 'Which one do you mean?', options };
+      return { reply, ids: metrics.map((m) => m.id), interpretation };
+    }
+
+    /** Before each call: is AI still on, and is there time left? */
+    function watched(model: Llm): Llm {
+      return {
+        async call(request) {
+          const [settings] = await db.asOrg(person!.org, (tx) =>
+            tx.query<{ on: boolean }>('SELECT ai_enabled AS "on" FROM app_settings'),
+          );
+          if (!settings!.on) throw new ModelFailed('ai_turned_off');
+          const left = deadline - Date.now();
+          if (left <= 0) throw new ModelFailed('ai_deadline');
+          let timer: NodeJS.Timeout | undefined;
+          const late = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new ModelFailed('ai_deadline')), left);
+          });
+          // An abandoned call still corrects its booking if it returns.
+          return Promise.race([model.call(request), late]).finally(() => clearTimeout(timer));
+        },
+      };
+    }
+
     async function decide(): Promise<Outcome> {
-      const visible = (await read((tx) => findMetrics(tx, ''))).filter((m) => !metricId || m.id === metricId);
-      const [settings] = await db.asOrg(person!.org, (tx) =>
-        tx.query<{ on: boolean }>('SELECT ai_enabled AS "on" FROM app_settings'),
-      );
+      const all = await read((tx) => findMetrics(tx, ''));
+      const seenNames = new Set<string>();
+      for (const m of all) {
+        const name = plain(m.name);
+        if (seenNames.has(name)) shared.add(name);
+        seenNames.add(name);
+      }
 
       // An exact command never reaches the model (R71). It is one only if it names a metric the person can see:
       // "how did signups do today" also ends in a period.
       const command = parseExact(question);
-      const wanted = command?.metricText.toLowerCase();
-      const named =
-        visible.find((m) => m.slug.toLowerCase() === wanted) ?? visible.find((m) => m.name.toLowerCase() === wanted);
-      if (command && named) {
+      if (command) {
+        const wanted = plain(command.metricText);
+        const bySlug = all.filter((m) => m.slug.toLowerCase() === wanted);
+        let named = bySlug.length ? bySlug : all.filter((m) => plain(m.name) === wanted);
+        if (named.some((m) => m.id === metricId)) named = named.filter((m) => m.id === metricId); // chosen
         const { period, comparison } = command;
-        return template({ kind: 'query', metricIds: [named.id], period, ...(comparison && { comparison }) }, false);
+        const asked = { period, ...(comparison && { comparison }) };
+        if (named.length > 1) {
+          const some = named.slice(0, MAX_OPTIONS);
+          return which(some, { kind: 'clarify', metricIds: some.map((m) => m.id), ...asked });
+        }
+        if (named[0]) return template({ kind: 'query', metricIds: [named[0].id], ...asked }, false);
       }
 
+      const visible = all.filter((m) => !metricId || m.id === metricId);
+      const [settings] = await db.asOrg(person!.org, (tx) =>
+        tx.query<{ on: boolean }>('SELECT ai_enabled AS "on" FROM app_settings'),
+      );
       if (!llm || !settings!.on) return { reply: refused(AI_OFF), ids: [] };
       if (!visible.length) return { reply: refused(NOT_FOUND), ids: [] };
 
-      const model = metered(llm, db, person!.org, rowId!, deps.env.ai);
+      const model = watched(metered(llm, db, person!.org, rowId!, deps.env.ai));
       let interpretation: Interpretation | undefined;
       try {
         ({ result: interpretation } = await createInterpret(model)(question, visible));
         if (interpretation.kind === 'unrelated') {
           return { reply: refused('I can only answer questions about your metrics.'), ids: [], interpretation };
         }
+        if (interpretation.kind === 'unsupported') return { reply: refused(UNSUPPORTED), ids: [], interpretation };
         const seen = new Map(visible.map((m) => [m.id, m]));
-        const ids = [...new Set(interpretation.metricIds)].filter((id) => seen.has(id)).slice(0, MAX_OPTIONS);
+        // A chosen metric is the one asked about, whatever the interpreter names.
+        const ids = metricId
+          ? [metricId]
+          : [...new Set(interpretation.metricIds)].filter((id) => seen.has(id)).slice(0, MAX_OPTIONS);
         if (!ids.length) return { reply: refused(NOT_FOUND), ids, interpretation };
         if (interpretation.kind === 'clarify' && ids.length > 1) {
-          const options = ids.map((id) => ({ metricId: id, label: seen.get(id)!.name }));
-          return { reply: { kind: 'clarify', text: 'Which one do you mean?', options }, ids, interpretation };
+          return which(ids.map((id) => seen.get(id)!), { ...interpretation, metricIds: ids });
         }
-        const query: Query =
-          interpretation.kind === 'query'
-            ? { ...interpretation, metricIds: ids }
-            : { kind: 'query', metricIds: ids, period: 'last-7d' };
+        const query: Query = {
+          ...interpretation,
+          kind: 'query',
+          metricIds: ids,
+          period: interpretation.period ?? 'last-7d',
+        };
         interpretation = query;
         return await converse(model, query, visible);
       } catch (error) {
+        const understood = interpretation?.kind === 'query' ? interpretation : null;
         if (error instanceof CapReached) {
           // Over the limit half way: what was understood can still be answered without the model.
-          if (interpretation?.kind === 'query') return template(interpretation, true);
-          return { reply: refused(`This month’s AI budget is used up. ${TRY}`), ids: [], interpretation };
+          if (understood) return template(understood, true);
+          const why = error.spent ? 'This month’s AI budget is used up.' : 'I cannot take this question right now.';
+          return { reply: refused(`${why} ${TRY}`), ids: [], interpretation };
         }
         if (!(error instanceof ModelFailed)) throw error;
         // A fixed code only: a provider's message can quote the prompt.
-        log.error('ask model call failed', { code: 'ai_call_failed' });
-        return { reply: refused(AI_OFF), ids: [], interpretation };
+        log.error('ask model call failed', { code: error.message });
+        return understood ? template(understood, true) : { reply: refused(AI_OFF), ids: [], interpretation };
       }
     }
 
@@ -196,7 +286,6 @@ export function createAsk(deps: AppDeps, llm: Llm | null = createLlm(deps.env.ai
         return false;
       });
       if (lost) reply = refused(NOT_FOUND);
-      else if (reply.kind === 'answer' && tools.charts.length) reply.chart = tools.charts.at(-1)!;
     }
     await db.asOrg(person.org, (tx) =>
       tx.query(
@@ -213,5 +302,19 @@ export function createAsk(deps: AppDeps, llm: Llm | null = createLlm(deps.env.ai
       ),
     );
     return reply;
+  };
+
+  return async (input) => {
+    const { personId } = input;
+    const running = inFlight.get(personId) ?? 0;
+    if (running >= MAX_IN_FLIGHT) return refused(BUSY); // no database call
+    inFlight.set(personId, running + 1);
+    try {
+      return await answer(input);
+    } finally {
+      const left = inFlight.get(personId)! - 1;
+      if (left) inFlight.set(personId, left);
+      else inFlight.delete(personId);
+    }
   };
 }

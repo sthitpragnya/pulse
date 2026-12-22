@@ -58,27 +58,45 @@ function stamp(ts: Date, timeZone: string, day: boolean): string {
 
 export function createTools(
   run: <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>,
-  ctx: { timeZone: string; now: Date }, // the person's zone
+  // The person's zone, and how a metric is called when its name alone would not tell it from another.
+  ctx: { timeZone: string; now: Date; label?: (metric: MetricSummary) => string },
 ) {
   const refs: Ref[] = [];
   const charts: ChartSpec[] = [];
   const names: string[] = [];
   const ids = new Set<string>(); // every metric shown to the model
-  const nameRefs = new Map<string, string>();
+  // What each reference stands for, so a draft can be held to naming what its values are about (R78).
+  const nameRefs = new Map<string, string>(); // metric id → ref id
+  const periodRefs = new Map<string, PeriodName>(); // ref ids naming the period asked for
+  const claims = new Map<string, { period: PeriodName; needs: string[] }>(); // value ref ids
+  const chartsOf = new Map<ChartSpec, { period: PeriodName; ids: string[] }>();
+  const label = ctx.label ?? ((m: MetricSummary) => m.name);
 
   const ref = (display: string) => {
     const id = `v${refs.length + 1}`;
     refs.push({ id, display });
     return { ref: id, value: display };
   };
-  const value = (v: number | null, unit: string) => (v === null ? null : ref(formatValue(v, unit)));
+  const periodRef = (display: string, period: PeriodName) => {
+    const out = ref(display);
+    periodRefs.set(out.ref, period);
+    return out;
+  };
+  /** A value, with the period asked for and the other references that must be cited beside it. */
+  const value = (v: number | null, unit: string, period: PeriodName, ...needs: string[]) => {
+    if (v === null) return null;
+    const out = ref(formatValue(v, unit));
+    claims.set(out.ref, { period, needs });
+    return out;
+  };
 
   /** What the model is told about a metric. A name holding a number can be written only by its reference (R64). */
-  function named({ id, name }: MetricSummary) {
+  function named(metric: MetricSummary) {
+    const { id, name } = metric;
     if (!names.includes(name)) names.push(name);
     ids.add(id);
-    let nameRef = nameRefs.get(name);
-    if (!nameRef) nameRefs.set(name, (nameRef = ref(name).ref));
+    let nameRef = nameRefs.get(id);
+    if (!nameRef) nameRefs.set(id, (nameRef = ref(label(metric)).ref));
     return { id, name, nameRef };
   }
 
@@ -110,11 +128,16 @@ export function createTools(
     async get_series(tx, input) {
       const metric = await getMetric(tx, input.metricId);
       if (!metric) return NOT_FOUND;
-      const { label, points } = await series(tx, metric, input.period, input.granularity);
+      const line = await series(tx, metric, input.period, input.granularity);
+      const about = named(metric);
+      const period = periodRef(line.label, input.period);
       return {
-        metric: named(metric),
-        period: ref(label),
-        points: points.map((p) => ({ time: ref(p.x), value: ref(formatValue(p.y, metric.unit)) })),
+        metric: about,
+        period,
+        points: line.points.map((p) => ({
+          time: ref(p.x),
+          value: value(p.y, metric.unit, input.period, about.nameRef, period.ref),
+        })),
       };
     },
 
@@ -125,13 +148,18 @@ export function createTools(
       const earlier = comparisonPeriod(current, input.period, input.comparison, zone);
       const result = await compare(tx, metric.id, current, earlier);
       if (!result) return NOT_FOUND;
+      const about = named(metric);
+      const period = periodRef(current.label, input.period);
+      const comparedWith = ref(earlier.label);
+      const of = (v: number | null, unit: string, when = period) =>
+        value(v, unit, input.period, about.nameRef, when.ref);
       return {
-        metric: named(metric),
-        period: ref(current.label),
-        value: value(result.a, metric.unit),
-        comparedWith: ref(earlier.label),
-        comparedValue: value(result.b, metric.unit),
-        change: value(result.deltaPct === null ? null : result.deltaPct / 100, 'percent'),
+        metric: about,
+        period,
+        value: of(result.a, metric.unit),
+        comparedWith,
+        comparedValue: of(result.b, metric.unit, comparedWith),
+        change: of(result.deltaPct === null ? null : result.deltaPct / 100, 'percent'),
       };
     },
 
@@ -140,18 +168,17 @@ export function createTools(
       if (!metric) return NOT_FOUND;
       const { current } = resolve(metric, input.period);
       const s = await stats(tx, metric.id, current);
-      const head = { metric: named(metric), period: ref(current.label) };
-      if (!s) return { ...head, noData: true };
+      const about = named(metric);
+      const period = periodRef(current.label, input.period);
+      if (!s) return { metric: about, period, noData: true };
+      const of = (v: number, unit = metric.unit) => value(v, unit, input.period, about.nameRef, period.ref);
       return {
-        ...head,
-        min: value(s.min, metric.unit),
-        max: value(s.max, metric.unit),
-        average: value(s.avg, metric.unit),
-        distribution: s.buckets.map((b) => ({
-          from: value(b.from, metric.unit),
-          to: value(b.to, metric.unit),
-          count: value(b.count, 'count'),
-        })),
+        metric: about,
+        period,
+        min: of(s.min),
+        max: of(s.max),
+        average: of(s.avg),
+        distribution: s.buckets.map((b) => ({ from: of(b.from), to: of(b.to), count: of(b.count, 'count') })),
       };
     },
 
@@ -189,16 +216,23 @@ export function createTools(
           // One bucket means every value was the same.
           points = buckets.map((b, i) => ({ x: b.from === b.to ? edges[i]! : `${edges[i]} – ${edges[i + 1]}`, y: b.count }));
         }
-        drawn.push({ label: metric.name, points });
+        drawn.push({ label: label(metric), points });
       }
       // The names are cut, never the period and zone after them.
       const zone = zones.size === 1 ? [...zones][0]! : 'several time zones';
       const suffix = `, ${name.replaceAll('-', ' ')} (${zone})`;
-      const joined = metrics.map((m) => m.name).join(', ');
+      const joined = metrics.map(label).join(', ');
       const room = MAX_TITLE - suffix.length;
       const title = (joined.length > room ? `${joined.slice(0, room - 1)}…` : joined) + suffix;
-      charts.push({ kind, title, unit: kind === 'histogram' ? 'count' : unit, series: drawn });
-      return { drawn: kind, metrics: metrics.map(named), hasData: drawn.some((s) => s.points.length > 0) };
+      const chart: ChartSpec = { kind, title, unit: kind === 'histogram' ? 'count' : unit, series: drawn };
+      charts.push(chart);
+      chartsOf.set(chart, { period: name, ids: metrics.map((m) => m.id) });
+      return {
+        drawn: kind,
+        metrics: metrics.map(named),
+        period: periodRef(name.replaceAll('-', ' '), name),
+        hasData: drawn.some((s) => s.points.length > 0),
+      };
     },
   };
 
@@ -215,5 +249,5 @@ export function createTools(
     }
   }
 
-  return { defs: DEFS, execute, refs, charts, names, ids };
+  return { defs: DEFS, execute, refs, charts, names, ids, nameRefs, periodRefs, claims, chartsOf };
 }

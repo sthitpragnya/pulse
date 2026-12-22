@@ -14,15 +14,16 @@ afterAll(() => t?.drop());
 describe('an answer', () => {
   it('fills the references in and writes one log row', async () => {
     const w = await world(t);
-    const model = w.ask({ interpret: query(w.p.signups), answer: compares(w.p.signups, 'Signups were {{ref}}.') });
+    const model = w.ask({ interpret: query(w.p.signups), answer: compares(w.p.signups) });
     const reply = await model.say(w.p.junior, 'how did signups do?');
-    expect(reply).toEqual({ kind: 'answer', text: 'Signups were 40.', metricIds: [w.p.signups] });
+    const text = `${w.name('signups')} in the last week was 40.`;
+    expect(reply).toEqual({ kind: 'answer', text, metricIds: [w.p.signups] });
     const row = await w.row();
     expect(row).toMatchObject({
       person_id: w.p.junior,
       surface: 'web',
       question: 'how did signups do?',
-      reply: 'Signups were 40.',
+      reply: text,
       metric_ids: [w.p.signups],
       fallback_used: false,
     });
@@ -214,7 +215,8 @@ describe('POST /api/ask', () => {
     const model = w.ask({ interpret: query(w.p.latency, w.p.signups), answer: compares(w.p.signups) });
     const { app } = testApp({ as: signedIn(w, w.p.junior), ask: model.run });
     const res = await post(app, { question: 'how is it doing?', metricId: w.p.signups });
-    expect(await res.json()).toEqual({ kind: 'answer', text: 'It was 40.', metricIds: [w.p.signups] });
+    const text = `${w.name('signups')} in the last week was 40.`;
+    expect(await res.json()).toEqual({ kind: 'answer', text, metricIds: [w.p.signups] });
   });
 
   it('refuses a bad body and a caller who is not signed in', async () => {

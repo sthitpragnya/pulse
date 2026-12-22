@@ -33,11 +33,12 @@ describe('questions per hour', () => {
 
   it('lets exactly 30 of 31 simultaneous questions through', async () => {
     const w = await world(t);
-    const model = ordinary(w);
-    const replies = await Promise.all(Array.from({ length: 31 }, () => model.say(w.p.junior, 'signups?')));
+    // One instance each, as separate processes would be: an instance alone takes three at once.
+    const models = Array.from({ length: 31 }, () => ordinary(w));
+    const replies = await Promise.all(models.map((model) => model.say(w.p.junior, 'signups?')));
     expect(replies.filter((r) => r.kind === 'answer')).toHaveLength(30);
     expect(replies.filter((r) => r.kind === 'refused')).toHaveLength(1);
-    expect(model.forced()).toHaveLength(30);
+    expect(models.flatMap((model) => model.forced())).toHaveLength(30);
   });
 
   it('counts a question whose process died before it finished', async () => {

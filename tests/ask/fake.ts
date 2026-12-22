@@ -67,13 +67,16 @@ export function fakeLlm({ interpret = { kind: 'unrelated' }, answer = () => 'Don
   };
 }
 
-/** The ordinary model: compares one metric over last week, then writes its value by reference. */
+/** The ordinary model: compares one metric over last week, then writes name, period and value by reference. */
 export const compares =
-  (metricId: string, text = 'It was {{ref}}.') =>
+  (metricId: string, text = '{{name}} in the {{period}} was {{ref}}.') =>
   (call: Call, n: number): Step =>
     n === 0
       ? [{ name: 'compare', input: { metricId, period: 'last-week', comparison: 'previous' } }]
-      : text.replaceAll('{{ref}}', `{{${result(call)?.value?.ref}}}`);
+      : text
+          .replaceAll('{{name}}', `{{${result(call)?.metric?.nameRef}}}`)
+          .replaceAll('{{period}}', `{{${result(call)?.period?.ref}}}`)
+          .replaceAll('{{ref}}', `{{${result(call)?.value?.ref}}}`);
 
 export const query = (...metricIds: string[]) => ({ kind: 'query', metricIds, period: 'last-week' });
 
