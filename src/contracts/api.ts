@@ -1,10 +1,11 @@
 // Every route's schemas, keyed 'METHOD /path'. `request` is the body, or the query for a GET; path parameters
 // are not part of it. Web imports this file, so it must stay free of server code.
-// Every object is closed: a field that is not listed cannot be sent out. No response carries a credential or a
-// connector config (an admin may have pasted a key into a header), and no admin route carries a stored metric
+// Every response object is closed: a field that is not listed cannot be sent out. No response carries a credential
+// (a connector config holds only references to them, see configs.ts), and no admin route carries a stored metric
 // value except the preview.
 import { z } from 'zod';
 import type { AskReply, ChartSpec } from './ask.ts';
+import { metricConfig, templateConfig } from './configs.ts';
 
 const obj = z.strictObject;
 const empty = obj({});
@@ -13,7 +14,7 @@ const time = z.iso.datetime();
 const text = z.string();
 const name = z.string().trim().min(1).max(200);
 const email = z.string().trim().toLowerCase().pipe(z.email().max(254));
-const password = z.string().min(8).max(200);
+const password = z.string().min(12).max(200); // where one is set (R23)
 const token = z.string().min(1).max(200);
 const timeZone = z.string().min(1).max(100);
 const digestTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -23,7 +24,6 @@ const rollup = z.enum(['avg', 'sum', 'last', 'max']);
 const unit = z.string().regex(/^(count|percent|ms|seconds|days|currency:[A-Z]{3})$/);
 const synonyms = z.array(z.string().trim().min(1).max(100)).max(50);
 const description = z.string().max(2000);
-const config = z.record(z.string(), z.json()); // requests only; the connector's configSchema validates it
 const credentials = z.record(z.string(), z.string().max(20_000)); // requests only
 const page = obj({ before: time.optional(), limit: z.coerce.number().int().min(1).max(200).optional() });
 const thirdParty = z.looseObject({ code: text.optional(), state: text.optional(), error: text.optional() });
@@ -105,6 +105,7 @@ const adminMetric = obj({
   lastSuccessAt: time.nullable(),
   lastError: text.nullable(),
   pausedReason: text.nullable(),
+  config: metricConfig.nullable(), // null without a source
 });
 const metricInput = obj({
   name,
@@ -118,8 +119,7 @@ const metricInput = obj({
   sourceUrl: z.url({ protocol: /^https?$/ }).nullable().optional(),
   labelIds: z.array(id).optional(),
   connectionId: id,
-  templateId: text.optional(), // its config applies underneath `config`
-  config,
+  config: metricConfig,
   cadenceSeconds: z.number().int().min(60),
 });
 
@@ -165,7 +165,7 @@ export const api = {
   // Access
   'POST /auth/signup': route(obj({ email, name, password }), empty),
   'POST /auth/verify': route(obj({ token }), empty),
-  'POST /auth/login': route(obj({ email, password: z.string().max(200) }), empty),
+  'POST /auth/login': route(obj({ email, password: z.string().min(1).max(200) }), empty),
   'POST /auth/logout': route(empty, empty),
   'POST /auth/forgot': route(obj({ email }), empty),
   'POST /auth/reset': route(obj({ token, password }), empty),
@@ -236,6 +236,7 @@ export const api = {
               rollup,
               cadenceSeconds: z.number().int(),
               settleMinutes: z.number().int(),
+              config: templateConfig,
             }),
           ),
         }),
@@ -251,14 +252,18 @@ export const api = {
   'DELETE /api/admin/connections/:id': route(empty, empty),
   'POST /api/admin/connections/:id/test': route(empty, z.discriminatedUnion('ok', [obj({ ok: z.literal(true) }), failure])),
   'POST /api/admin/preview': route(
-    obj({ connectionId: id, config, grain, rollup }),
+    obj({ connectionId: id, config: metricConfig, grain, rollup }),
     z.discriminatedUnion('ok', [
       obj({ ok: z.literal(true), points: z.array(obj({ ts: time, value: z.number() })) }),
       failure,
     ]),
   ),
   'GET /api/admin/metrics': route(empty, obj({ metrics: z.array(adminMetric) })),
-  'POST /api/admin/metrics': route(metricInput, obj({ metric: adminMetric })),
+  // Owners become Own grants; rules are the metric's default rules.
+  'POST /api/admin/metrics': route(
+    obj({ ...metricInput.shape, ownerIds: z.array(id).optional(), rules: z.array(ruleInput).optional() }),
+    obj({ metric: adminMetric }),
+  ),
   'PATCH /api/admin/metrics/:id': route(metricInput.partial(), obj({ metric: adminMetric })),
   'DELETE /api/admin/metrics/:id': route(empty, empty),
 
@@ -294,6 +299,7 @@ export const api = {
     obj({ description: description.optional(), synonyms: synonyms.optional() }),
     obj({ description, synonyms }),
   ),
+  'GET /api/metrics/:id/owner-candidates': route(empty, obj({ people: z.array(personRef) })), // level 3 only (R25)
   'PUT /api/metrics/:id/owners/:personId': route(empty, empty),
   'DELETE /api/metrics/:id/owners/:personId': route(empty, empty),
 

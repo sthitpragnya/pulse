@@ -1,0 +1,99 @@
+// Credentials and metric config of the PoC connectors (R24). Connectors and Web both import these, so no server code.
+// A config is stored and shown to admins, so it must never hold a secret itself, only {{secret:name}}.
+import { z } from 'zod';
+
+const obj = z.strictObject;
+
+const SECRET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+const SECRET_REF = /\{\{secret:[A-Za-z0-9_-]{1,64}\}\}/;
+/** A header, query parameter or JSON key called this must take its value from a secret. */
+const SENSITIVE = /auth|cookie|key|token|secret|password/i;
+
+const parse = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+
+export const ga4Credentials = obj({
+  serviceAccountJson: z.string().max(20_000).refine((text) => {
+    const key = parse(text) as { client_email?: unknown; private_key?: unknown } | null | undefined;
+    return typeof key?.client_email === 'string' && typeof key.private_key === 'string';
+  }, 'Paste the whole service-account JSON key file'),
+  propertyId: z.string().regex(/^\d{1,20}$/, 'The numeric GA4 property id'),
+});
+
+const eventName = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,39}$/);
+const dau = obj({ measure: z.literal('dau') });
+const eventCount = obj({ measure: z.literal('eventCount'), eventName });
+const eventRatio = obj({ measure: z.literal('eventRatio'), numeratorEvent: eventName, denominatorEvent: eventName });
+export const ga4Config = z.discriminatedUnion('measure', [dau, eventCount, eventRatio]);
+
+/** Named secrets, referred to from the config as {{secret:name}}. */
+export const genericCredentials = z.record(z.string().regex(SECRET_NAME), z.string().min(1).max(20_000));
+
+// shortcut: secrets are recognised by the name they are filed under, so one pasted into a URL path or under an
+// innocent name gets through. Scan values too if that happens.
+const url = z.string().max(4000).refine((text) => {
+  if (!/^https?:\/\//i.test(text) || text.includes('#') || !URL.canParse(text)) return false;
+  const u = new URL(text);
+  return !u.username && !u.password && [...u.searchParams].every(([k, v]) => !SENSITIVE.test(k) || SECRET_REF.test(v));
+}, 'An http or https address without a user, password or #; secrets as {{secret:name}}');
+
+const header = obj({
+  name: z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/),
+  value: z.string().max(4000).regex(/^[^\r\n\0]*$/),
+}).refine((h) => !SENSITIVE.test(h.name) || SECRET_REF.test(h.value), {
+  message: 'Save the key as a secret and write {{secret:name}} here',
+  path: ['value'],
+});
+
+function exposesSecret(value: unknown, sensitive: boolean): boolean {
+  if (typeof value === 'string' || typeof value === 'number') return sensitive && !SECRET_REF.test(String(value));
+  if (value === null || typeof value !== 'object') return false;
+  return Object.entries(value).some(([k, v]) => exposesSecret(v, sensitive || (!Array.isArray(value) && SENSITIVE.test(k))));
+}
+
+// Rewritten from the parsed form: a repeated key would otherwise keep its first value in the stored text.
+const body = z
+  .string()
+  .max(20_000)
+  .overwrite((text) => {
+    const json = parse(text);
+    return json === undefined ? text : JSON.stringify(json);
+  })
+  .refine((text) => {
+    const json = parse(text);
+    return json !== undefined && !exposesSecret(json, false);
+  }, 'Must be JSON, with secrets as {{secret:name}}');
+
+/** A path into the response: a.b, a[0], a[*].b */
+const path = z.string().max(500).regex(/^([^.[\]]+|\[(\d+|\*)\])(\.[^.[\]]+|\[(\d+|\*)\])*$/);
+
+export const genericConfig = obj({
+  method: z.enum(['GET', 'POST']),
+  url, // may hold {{from}} and {{to}}
+  headers: z.array(header).max(30),
+  body: body.optional(),
+  valuePath: path,
+  timestampPath: path.optional(),
+  combine: z.enum(['sum', 'average', 'last', 'count']),
+});
+
+export const metricConfig = z.union([ga4Config, genericConfig]);
+
+/** What a metric template may prefill. */
+export const templateConfig = z.union([
+  dau,
+  eventCount.partial({ eventName: true }),
+  eventRatio.partial({ numeratorEvent: true, denominatorEvent: true }),
+  genericConfig.partial(),
+]);
+
+export type Ga4Credentials = z.infer<typeof ga4Credentials>;
+export type Ga4Config = z.infer<typeof ga4Config>;
+export type GenericCredentials = z.infer<typeof genericCredentials>;
+export type GenericConfig = z.infer<typeof genericConfig>;
+export type MetricConfig = z.infer<typeof metricConfig>;

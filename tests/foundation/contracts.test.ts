@@ -153,6 +153,7 @@ const ROUTES = [
   'PATCH /api/metrics/:id/rules/:ruleId',
   'DELETE /api/metrics/:id/rules/:ruleId',
   'PATCH /api/metrics/:id',
+  'GET /api/metrics/:id/owner-candidates',
   'PUT /api/metrics/:id/owners/:personId',
   'DELETE /api/metrics/:id/owners/:personId',
   'GET /slack/install',
@@ -224,5 +225,52 @@ describe('api schemas', () => {
 
   it.each(ROUTES.filter((r) => r.includes('/api/admin/connections')))('%s has a closed response', (route) => {
     assertClosed(z.toJSONSchema(schemas[route]!.response, { io: 'output', unrepresentable: 'any' }));
+  });
+});
+
+describe('passwords (R23)', () => {
+  const accepts = (route: keyof typeof api, body: object) => api[route].request.safeParse(body).success;
+  const token = 't';
+  it.each([
+    ['POST /auth/signup', { email: 'a@b.test', name: 'A' }],
+    ['POST /auth/reset', { token }],
+    ['POST /auth/accept-invite', { token }],
+  ] as const)('%s needs 12 characters', (route, rest) => {
+    expect(accepts(route, { ...rest, password: 'x'.repeat(11) })).toBe(false);
+    expect(accepts(route, { ...rest, password: 'x'.repeat(12) })).toBe(true);
+  });
+
+  it('asks sign-in only for a non-empty one', () => {
+    expect(accepts('POST /auth/login', { email: 'a@b.test', password: 'x' })).toBe(true);
+    expect(accepts('POST /auth/login', { email: 'a@b.test', password: '' })).toBe(false);
+  });
+});
+
+it('lists owner candidates without anything but who they are (R25)', () => {
+  const { response } = api['GET /api/metrics/:id/owner-candidates'];
+  const person = { id: randomUUID(), name: null, email: 'a@b.test' };
+  expect(response.safeParse({ people: [person] }).success).toBe(true);
+  expect(response.safeParse({ people: [{ ...person, isAdmin: true }] }).success).toBe(false);
+});
+
+describe('no response can carry a credential value', () => {
+  // Every object closed and every value typed, on every route.
+  function walk(node: any, names: string[]): void {
+    expect(Object.keys(node).filter((k) => k !== '$schema' && k !== 'description')).not.toEqual([]);
+    if (node.type === 'object') expect(node.additionalProperties).toBe(false);
+    for (const [name, child] of Object.entries(node.properties ?? {})) {
+      names.push(name);
+      walk(child, names);
+    }
+    if (node.items) walk(node.items, names);
+    for (const child of [...(node.anyOf ?? []), ...(node.oneOf ?? []), ...(node.allOf ?? [])]) walk(child, names);
+  }
+
+  it.each(Object.keys(api) as (keyof typeof api)[])('%s', (route) => {
+    const names: string[] = [];
+    walk(z.toJSONSchema(api[route].response, { io: 'output' }), names);
+    // The connector catalogue describes which fields to ask for; neither of these is a value.
+    const described = route === 'GET /api/admin/connectors' ? ['credentialFields', 'secret'] : [];
+    expect(names.filter((n) => /credential|secret|token|password|api_?key/i.test(n) && !described.includes(n))).toEqual([]);
   });
 });
