@@ -1,6 +1,498 @@
-import { Hono } from 'hono';
+// Admin routes. None returns a stored credential or a stored metric value.
+import { randomUUID } from 'node:crypto';
+import { type Context, Hono } from 'hono';
+import { createMiddleware } from 'hono/factory';
+import type { z } from 'zod';
+import { ApiError, audit, NotFound, parseBody, reply, requireAdmin } from '../contracts/access.ts';
+import { api, pathId } from '../contracts/api.ts';
+import { SourceError, type Connector } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
+import type { PersonVars } from '../contracts/session.ts';
+import type { Tx } from '../lib/db.ts';
+import { canonicalTimeZone } from '../metrics/periods.ts';
+import {
+  connectorCtx,
+  connectors,
+  fetchPoints,
+  openCredentials,
+  sealCredentials,
+  secretKeys,
+  testConnection,
+  type StoredConnection,
+} from './registry.ts';
 
-export function routes(_deps: AppDeps): Hono {
-  return new Hono();
+type C = Context<{ Variables: PersonVars }>;
+type Connection = {
+  id: string;
+  kind: string;
+  name: string;
+  status: string;
+  statusReason: string | null;
+  createdAt: Date;
+  credentials: Buffer | null;
+};
+type MetricInput = z.infer<(typeof api)['PATCH /api/admin/metrics/:id']['request']>;
+type Rule = NonNullable<MetricInput['rules']>[number];
+
+const invalid = (message?: string) => new ApiError('invalid', message);
+
+const CONNECTION = `SELECT id, kind, name, status, status_reason AS "statusReason", created_at AS "createdAt",
+  credentials_encrypted AS credentials FROM connections`;
+
+/** An unknown id, a malformed one and another organization's all answer the same. */
+async function findConnection(tx: Tx, id: string, lock = false): Promise<Connection> {
+  if (!pathId.safeParse(id).success) throw new NotFound();
+  const [row] = await tx.query<Connection>(
+    lock ? `${CONNECTION} WHERE id = $1 FOR UPDATE` : `${CONNECTION} WHERE id = $1`,
+    [id],
+  );
+  if (!row) throw new NotFound();
+  return row;
+}
+
+function live(connection: Connection): Connection & StoredConnection {
+  if (!connection.credentials) throw new ApiError('conflict', 'This connection was removed');
+  return connection as Connection & StoredConnection;
+}
+
+function connectorOf(kind: string): Connector {
+  const connector = connectors.get(kind);
+  if (!connector) throw invalid('Unknown connector');
+  return connector;
+}
+
+function parsed<T>(schema: z.ZodType<T>, input: unknown, message: string): T {
+  const result = schema.safeParse(input);
+  if (!result.success) throw invalid(message);
+  return result.data;
+}
+
+function connectionView(orgId: string, c: Connection) {
+  const { credentials, ...view } = c;
+  const keys = credentials
+    ? secretKeys(connectors.get(c.kind), openCredentials(orgId, { id: c.id, credentials }))
+    : [];
+  return { ...view, fields: keys.map((key) => ({ key, masked: '••••' })) };
+}
+
+const ADMIN_METRIC = `SELECT m.id, m.slug, m.name, m.description, m.unit, m.grain, m.rollup, m.time_zone AS "timeZone",
+  m.settle_minutes AS "settleMinutes", m.synonyms, m.source_url AS "sourceUrl", m.archived_at AS "archivedAt",
+  (SELECT coalesce(jsonb_agg(jsonb_build_object('id', l.id, 'name', l.name, 'restricted', l.restricted) ORDER BY l.name), '[]')
+   FROM metric_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.metric_id = m.id) AS labels,
+  (SELECT coalesce(jsonb_agg(CASE r.kind
+     WHEN 'threshold' THEN jsonb_build_object('id', r.id, 'kind', r.kind, 'op', r.op, 'threshold', r.threshold,
+       'forMinutes', r.for_minutes, 'personal', false)
+     ELSE jsonb_build_object('id', r.id, 'kind', r.kind, 'staleMinutes', r.stale_minutes, 'personal', false)
+     END ORDER BY r.created_at, r.id), '[]')
+   FROM rules r WHERE r.metric_id = m.id AND r.person_id IS NULL) AS rules,
+  s.connection_id AS "connectionId", s.cadence_seconds AS "cadenceSeconds", s.last_success_at AS "lastSuccessAt",
+  s.last_error AS "lastError", s.paused_reason AS "pausedReason", s.config,
+  ARRAY(SELECT g.person_id FROM grants g WHERE g.metric_id = m.id AND g.who_kind = 'person' AND g.level = 3
+    ORDER BY g.person_id) AS "ownerIds"
+  FROM metrics m LEFT JOIN metric_sources s ON s.metric_id = m.id`;
+
+const adminMetric = async (tx: Tx, id: string) => (await tx.query(`${ADMIN_METRIC} WHERE m.id = $1`, [id]))[0];
+
+async function setLabels(tx: Tx, orgId: string, metricId: string, labelIds: string[]) {
+  const [found] = await tx.query<{ n: number }>('SELECT count(*)::int AS n FROM labels WHERE id = ANY($1::uuid[])', [
+    labelIds,
+  ]);
+  if (found!.n !== new Set(labelIds).size) throw invalid('Unknown label');
+  await tx.query('DELETE FROM metric_labels WHERE metric_id = $1 AND label_id <> ALL($2::uuid[])', [metricId, labelIds]);
+  await tx.query(
+    `INSERT INTO metric_labels (org_id, metric_id, label_id) SELECT $1, $2, id FROM labels WHERE id = ANY($3::uuid[])
+     ON CONFLICT DO NOTHING`,
+    [orgId, metricId, labelIds],
+  );
+}
+
+/** Makes the direct personal Own grants match `ownerIds` (R35). Group and label grants are never touched. */
+async function setOwners(tx: Tx, orgId: string, personId: string, metricId: string, ownerIds: string[]) {
+  const now = await tx.query<{ id: string }>(
+    `SELECT person_id AS id FROM grants WHERE metric_id = $1 AND who_kind = 'person' AND level = 3`,
+    [metricId],
+  );
+  const had = new Set(now.map((r) => r.id));
+  const wanted = new Set(ownerIds.map((id) => id.toLowerCase()));
+  const added = [...wanted].filter((id) => !had.has(id));
+  const removed = [...had].filter((id) => !wanted.has(id));
+  const [found] = await tx.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM persons WHERE id = ANY($1::uuid[]) AND status <> 'removed'`,
+    [added],
+  );
+  if (found!.n !== added.length) throw invalid('Unknown person');
+  await tx.query(
+    `INSERT INTO grants (org_id, who_kind, person_id, metric_id, level, granted_by)
+     SELECT $1, 'person', id, $2, 3, $3 FROM persons WHERE id = ANY($4::uuid[])`,
+    [orgId, metricId, personId, added],
+  );
+  await tx.query(
+    `DELETE FROM grants WHERE metric_id = $1 AND who_kind = 'person' AND level = 3 AND person_id = ANY($2::uuid[])`,
+    [metricId, removed],
+  );
+  return { added, removed, ...(added.includes(personId) && { self_grant: true }) };
+}
+
+const ruleValues = (r: Rule) =>
+  r.kind === 'threshold' ? [r.kind, r.op, r.threshold, r.forMinutes, null] : [r.kind, null, null, 0, r.staleMinutes];
+
+/** Makes the default rules match: an id is updated in place, keeping its alerts; personal rules are not touched. */
+async function setRules(tx: Tx, orgId: string, metricId: string, rules: Rule[]) {
+  const now = await tx.query<{ id: string }>(
+    'SELECT id FROM rules WHERE metric_id = $1 AND person_id IS NULL FOR UPDATE',
+    [metricId],
+  );
+  const left = new Set(now.map((r) => r.id));
+  for (const rule of rules) {
+    if (!rule.id) {
+      await tx.query(
+        `INSERT INTO rules (org_id, metric_id, kind, op, threshold, for_minutes, stale_minutes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [orgId, metricId, ...ruleValues(rule)],
+      );
+      continue;
+    }
+    if (!left.delete(rule.id.toLowerCase())) throw new NotFound();
+    await tx.query(
+      'UPDATE rules SET kind = $2, op = $3, threshold = $4, for_minutes = $5, stale_minutes = $6 WHERE id = $1',
+      [rule.id, ...ruleValues(rule)],
+    );
+  }
+  await tx.query('DELETE FROM rules WHERE id = ANY($1::uuid[])', [[...left]]);
+}
+
+/** A day or week total is judged once, when finished, so waiting "for N minutes" means nothing there (R57). */
+function refuseWaiting(grain: string, rules: { kind: string; forMinutes?: number }[]) {
+  if (grain !== 'instant' && rules.some((r) => r.forMinutes))
+    throw invalid('A day or week metric cannot have a rule that waits for minutes');
+}
+
+/** The zone of the source's days: what was asked for, else what the tool says, else undefined. */
+async function sourceTimeZone(deps: AppDeps, orgId: string, c: StoredConnection, asked?: string) {
+  let zone = asked;
+  const connector = connectorOf(c.kind);
+  if (zone === undefined && connector.timeZone) {
+    try {
+      zone = await connector.timeZone(connectorCtx(deps.env), openCredentials(orgId, c));
+    } catch {
+      throw invalid('Could not read the time zone from the tool');
+    }
+  }
+  if (zone === undefined) return undefined;
+  const canonical = canonicalTimeZone(zone);
+  if (!canonical) throw invalid('Unknown time zone');
+  return canonical;
+}
+
+export function routes(deps: AppDeps): Hono {
+  const app = new Hono();
+  // Looked up per request: the app can be built with only the deps its caller needs.
+  const requirePerson: typeof deps.session.requirePerson = (c, next) => deps.session.requirePerson(c, next);
+
+  /** One transaction in the signed-in admin's organization. */
+  const asAdmin = async <T>(c: C, fn: (tx: Tx) => Promise<T>): Promise<T> => {
+    try {
+      return await deps.db.asOrg(c.var.orgId, async (tx) => {
+        await requireAdmin(tx, c.var.personId);
+        return fn(tx);
+      });
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === '23505') throw new ApiError('conflict'); // another request took the name or grant first
+      if (code === '22003') throw invalid('A number is too large');
+      throw error;
+    }
+  };
+  // Before the body is read, so that others learn nothing but `forbidden`.
+  const adminOnly = createMiddleware<{ Variables: PersonVars }>(async (c, next) => {
+    await asAdmin(c, async () => {});
+    await next();
+  });
+
+  /** Tests outside any transaction, then stores the outcome unless the connection changed meanwhile. */
+  async function test(c: C, connection: StoredConnection) {
+    const result = await testConnection(deps.env, c.var.orgId, connection);
+    await asAdmin(c, async (tx) => {
+      const status = result.ok ? 'connected' : 'failing';
+      const changed = await tx.query(
+        `UPDATE connections SET status = $2, status_reason = $3
+         WHERE id = $1 AND credentials_encrypted = $4 RETURNING id`,
+        [connection.id, status, result.ok ? null : result.reason, connection.credentials],
+      );
+      if (changed.length) await audit(tx, c.var.personId, 'connection.test', connection.id, { status });
+    });
+    return result;
+  }
+
+  app.get('/api/admin/connectors', requirePerson, adminOnly, (c) =>
+    reply(c, 'GET /api/admin/connectors', {
+      connectors: [...connectors.values()].map(({ kind, displayName, credentialFields, metricTemplates }) => ({
+        kind,
+        displayName,
+        credentialFields,
+        metricTemplates,
+      })),
+    }),
+  );
+
+  app.get('/api/admin/connections', requirePerson, adminOnly, async (c) => {
+    const rows = await asAdmin(c, (tx) => tx.query<Connection>(`${CONNECTION} ORDER BY created_at, id`));
+    return reply(c, 'GET /api/admin/connections', { connections: rows.map((r) => connectionView(c.var.orgId, r)) });
+  });
+
+  app.post('/api/admin/connections', requirePerson, adminOnly, async (c) => {
+    const input = await parseBody(c, api['POST /api/admin/connections'].request);
+    const creds = parsed(connectorOf(input.kind).credentialsSchema, input.credentials, 'Check the credentials');
+    const id = randomUUID();
+    const sealed = sealCredentials(c.var.orgId, id, creds);
+    await asAdmin(c, async (tx) => {
+      await tx.query(
+        'INSERT INTO connections (id, org_id, kind, name, credentials_encrypted) VALUES ($1, $2, $3, $4, $5)',
+        [id, c.var.orgId, input.kind, input.name, sealed],
+      );
+      await audit(tx, c.var.personId, 'connection.create', id, { kind: input.kind, name: input.name });
+    });
+    await test(c, { id, kind: input.kind, credentials: sealed });
+    const row = await asAdmin(c, (tx) => findConnection(tx, id));
+    return reply(c, 'POST /api/admin/connections', { connection: connectionView(c.var.orgId, row) });
+  });
+
+  app.patch('/api/admin/connections/:id', requirePerson, adminOnly, async (c) => {
+    const input = await parseBody(c, api['PATCH /api/admin/connections/:id'].request);
+    const sealed = await asAdmin(c, async (tx) => {
+      const before = live(await findConnection(tx, c.req.param('id'), true));
+      let next: Buffer | undefined;
+      if (input.credentials) {
+        const schema = connectorOf(before.kind).credentialsSchema;
+        next = sealCredentials(c.var.orgId, before.id, parsed(schema, input.credentials, 'Check the credentials'));
+        await tx.query(
+          `UPDATE connections SET credentials_encrypted = $2, status = 'untested', status_reason = NULL WHERE id = $1`,
+          [before.id, next],
+        );
+      }
+      if (input.name) await tx.query('UPDATE connections SET name = $2 WHERE id = $1', [before.id, input.name]);
+      await audit(tx, c.var.personId, 'connection.update', before.id, {
+        ...(input.name && { name: input.name }),
+        replacedCredentials: !!next,
+      });
+      return next && { id: before.id, kind: before.kind, credentials: next };
+    });
+    if (sealed) await test(c, sealed);
+    const row = await asAdmin(c, (tx) => findConnection(tx, c.req.param('id')));
+    return reply(c, 'PATCH /api/admin/connections/:id', { connection: connectionView(c.var.orgId, row) });
+  });
+
+  app.delete('/api/admin/connections/:id', requirePerson, adminOnly, async (c) => {
+    await asAdmin(c, async (tx) => {
+      const { id } = live(await findConnection(tx, c.req.param('id'), true));
+      await tx.query(
+        `UPDATE connections SET status = 'removed', status_reason = NULL, credentials_encrypted = NULL WHERE id = $1`,
+        [id],
+      );
+      await tx.query(
+        `UPDATE metric_sources SET paused_reason = 'Paused: connection removed', next_run_at = NULL
+         WHERE connection_id = $1`,
+        [id],
+      );
+      await audit(tx, c.var.personId, 'connection.remove', id);
+    });
+    return reply(c, 'DELETE /api/admin/connections/:id', {});
+  });
+
+  app.post('/api/admin/connections/:id/test', requirePerson, adminOnly, async (c) => {
+    await parseBody(c, api['POST /api/admin/connections/:id/test'].request);
+    const connection = live(await asAdmin(c, (tx) => findConnection(tx, c.req.param('id'))));
+    return reply(c, 'POST /api/admin/connections/:id/test', await test(c, connection));
+  });
+
+  app.post('/api/admin/preview', requirePerson, adminOnly, async (c) => {
+    const input = await parseBody(c, api['POST /api/admin/preview'].request);
+    const { connection, config } = await asAdmin(c, async (tx) => {
+      const connection = live(await findConnection(tx, input.connectionId));
+      const schema = connectorOf(connection.kind).configSchema;
+      const config = parsed(schema, input.config, 'These settings are for another connector');
+      // It reads live values, so it is on record before it runs. A config holds no secret and no value.
+      await audit(tx, c.var.personId, 'metric.preview', connection.id, { config });
+      return { connection, config };
+    });
+    const to = new Date();
+    const days = input.grain === 'week' ? 7 : 1;
+    const window = { from: new Date(to.getTime() - days * 86_400_000), to };
+    try {
+      const points = await fetchPoints(deps.env, c.var.orgId, connection, config, window);
+      return reply(c, 'POST /api/admin/preview', { ok: true, points });
+    } catch (error) {
+      const reason = error instanceof SourceError ? error.reason : 'Fetch failed';
+      return reply(c, 'POST /api/admin/preview', { ok: false, reason });
+    }
+  });
+
+  app.get('/api/admin/metrics', requirePerson, adminOnly, async (c) => {
+    const metrics = await asAdmin(c, (tx) => tx.query(`${ADMIN_METRIC} ORDER BY m.name, m.id`));
+    return reply(c, 'GET /api/admin/metrics', { metrics });
+  });
+
+  app.post('/api/admin/metrics', requirePerson, adminOnly, async (c) => {
+    const input = await parseBody(c, api['POST /api/admin/metrics'].request);
+    const connection = live(await asAdmin(c, (tx) => findConnection(tx, input.connectionId)));
+    const zone = await sourceTimeZone(deps, c.var.orgId, connection, input.timeZone);
+    const metric = await asAdmin(c, async (tx) => {
+      // Locked, so that it cannot be removed while the source is added.
+      const { kind } = live(await findConnection(tx, input.connectionId, true));
+      const config = parsed(connectorOf(kind).configSchema, input.config, 'These settings are for another connector');
+      refuseWaiting(input.grain, input.rules ?? []);
+
+      const base = input.name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'metric';
+      const taken = await tx.query<{ slug: string }>(
+        `SELECT slug FROM metrics WHERE slug = $1 OR starts_with(slug, $1 || '-')`,
+        [base],
+      );
+      const used = new Set(taken.map((r) => r.slug));
+      let slug = base;
+      for (let n = 2; used.has(slug); n++) slug = `${base}-${n}`;
+
+      const id = randomUUID();
+      await tx.query(
+        `INSERT INTO metrics (id, org_id, slug, name, description, unit, grain, rollup, time_zone, settle_minutes,
+           synonyms, source_url) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+        [
+          id, c.var.orgId, slug, input.name, input.description ?? '', input.unit, input.grain, input.rollup,
+          zone ?? 'UTC', input.settleMinutes ?? 0, input.synonyms ?? [], input.sourceUrl ?? null,
+        ],
+      );
+      await setLabels(tx, c.var.orgId, id, input.labelIds ?? []);
+      await tx.query(
+        `INSERT INTO metric_sources (org_id, metric_id, connection_id, config, cadence_seconds)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [c.var.orgId, id, input.connectionId, JSON.stringify(config), input.cadenceSeconds],
+      );
+      const owners = await setOwners(tx, c.var.orgId, c.var.personId, id, input.ownerIds ?? []);
+      await setRules(tx, c.var.orgId, id, input.rules ?? []);
+      await audit(tx, c.var.personId, 'metric.create', id, {
+        name: input.name,
+        connectionId: input.connectionId,
+        labelIds: input.labelIds ?? [],
+        ownerIds: owners.added,
+        ...(owners.self_grant && { self_grant: true }),
+      });
+      return adminMetric(tx, id);
+    });
+    return reply(c, 'POST /api/admin/metrics', { metric });
+  });
+
+  app.patch('/api/admin/metrics/:id', requirePerson, adminOnly, async (c) => {
+    const input = await parseBody(c, api['PATCH /api/admin/metrics/:id'].request);
+    const id = c.req.param('id');
+    if (!pathId.safeParse(id).success) throw new NotFound();
+
+    // A new connection may bring another zone; asking the tool stays outside the transaction.
+    const moved = await asAdmin(c, async (tx) => {
+      const [now] = await tx.query<{ connectionId: string | null }>(
+        `SELECT s.connection_id AS "connectionId" FROM metrics m LEFT JOIN metric_sources s ON s.metric_id = m.id
+         WHERE m.id = $1`,
+        [id],
+      );
+      if (!now) throw new NotFound();
+      if (!input.connectionId || input.connectionId === now.connectionId) return null;
+      return live(await findConnection(tx, input.connectionId));
+    });
+    const zone = moved
+      ? await sourceTimeZone(deps, c.var.orgId, moved, input.timeZone)
+      : input.timeZone === undefined
+        ? undefined
+        : canonicalTimeZone(input.timeZone);
+    if (zone === null) throw invalid('Unknown time zone');
+
+    const metric = await asAdmin(c, async (tx) => {
+      const [before] = await tx.query<{ grain: string; archivedAt: Date | null }>(
+        'SELECT grain, archived_at AS "archivedAt" FROM metrics WHERE id = $1 FOR UPDATE',
+        [id],
+      );
+      if (!before) throw new NotFound();
+
+      const grain = input.grain ?? before.grain;
+      refuseWaiting(grain, input.rules ?? []);
+      if (input.grain && grain !== 'instant') {
+        // Rules that would remain: everyone's personal ones, and the default ones unless this request replaces them.
+        const remaining = await tx.query(
+          `SELECT FROM rules WHERE metric_id = $1 AND for_minutes > 0 AND (person_id IS NOT NULL OR NOT $2) LIMIT 1`,
+          [id, input.rules !== undefined],
+        );
+        refuseWaiting(grain, remaining.map(() => ({ kind: 'threshold', forMinutes: 1 })));
+      }
+
+      await tx.query(
+        `UPDATE metrics SET name = coalesce($2, name), description = coalesce($3, description),
+           unit = coalesce($4, unit), grain = coalesce($5, grain), rollup = coalesce($6, rollup),
+           time_zone = coalesce($7, time_zone), settle_minutes = coalesce($8, settle_minutes),
+           synonyms = coalesce($9, synonyms), source_url = CASE WHEN $10 THEN $11 ELSE source_url END
+         WHERE id = $1`,
+        [
+          id, input.name, input.description, input.unit, input.grain, input.rollup, zone, input.settleMinutes,
+          input.synonyms, input.sourceUrl !== undefined, input.sourceUrl,
+        ],
+      );
+      if (input.labelIds) await setLabels(tx, c.var.orgId, id, input.labelIds);
+
+      if (input.connectionId || input.config || input.cadenceSeconds) {
+        const [source] = await tx.query<{ connectionId: string; config: unknown; cadenceSeconds: number }>(
+          // Not locked here: the metric row already serialises edits, and removing a connection locks it before sources.
+          `SELECT connection_id AS "connectionId", config, cadence_seconds AS "cadenceSeconds"
+           FROM metric_sources WHERE metric_id = $1`,
+          [id],
+        );
+        const connectionId = input.connectionId ?? source?.connectionId;
+        const cadence = input.cadenceSeconds ?? source?.cadenceSeconds;
+        const given = input.config ?? source?.config;
+        if (!connectionId || !cadence || !given) throw invalid('A source needs a connection, settings and a cadence');
+        let config = given;
+        const refetch = !!(input.connectionId || input.config);
+        if (refetch) {
+          const { kind } = live(await findConnection(tx, connectionId, true));
+          config = parsed(connectorOf(kind).configSchema, given, 'These settings are for another connector');
+        }
+        // An archived metric never starts fetching again (R55).
+        const restart = refetch && !before.archivedAt;
+        await tx.query(
+          `INSERT INTO metric_sources (org_id, metric_id, connection_id, config, cadence_seconds, next_run_at)
+           VALUES ($1, $2, $3, $4, $5, CASE WHEN $6 THEN now() END)
+           ON CONFLICT (metric_id) DO UPDATE SET connection_id = excluded.connection_id, config = excluded.config,
+             cadence_seconds = excluded.cadence_seconds,
+             next_run_at = CASE WHEN $6 THEN now() ELSE metric_sources.next_run_at END,
+             paused_reason = CASE WHEN $6 THEN NULL ELSE metric_sources.paused_reason END,
+             last_error = CASE WHEN $6 THEN NULL ELSE metric_sources.last_error END,
+             consecutive_failures = CASE WHEN $6 THEN 0 ELSE metric_sources.consecutive_failures END`,
+          [c.var.orgId, id, connectionId, JSON.stringify(config), cadence, restart],
+        );
+      }
+
+      const owners = input.ownerIds && (await setOwners(tx, c.var.orgId, c.var.personId, id, input.ownerIds));
+      if (input.rules) await setRules(tx, c.var.orgId, id, input.rules);
+      await audit(tx, c.var.personId, 'metric.update', id, {
+        fields: Object.keys(input),
+        ...(input.labelIds && { labelIds: input.labelIds }),
+        ...(input.connectionId && { connectionId: input.connectionId }),
+        ...owners,
+      });
+      return adminMetric(tx, id);
+    });
+    return reply(c, 'PATCH /api/admin/metrics/:id', { metric });
+  });
+
+  app.delete('/api/admin/metrics/:id', requirePerson, adminOnly, async (c) => {
+    const id = c.req.param('id');
+    await asAdmin(c, async (tx) => {
+      if (!pathId.safeParse(id).success) throw new NotFound();
+      const archived = await tx.query(
+        'UPDATE metrics SET archived_at = coalesce(archived_at, now()) WHERE id = $1 RETURNING id',
+        [id],
+      );
+      if (!archived.length) throw new NotFound();
+      await tx.query('UPDATE metric_sources SET next_run_at = NULL WHERE metric_id = $1', [id]);
+      await audit(tx, c.var.personId, 'metric.archive', id);
+    });
+    return reply(c, 'DELETE /api/admin/metrics/:id', {});
+  });
+
+  return app;
 }

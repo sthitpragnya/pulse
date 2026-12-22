@@ -567,6 +567,26 @@ describe('metrics', () => {
     expect(await defaultRules(instant.id)).toEqual([]);
   });
 
+  it.each(['day', 'week'])('refuses a change to %s while a rule that waits would remain', async (grain) => {
+    const connection = await connect();
+    const waiting = { ...above(5), forMinutes: 10 };
+    const refused = { status: 400, json: { error: 'invalid' } };
+    const patch = (id: string, body: object) => call(admin, 'PATCH', `/api/admin/metrics/${id}`, body);
+
+    const metric = await createMetric(connection.id, { rules: [waiting] });
+    expect(await patch(metric.id, { grain })).toMatchObject(refused);
+    expect((await listed(metric.id)).grain).toBe('instant');
+    // replacing the default rules in the same request removes the obstacle
+    expect((await patch(metric.id, { grain, rules: [above(5)] })).status).toBe(200);
+
+    // somebody's personal rule, which this request cannot replace
+    const personal = await createMetric(connection.id);
+    await rows(`INSERT INTO rules (org_id, metric_id, person_id, kind, op, threshold, for_minutes)
+      VALUES ('${ids.org}', '${personal.id}', '${ids.rev}', 'threshold', '>', 1, 5)`);
+    expect(await patch(personal.id, { grain, rules: [] })).toMatchObject(refused);
+    expect((await listed(personal.id)).grain).toBe('instant');
+  });
+
   it('allows for_minutes on an instant metric', async () => {
     const connection = await connect();
     const metric = await createMetric(connection.id, { rules: [{ ...above(5), forMinutes: 10 }] });

@@ -161,6 +161,16 @@ describe('generic connector', () => {
     ]);
   });
 
+  it('combines rows that share a time, reading a time without an offset as UTC', async () => {
+    const data = [
+      { at: '2026-12-01T01:00:00', count: 2 },
+      { at: '2026-12-01T01:00:00Z', count: 3 },
+    ];
+    expect(await run(context({ data }).ctx, { valuePath: 'data[*].count', timestampPath: 'data[*].at' })).toEqual([
+      { ts: new Date('2026-12-01T01:00:00Z'), value: 5 },
+    ]);
+  });
+
   it.each([{ count: 1 }, { at: 'yesterday-ish', count: 1 }, { at: null, count: 1 }])(
     'fails on the row %j instead of guessing its time',
     async (row) => {
