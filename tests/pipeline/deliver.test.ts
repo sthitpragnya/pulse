@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { metricLink } from '../../src/contracts/paths.ts';
-import { deliverDue } from '../../src/pipeline/deliver.ts';
+import { deliverDue, sendsDone } from '../../src/pipeline/deliver.ts';
 import { queueDigests } from '../../src/pipeline/digests.ts';
 import { render } from '../../src/pipeline/render.ts';
 import { evaluateRules } from '../../src/pipeline/rules.ts';
@@ -292,6 +292,31 @@ describe('a failing source', () => {
 });
 
 describe('a send that hangs', () => {
+  // First here: the next test leaves a send that never answers, which nothing can wait out.
+  it('is waited for at shutdown, and its result recorded', async () => {
+    const { w } = await fired();
+    const f = fake();
+    let answer!: (result: { channel: string; ts: string }) => void;
+    f.fake.handle = () => new Promise((resolve) => (answer = resolve));
+    let done = false;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let waiting: Promise<void>;
+    try {
+      const run = f.run(T0);
+      waiting = sendsDone().then(() => void (done = true));
+      await vi.waitFor(() => expect(f.calls).toHaveLength(1), { timeout: 5000 });
+      await vi.advanceTimersByTimeAsync(20_000);
+      await run;
+    } finally {
+      vi.useRealTimers();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(done).toBe(false);
+    answer({ channel: 'D-stop', ts: '1.1' });
+    await waiting;
+    expect((await only(w, 'alert_fired')).status).toBe('sent');
+  });
+
   it('does not hold up the others, and is taken up again only after 5 minutes', async () => {
     const all = [await fired(), await fired(), await fired()];
     const f = fake();

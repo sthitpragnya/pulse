@@ -72,6 +72,18 @@ async function compose(deps: AppDeps, org: string, c: Claimed): Promise<Outbound
 
 type Result = Awaited<ReturnType<AppDeps['messenger']['sendDm']>>;
 
+const runs = new Set<Promise<void>>();
+const sending = new Set<Promise<unknown>>();
+
+/**
+ * For shutdown: resolves when the runs now going and their sends have ended, so that no result is lost. Start no new
+ * run first, and bound the wait: a send that never answers never ends.
+ */
+export async function sendsDone(): Promise<void> {
+  await Promise.allSettled(runs);
+  await Promise.allSettled(sending);
+}
+
 /** `blocked`: organizations the messenger has rate limited during this run. */
 async function deliver(deps: AppDeps, row: Row, now: Date, blocked: Set<string>) {
   const c = await claim(deps, row, now);
@@ -124,6 +136,8 @@ async function deliver(deps: AppDeps, row: Row, now: Date, blocked: Set<string>)
     return refused(error);
   }
   const done = send.then(answered, refused).catch((error) => log.error('delivery not recorded', { ...ids, error }));
+  sending.add(done);
+  void done.finally(() => sending.delete(done));
   // A slow send frees its lane, and records its result whenever it comes. Until then the row stays 'sending', so it
   // is not sent twice; a send that really hangs is taken up again after 5 minutes.
   let timer: NodeJS.Timeout | undefined;
@@ -132,7 +146,15 @@ async function deliver(deps: AppDeps, row: Row, now: Date, blocked: Set<string>)
 }
 
 /** Sends what is due, alerts before digests, several at once so that one slow send does not hold up the rest. */
-export async function deliverDue(deps: AppDeps, now: Date): Promise<void> {
+export function deliverDue(deps: AppDeps, now: Date): Promise<void> {
+  const run = deliverAll(deps, now);
+  runs.add(run);
+  const ended = () => void runs.delete(run);
+  run.then(ended, ended);
+  return run;
+}
+
+async function deliverAll(deps: AppDeps, now: Date) {
   const due = await deps.db.asPlatform((tx) =>
     tx.query<Row>(`SELECT id, org_id AS org FROM outbox WHERE ${DUE} ORDER BY kind = 'digest', not_before, id`, [now]),
   );

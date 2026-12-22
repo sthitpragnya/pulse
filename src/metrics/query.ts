@@ -57,9 +57,10 @@ const partsOf = (metric: string, from: string, to: string, zone: string, retenti
 // $1 metric, $2 from, $3 to, $4 its zone, $5 retention days.
 const PARTS = partsOf('$1', '$2', '$3', '$4', '$5');
 
+// Added up in time order: decimals added in another order can differ in the last place, and so would two queries.
 const combinedBy = (rollup: string) => `CASE ${rollup}
-  WHEN 'sum' THEN sum(sum)
-  WHEN 'avg' THEN sum(sum) / sum(count)
+  WHEN 'sum' THEN sum(sum ORDER BY ts)
+  WHEN 'avg' THEN sum(sum ORDER BY ts) / sum(count)
   WHEN 'max' THEN max(max)
   WHEN 'last' THEN (array_agg(last ORDER BY ts DESC))[1]
 END`;

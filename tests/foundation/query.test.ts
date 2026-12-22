@@ -475,6 +475,22 @@ describe('summarizeMany', () => {
     });
   });
 
+  it('adds decimals to the same last place as summarize', async () => {
+    // Newest first, so that the order rows happen to come in is not the order of time.
+    const uneven = Array.from({ length: 60 }, (_, i): [Date, number] => [ago(9, (59 - i) * 60_000), 0.1 + i / 7]);
+    const asks: { metricId: string; period: ReturnType<typeof days> }[] = [];
+    for (const rollup of ['sum', 'avg']) {
+      for (let i = 0; i < 6; i++) {
+        asks.push({ metricId: await metric({ rollup }, uneven.slice(i)), period: days(10, 8) });
+      }
+    }
+    await junior(async (tx) => {
+      const one = [];
+      for (const a of asks) one.push(await summarize(tx, a.metricId, a.period));
+      expect(await summarizeMany(tx, asks)).toEqual(one);
+    });
+  });
+
   it('gives null wherever summarize does: hidden, archived, unknown, another organization’s, malformed', async () => {
     const seen = await metric({}, points);
     const archived = await metric({ archived_at: new Date() }, points);

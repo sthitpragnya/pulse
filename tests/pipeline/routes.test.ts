@@ -482,8 +482,10 @@ describe('days are the metric\'s own, and honest (R88)', () => {
     // 20:00Z is already the next day in Kolkata.
     const at = new Date(daysAgo(3).getTime() + 20 * 3_600_000);
     const old = daysAgo(200);
-    await s.w.store(s.m.id, point(at, 5));
-    await t.db.asOrg(s.w.org, (tx) => rollUp(tx, s.m.id, [at], NOW));
+    // The two oldest days with raw values keep their totals, so there are two before the one that is rebuilt.
+    const kept = [6, 5].map((n) => new Date(daysAgo(n).getTime() + 12 * 3_600_000));
+    await s.w.store(s.m.id, point(kept[0]!, 1), point(kept[1]!, 2), point(at, 5));
+    await t.db.asOrg(s.w.org, (tx) => rollUp(tx, s.m.id, [...kept, at], NOW));
     await s.w.run(
       `INSERT INTO rollups_daily (org_id, metric_id, day, avg, sum, last, min, max, count)
        VALUES ($1, $2, $3, 9, 9, 9, 9, 9, 1)`,
@@ -493,8 +495,40 @@ describe('days are the metric\'s own, and honest (R88)', () => {
     await t.db.asOrg(s.w.org, (tx) => rebuildRollups(tx, s.m.id, NOW));
     expect(await s.w.run('SELECT day, sum FROM rollups_daily WHERE metric_id = $1 ORDER BY day', [s.m.id])).toEqual([
       { day: old.toISOString().slice(0, 10), sum: 9 },
+      { day: daysAgo(6).toISOString().slice(0, 10), sum: 1 },
+      { day: daysAgo(5).toISOString().slice(0, 10), sum: 2 },
       { day: daysAgo(2).toISOString().slice(0, 10), sum: 5 },
     ]);
+  });
+});
+
+describe('rebuilding totals at the raw limit', () => {
+  it.each(['America/Los_Angeles', 'Asia/Kolkata'])('keeps every total at the edge after a change to %s', async (zone) => {
+    const s = await setup({ grain: 'instant' });
+    const hour = 3_600_000;
+    // The raw limit falls at 03:00Z: before the Los Angeles day starts, after the Kolkata one.
+    const now = new Date(daysAgo(0).getTime() + 3 * hour);
+    const limit = now.getTime() - 90 * DAY;
+    const points = Array.from({ length: 8 * 24 }, (_, i) => point(new Date(limit - 3 * DAY + i * hour), i));
+    await s.w.store(s.m.id, ...points);
+    await t.db.asOrg(s.w.org, (tx) => rollUp(tx, s.m.id, points.map((p) => p.ts), now));
+    await s.w.run('DELETE FROM datapoints WHERE metric_id = $1 AND ts < $2', [s.m.id, new Date(limit)]);
+    const totals = () =>
+      s.w.run<{ day: string; sum: number }>('SELECT day, sum FROM rollups_daily WHERE metric_id = $1 ORDER BY day', [
+        s.m.id,
+      ]);
+    const before = await totals();
+    await s.w.run('UPDATE metrics SET time_zone = $2 WHERE id = $1', [s.m.id, zone]);
+    await t.db.asOrg(s.w.org, (tx) => rebuildRollups(tx, s.m.id, now));
+    const after = await totals();
+    const raw = await s.w.run<{ day: string; sum: number }>(
+      `SELECT (ts AT TIME ZONE $2)::date::text AS day, sum(value) AS sum FROM datapoints WHERE metric_id = $1
+       GROUP BY 1 ORDER BY 1`,
+      [s.m.id, zone],
+    );
+    const lastKept = raw[1]!.day;
+    expect(after.filter((r) => r.day <= lastKept)).toEqual(before.filter((r) => r.day <= lastKept));
+    expect(after.filter((r) => r.day > lastKept)).toEqual(raw.slice(2));
   });
 });
 

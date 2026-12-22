@@ -34,20 +34,22 @@ export async function rollUp(tx: Tx, metricId: string, times: Date[], now: Date)
 }
 
 /**
- * Recomputes a metric's daily totals from its raw points, for after its time zone changed (R88). Only days that are
- * whole in the raw data: older ones are left as they are. Only in asOrg.
+ * Recomputes a metric's daily totals from its raw points (R88). Call only when the metric's zone changed and its points
+ * stayed where they were: points that moved with the zone (R94) left the totals right. The two oldest local days with
+ * raw values, and everything older, keep their totals, as pruning may have taken some of their points. Only in asOrg.
  */
 export async function rebuildRollups(tx: Tx, metricId: string, now: Date) {
+  // One time for each local day but the oldest: the first here only marks where the kept days end.
+  const [edge, ...days] = await tx.query<{ ts: Date }>(
+    `SELECT min(d.ts) AS ts FROM datapoints d JOIN metrics m ON m.id = d.metric_id WHERE d.metric_id = $1
+     GROUP BY date_trunc('day', d.ts, m.time_zone) ORDER BY 1 OFFSET 1`,
+    [metricId],
+  );
+  if (!edge) return;
   await tx.query(
     `DELETE FROM rollups_daily r USING metrics m WHERE m.id = $1 AND r.metric_id = m.id
-       AND r.day::timestamp AT TIME ZONE m.time_zone >= $2::timestamptz - make_interval(days => $3)`,
-    [metricId, now, RAW_RETENTION_DAYS],
-  );
-  const days = await tx.query<{ ts: Date }>(
-    `SELECT min(d.ts) AS ts FROM datapoints d JOIN metrics m ON m.id = d.metric_id
-     WHERE d.metric_id = $1 AND date_trunc('day', d.ts, m.time_zone) >= $2::timestamptz - make_interval(days => $3)
-     GROUP BY date_trunc('day', d.ts, m.time_zone)`,
-    [metricId, now, RAW_RETENTION_DAYS],
+       AND r.day > ($2::timestamptz AT TIME ZONE m.time_zone)::date`,
+    [metricId, edge.ts],
   );
   if (days.length) await rollUp(tx, metricId, days.map((d) => d.ts), now);
 }
@@ -74,7 +76,9 @@ async function prune(deps: AppDeps, orgId: string, metricId: string, now: Date) 
     const rows = await deps.db.asOrg(orgId, (tx) =>
       tx.query(
         `DELETE FROM datapoints WHERE metric_id = $1 AND ts IN (
-           SELECT ts FROM datapoints WHERE metric_id = $1 AND ts < $2::timestamptz - make_interval(days => $3) LIMIT $4)
+           -- Oldest first, so that only the oldest day left can be partial.
+           SELECT ts FROM datapoints WHERE metric_id = $1 AND ts < $2::timestamptz - make_interval(days => $3)
+           ORDER BY ts LIMIT $4)
          RETURNING 1`,
         [metricId, now, RAW_RETENTION_DAYS, BATCH],
       ),
