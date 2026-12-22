@@ -1,21 +1,69 @@
 // Any HTTP and JSON API (PRD §5.2). Also home of the masking every connector's errors go through.
 import { genericConfig, genericCredentials, type GenericConfig, type GenericCredentials } from '../contracts/configs.ts';
 import { SourceError, type Connector, type Point } from '../contracts/connector.ts';
+import { instant } from '../metrics/periods.ts';
 import { readPath } from './jsonPath.ts';
 
-/** `text` with every secret replaced, also as it reads in a URL or in JSON. */
+const MASKED_LENGTH = 4000;
+
+/** The spellings in which a tool may echo a secret. */
+function spellings(secret: string): string[] {
+  const url = encodeURIComponent(secret.toWellFormed());
+  const json = JSON.stringify(secret).slice(1, -1);
+  const unicode = (chars: RegExp) => json.replace(chars, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return [
+    secret,
+    url,
+    url.replaceAll("'", '%27'), // as a URL parser writes it
+    new URLSearchParams({ s: secret }).toString().slice(2), // a form's `+` for a space
+    json,
+    json.replaceAll('/', '\\/'),
+    // Some encoders write other characters, or markup, as \u escapes.
+    ...[/[\u007f-\uffff]/g, /[<>&'=]/g, /[<>&'=\u007f-\uffff]/g].map(unicode),
+  ];
+}
+
+/** Percent and \u codes in one case. The length stays, so positions in the result are positions in the text. */
+const oneCase = (s: string) =>
+  s.replace(/%[0-9a-f]{2}|\\u[0-9a-f]{4}/gi, (code) =>
+    code[0] === '%' ? code.toUpperCase() : `\\u${code.slice(2).toLowerCase()}`,
+  );
+
+/**
+ * `text` with every secret replaced, also as it reads in a URL or in JSON, and then cut to 4,000 characters. All
+ * matches are found in the text as it came (Knuth-Morris-Pratt, linear also for repetitive secrets), so a replacement
+ * is never read again, and overlapping ones become one.
+ */
 export function mask(text: string, secrets: string[]): string {
-  return secrets
-    .flatMap((s) => {
-      const url = encodeURIComponent(s.toWellFormed());
-      const json = JSON.stringify(s).slice(1, -1);
-      // Also as tools echo them: `'` encoded by a URL parser, a form's `+` for a space, and JSON's optional `\/`.
-      const form = new URLSearchParams({ s }).toString().slice(2);
-      return [s, url, url.replaceAll("'", '%27'), form, json, json.replaceAll('/', '\\/')];
-    })
-    .filter(Boolean)
-    .sort((a, b) => b.length - a.length)
-    .reduce((out, form) => out.replaceAll(form, '•••'), text);
+  const hay = oneCase(text);
+  const ends = new Int32Array(hay.length); // ends[i]: where the longest match starting at i stops
+  for (const form of new Set(secrets.flatMap(spellings).filter(Boolean).map(oneCase))) {
+    const back = new Int32Array(form.length);
+    for (let i = 1, k = 0; i < form.length; i++) {
+      while (k && form[i] !== form[k]) k = back[k - 1]!;
+      if (form[i] === form[k]) k++;
+      back[i] = k;
+    }
+    for (let i = 0, k = 0; i < hay.length; i++) {
+      while (k && hay[i] !== form[k]) k = back[k - 1]!;
+      if (hay[i] === form[k]) k++;
+      if (k === form.length) {
+        ends[i + 1 - k] = Math.max(ends[i + 1 - k]!, i + 1);
+        k = back[k - 1]!;
+      }
+    }
+  }
+  let out = '';
+  let kept = 0; // the text before this is in `out`
+  let hidden = 0; // the text before this is masked
+  for (let i = 0; i < text.length && out.length < MASKED_LENGTH; i++) {
+    if (ends[i]! > hidden) {
+      if (i >= hidden) out += text.slice(kept, i) + '•••';
+      hidden = kept = ends[i]!;
+    } else if (i >= hidden && i - kept >= MASKED_LENGTH) break;
+  }
+  if (out.length < MASKED_LENGTH) out += text.slice(kept, kept + MASKED_LENGTH);
+  return out.slice(0, MASKED_LENGTH);
 }
 
 /** A new error of the same kind with nothing of the old one but its masked message: no stack, no cause. */
@@ -25,16 +73,28 @@ export function masked(error: unknown, secrets: string[]): Error {
 }
 
 const PLACEHOLDER = /\{\{(from|to|secret:([A-Za-z0-9_-]{1,64}))\}\}/g;
-// A date, or a date and time; without an offset it is read as UTC, whatever this machine's zone is.
-const ISO = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/i;
+// A date, or a date and time, with or without an offset.
+const ISO = /^(\d{4}-\d{2}-\d{2})([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/i;
+const DECIMAL = /^\s*[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?\s*$/i;
+/** Below this a whole number is Unix seconds, from it on milliseconds: as seconds it would be past the year 5000. */
+const MILLISECONDS = 1e11;
 
 function toNumber(value: unknown): number {
-  return typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
+  return typeof value === 'number' || (typeof value === 'string' && DECIMAL.test(value)) ? Number(value) : NaN;
 }
 
-function toTime(value: unknown): number {
+/** A time without an offset is a reading in the metric's zone (R74). */
+function toTime(value: unknown, zone: string): number {
+  if (typeof value === 'number')
+    return Number.isInteger(value) && value >= 0 ? (value < MILLISECONDS ? value * 1000 : value) : NaN;
   const match = typeof value === 'string' ? ISO.exec(value) : null;
-  return match ? Date.parse(match[1] && !match[4] ? `${value}Z` : (value as string)) : NaN;
+  if (!match) return NaN;
+  const [text, date, time, , , offset] = match;
+  const reading = (offset ? text.slice(0, -offset.length) : text).toUpperCase();
+  const wallTime = Date.parse(time ? `${reading}Z` : reading);
+  // Date.parse rolls 30 February and 24:00 over into the next day.
+  if (!Number.isFinite(wallTime) || !new Date(wallTime).toISOString().startsWith(date!)) return NaN;
+  return offset ? Date.parse(text.toUpperCase()) : instant(wallTime, zone);
 }
 
 const COMBINE: Record<GenericConfig['combine'], (values: number[]) => number> = {
@@ -44,7 +104,7 @@ const COMBINE: Record<GenericConfig['combine'], (values: number[]) => number> = 
   count: (v) => v.length,
 };
 
-function parsePoints(text: string, config: GenericConfig, to: Date): Point[] {
+function parsePoints(text: string, config: GenericConfig, { to, timeZone = 'UTC' }: { to: Date; timeZone?: string }): Point[] {
   let json: unknown;
   try {
     json = JSON.parse(text);
@@ -56,13 +116,21 @@ function parsePoints(text: string, config: GenericConfig, to: Date): Point[] {
   if (!values.length || !values.every(Number.isFinite)) throw noNumber();
 
   const end = Math.floor(to.getTime() / 60_000) * 60_000;
-  const times = config.timestampPath ? readPath(json, config.timestampPath).map(toTime) : values.map(() => end);
+  const times = config.timestampPath
+    ? readPath(json, config.timestampPath).map((value) => toTime(value, timeZone))
+    : values.map(() => end);
   if (times.length !== values.length || !times.every(Number.isFinite))
-    throw new SourceError(`No time for every number at "${config.timestampPath}"`);
+    throw new SourceError(
+      `No ISO 8601 date or whole Unix time (seconds or milliseconds) for every number at "${config.timestampPath}"`,
+    );
 
   // Rows that share a time are combined: a metric has one point per time.
   const byTime = new Map<number, number[]>();
-  times.forEach((time, i) => byTime.set(time, [...(byTime.get(time) ?? []), values[i]!]));
+  times.forEach((time, i) => {
+    const group = byTime.get(time);
+    if (group) group.push(values[i]!);
+    else byTime.set(time, [values[i]!]);
+  });
   return [...byTime].map(([time, group]) => {
     const value = COMBINE[config.combine](group);
     if (!Number.isFinite(value)) throw noNumber();
@@ -87,7 +155,18 @@ export const generic: Connector<GenericCredentials, GenericConfig> = {
         return encode(creds[name]!);
       });
     try {
-      const headers = Object.fromEntries(config.headers.map((h) => [h.name, fill(h.value, (v) => v)]));
+      const headers = Object.fromEntries(
+        config.headers.map((h) => {
+          const value = fill(h.value, (v) => v);
+          if (/[^\t\x20-\x7e\x80-\xff]/.test(value))
+            throw new SourceError(
+              h.value.includes('{{secret:')
+                ? `The saved secret cannot be used in a header ("${h.name}"): it holds a line break or an unusual character`
+                : `The header "${h.name}" holds a character that cannot be sent`,
+            );
+          return [h.name, value];
+        }),
+      );
       const body = config.body === undefined ? undefined : fill(config.body, (v) => JSON.stringify(v).slice(1, -1));
       if (body !== undefined && !config.headers.some((h) => h.name.toLowerCase() === 'content-type'))
         headers['content-type'] = 'application/json';
@@ -98,7 +177,7 @@ export const generic: Connector<GenericCredentials, GenericConfig> = {
         allowHttp: true, // the config allows http
       });
       if (res.status < 200 || res.status > 299) throw new SourceError(`The tool answered with status ${res.status}`);
-      return parsePoints(res.text, config, window.to);
+      return parsePoints(res.text, config, window);
     } catch (error) {
       throw masked(error, Object.values(creds));
     }

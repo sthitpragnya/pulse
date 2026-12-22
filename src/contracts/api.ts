@@ -311,7 +311,7 @@ export const api = {
   'DELETE /api/admin/connections/:id': route(empty, empty),
   'POST /api/admin/connections/:id/test': route(empty, z.discriminatedUnion('ok', [obj({ ok: z.literal(true) }), failure])),
   'POST /api/admin/preview': route(
-    obj({ connectionId: id, config: metricConfig, grain, rollup }),
+    obj({ connectionId: id, config: metricConfig, grain, rollup, timeZone: timeZone.optional() }),
     z.discriminatedUnion('ok', [
       obj({ ok: z.literal(true), points: z.array(obj({ ts: time, value: z.number() })), sample }),
       obj({ ...failure.shape, sample }),

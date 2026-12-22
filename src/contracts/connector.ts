@@ -35,7 +35,7 @@ export interface Connector<C = any, M = any> {
   test(ctx: ConnectorCtx, creds: C): Promise<{ ok: true } | { ok: false; reason: string }>;
   /** Zone of the source's days, stored on the metric. */
   timeZone?(ctx: ConnectorCtx, creds: C): Promise<string>;
-  fetch(ctx: ConnectorCtx, creds: C, config: M, window: { from: Date; to: Date }): Promise<Point[]>;
+  fetch(ctx: ConnectorCtx, creds: C, config: M, window: { from: Date; to: Date; timeZone?: string }): Promise<Point[]>;
 }
 
 /**

@@ -13,7 +13,7 @@ const DAY = 24 * HOUR;
 const formats = new Map<string, Intl.DateTimeFormat>();
 
 /** The clock reading in the zone, written as if it were UTC. */
-function wall(t: number, zone: string): number {
+export function wall(t: number, zone: string): number {
   let format = formats.get(zone);
   if (!format) {
     format = new Intl.DateTimeFormat('en-US', {
@@ -28,7 +28,7 @@ function wall(t: number, zone: string): number {
 }
 
 /** The instant showing that reading: the earlier one if it happens twice, moved past the gap if it never does. */
-function instant(w: number, zone: string): number {
+export function instant(w: number, zone: string): number {
   const before = w - (wall(w - DAY, zone) - (w - DAY));
   const after = w - (wall(w + DAY, zone) - (w + DAY));
   const real = [before, after].filter((t) => wall(t, zone) === w);

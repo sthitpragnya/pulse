@@ -1,9 +1,10 @@
 // The connectors, and the one place stored credentials are decrypted and handed to one.
-import type { Connector, ConnectorCtx, FetchSource, Point } from '../contracts/connector.ts';
+import type { Connector, ConnectorCtx, FetchSource, Grain, Point } from '../contracts/connector.ts';
 import { SourceError } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import { decryptJson, encryptJson } from '../lib/crypto.ts';
 import type { Env } from '../lib/env.ts';
+import { instant, resolvePeriod, wall } from '../metrics/periods.ts';
 import { generic, mask, masked } from './generic.ts';
 import { createSafeFetch } from './safeFetch.ts';
 
@@ -55,7 +56,7 @@ export async function fetchPoints(
   orgId: string,
   c: StoredConnection,
   config: unknown,
-  window: { from: Date; to: Date },
+  window: { from: Date; to: Date; timeZone?: string },
   /** Told the start of the generic connector's reply, secrets masked: for a preview only, never to keep (R63). */
   onSample?: (sample: string) => void,
 ): Promise<Point[]> {
@@ -70,7 +71,7 @@ export async function fetchPoints(
       const send = ctx.fetch;
       ctx.fetch = async (url, init) => {
         const res = await send(url, init);
-        onSample(mask(res.text, secrets).slice(0, 4000)); // masked first: a cut could leave part of a secret
+        onSample(mask(res.text, secrets)); // masked, then cut: cutting first could leave part of a secret
         return res;
       };
     }
@@ -82,17 +83,32 @@ export async function fetchPoints(
   }
 }
 
+/**
+ * The start of the local week, day or, for an instant metric, hour that holds `t`. A window that starts there never
+ * has a tool that groups by period replace a full count with part of one (R75).
+ */
+export function periodStart(t: Date, grain: Grain, timeZone: string): Date {
+  if (grain !== 'instant') return resolvePeriod(grain === 'week' ? 'this-week' : 'today', timeZone, t).from;
+  const reading = wall(t.getTime(), timeZone);
+  return new Date(instant(reading - (reading % 3_600_000), timeZone));
+}
+
 export function createFetchSource(deps: AppDeps): FetchSource {
   return async (orgId, sourceId, window) => {
     const [source] = await deps.db.asOrg(orgId, (tx) =>
-      tx.query<{ id: string; kind: string; credentials: Buffer | null; config: unknown }>(
-        `SELECT c.id, c.kind, c.credentials_encrypted AS credentials, s.config
+      tx.query<{ id: string; kind: string; credentials: Buffer | null; config: unknown; grain: Grain; timeZone: string }>(
+        `SELECT c.id, c.kind, c.credentials_encrypted AS credentials, s.config, m.grain, m.time_zone AS "timeZone"
          FROM metric_sources s JOIN connections c ON c.id = s.connection_id JOIN metrics m ON m.id = s.metric_id
          WHERE s.id = $1 AND c.status <> 'removed' AND m.archived_at IS NULL`,
         [sourceId],
       ),
     );
     if (!source?.credentials) throw new SourceError('The metric or its connection was removed');
-    return fetchPoints(deps.env, orgId, { ...source, credentials: source.credentials }, source.config, window);
+    const { grain, timeZone } = source;
+    return fetchPoints(deps.env, orgId, { ...source, credentials: source.credentials }, source.config, {
+      from: periodStart(window.from, grain, timeZone),
+      to: window.to,
+      timeZone,
+    });
   };
 }

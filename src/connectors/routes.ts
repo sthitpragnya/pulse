@@ -9,12 +9,13 @@ import { SourceError, type Connector } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import type { Tx } from '../lib/db.ts';
-import { canonicalTimeZone } from '../metrics/periods.ts';
+import { canonicalTimeZone, resolvePeriod } from '../metrics/periods.ts';
 import {
   connectorCtx,
   connectors,
   fetchPoints,
   openCredentials,
+  periodStart,
   sealCredentials,
   secretKeys,
   testConnection,
@@ -35,6 +36,11 @@ type MetricInput = z.infer<(typeof api)['PATCH /api/admin/metrics/:id']['request
 type Rule = NonNullable<MetricInput['rules']>[number];
 
 const invalid = (message?: string) => new ApiError('invalid', message);
+
+const WAITING = 'A day or week metric cannot have a rule that waits for minutes';
+const MAX_PREVIEWS = 3;
+// shortcut: counted in this process; count in the database once there is more than one web server.
+const previews = new Map<string, number>();
 
 const CONNECTION = `SELECT id, kind, name, status, status_reason AS "statusReason", created_at AS "createdAt",
   credentials_encrypted AS credentials FROM connections`;
@@ -163,8 +169,7 @@ async function setRules(tx: Tx, orgId: string, metricId: string, rules: Rule[]) 
 
 /** A day or week total is judged once, when finished, so waiting "for N minutes" means nothing there (R57). */
 function refuseWaiting(grain: string, rules: { kind: string; forMinutes?: number }[]) {
-  if (grain !== 'instant' && rules.some((r) => r.forMinutes))
-    throw invalid('A day or week metric cannot have a rule that waits for minutes');
+  if (grain !== 'instant' && rules.some((r) => r.forMinutes)) throw invalid(WAITING);
 }
 
 /** A generic day or week number needs the tool's own time for it; the current state is an instant metric (R67). */
@@ -173,6 +178,11 @@ function requireTimePath(grain: string, kind: string, config: unknown) {
     throw invalid(
       'A day or week metric needs a timestamp path. For a number that is only the current state, use a moment-by-moment metric.',
     );
+}
+
+/** Never a silent UTC for a day or week metric whose connector cannot tell its own zone (R74). */
+function requireZone(grain: string, zone: string | undefined) {
+  if (grain !== 'instant' && !zone) throw invalid('Choose the time zone of the days in this tool');
 }
 
 /** The zone of the source's days: what was asked for, else what the tool says, else undefined. */
@@ -316,25 +326,40 @@ export function routes(deps: AppDeps): Hono {
 
   app.post('/api/admin/preview', requirePerson, adminOnly, async (c) => {
     const input = await parseBody(c, api['POST /api/admin/preview'].request);
-    const { connection, config } = await asAdmin(c, async (tx) => {
-      const connection = live(await findConnection(tx, input.connectionId));
-      const schema = connectorOf(connection.kind).configSchema;
-      const config = parsed(schema, input.config, 'These settings are for another connector');
-      requireTimePath(input.grain, connection.kind, config);
-      // It reads live values, so it is on record before it runs. A config holds no secret and no value.
-      await audit(tx, c.var.personId, 'metric.preview', connection.id, { name: connection.name, config });
-      return { connection, config };
-    });
-    const to = new Date();
-    const days = input.grain === 'week' ? 7 : 1;
-    const window = { from: new Date(to.getTime() - days * 86_400_000), to };
-    let sample: string | null = null;
+    const running = previews.get(c.var.orgId) ?? 0;
+    if (running >= MAX_PREVIEWS) throw new ApiError('rate_limited', 'Wait for the previews that are still running');
+    previews.set(c.var.orgId, running + 1);
     try {
-      const points = await fetchPoints(deps.env, c.var.orgId, connection, config, window, (s) => (sample = s));
-      return reply(c, 'POST /api/admin/preview', { ok: true, points, sample });
-    } catch (error) {
-      const reason = error instanceof SourceError ? error.reason : 'Fetch failed';
-      return reply(c, 'POST /api/admin/preview', { ok: false, reason, sample });
+      const { connection, config } = await asAdmin(c, async (tx) => {
+        const connection = live(await findConnection(tx, input.connectionId));
+        const connector = connectorOf(connection.kind);
+        const config = parsed(connector.configSchema, input.config, 'These settings are for another connector');
+        requireTimePath(input.grain, connection.kind, config);
+        if (!connector.timeZone) requireZone(input.grain, input.timeZone);
+        // It reads live values, so it is on record before it runs. A config holds no secret and no value.
+        await audit(tx, c.var.personId, 'metric.preview', connection.id, { name: connection.name, config });
+        return { connection, config };
+      });
+      const timeZone = (await sourceTimeZone(deps, c.var.orgId, connection, input.timeZone)) ?? 'UTC';
+      const to = new Date();
+      // The last full period and the one running; for an instant metric the last 24 hours, from a whole hour.
+      const from =
+        input.grain === 'instant'
+          ? periodStart(new Date(to.getTime() - 86_400_000), 'instant', timeZone)
+          : resolvePeriod(input.grain === 'week' ? 'last-week' : 'yesterday', timeZone, to).from;
+      let sample: string | null = null;
+      try {
+        const window = { from, to, timeZone };
+        const points = await fetchPoints(deps.env, c.var.orgId, connection, config, window, (s) => (sample = s));
+        return reply(c, 'POST /api/admin/preview', { ok: true, points, sample });
+      } catch (error) {
+        const reason = error instanceof SourceError ? error.reason : 'Fetch failed';
+        return reply(c, 'POST /api/admin/preview', { ok: false, reason, sample });
+      }
+    } finally {
+      const left = previews.get(c.var.orgId)! - 1;
+      if (left) previews.set(c.var.orgId, left);
+      else previews.delete(c.var.orgId);
     }
   });
 
@@ -353,6 +378,7 @@ export function routes(deps: AppDeps): Hono {
       const config = parsed(connectorOf(kind).configSchema, input.config, 'These settings are for another connector');
       refuseWaiting(input.grain, input.rules ?? []);
       requireTimePath(input.grain, kind, config);
+      requireZone(input.grain, zone);
 
       const base = input.name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'metric';
       const taken = await tx.query<{ slug: string }>(
@@ -397,23 +423,28 @@ export function routes(deps: AppDeps): Hono {
     const id = c.req.param('id');
     if (!pathId.safeParse(id).success) throw new NotFound();
 
-    // A new connection may bring another zone; asking the tool stays outside the transaction.
-    const moved = await asAdmin(c, async (tx) => {
-      const [now] = await tx.query<{ connectionId: string | null }>(
-        `SELECT s.connection_id AS "connectionId" FROM metrics m LEFT JOIN metric_sources s ON s.metric_id = m.id
-         WHERE m.id = $1`,
+    // A new connection may bring another zone, and a new grain may need one; asking the tool stays outside the
+    // transaction.
+    const now = await asAdmin(c, async (tx) => {
+      const [now] = await tx.query<{ grain: string; connectionId: string | null }>(
+        `SELECT m.grain, s.connection_id AS "connectionId" FROM metrics m
+         LEFT JOIN metric_sources s ON s.metric_id = m.id WHERE m.id = $1`,
         [id],
       );
       if (!now) throw new NotFound();
-      if (!input.connectionId || input.connectionId === now.connectionId) return null;
-      return live(await findConnection(tx, input.connectionId));
+      const moved = !!input.connectionId && input.connectionId !== now.connectionId;
+      const grain = input.grain ?? now.grain;
+      const needsZone = grain !== 'instant' && (moved || grain !== now.grain);
+      const target = input.connectionId ?? now.connectionId;
+      const ask = target && (moved || (needsZone && !input.timeZone));
+      return { grain, needsZone, connection: ask ? live(await findConnection(tx, target)) : null };
     });
-    const zone = moved
-      ? await sourceTimeZone(deps, c.var.orgId, moved, input.timeZone)
-      : input.timeZone === undefined
-        ? undefined
-        : canonicalTimeZone(input.timeZone);
-    if (zone === null) throw invalid('Unknown time zone');
+    let zone: string | undefined;
+    if (now.connection) zone = await sourceTimeZone(deps, c.var.orgId, now.connection, input.timeZone);
+    else if (input.timeZone !== undefined) {
+      zone = canonicalTimeZone(input.timeZone) ?? undefined;
+      if (!zone) throw invalid('Unknown time zone');
+    }
 
     const metric = await asAdmin(c, async (tx) => {
       const [before] = await tx.query<{ grain: string; archivedAt: Date | null }>(
@@ -425,12 +456,15 @@ export function routes(deps: AppDeps): Hono {
       const grain = input.grain ?? before.grain;
       refuseWaiting(grain, input.rules ?? []);
       if (input.grain && grain !== 'instant') {
-        // Rules that would remain: everyone's personal ones, and the default ones unless this request replaces them.
-        const remaining = await tx.query(
-          `SELECT FROM rules WHERE metric_id = $1 AND for_minutes > 0 AND (person_id IS NOT NULL OR NOT $2) LIMIT 1`,
-          [id, input.rules !== undefined],
-        );
-        refuseWaiting(grain, remaining.map(() => ({ kind: 'threshold', forMinutes: 1 })));
+        if (!input.rules) {
+          const waiting = await tx.query(
+            'SELECT FROM rules WHERE metric_id = $1 AND person_id IS NULL AND for_minutes > 0 LIMIT 1',
+            [id],
+          );
+          if (waiting.length) throw invalid(WAITING);
+        }
+        // People's own rules stop waiting. The admin may not see them, so is told nothing (R77, R10).
+        await tx.query('UPDATE rules SET for_minutes = 0 WHERE metric_id = $1 AND person_id IS NOT NULL', [id]);
       }
 
       await tx.query(
@@ -487,6 +521,7 @@ export function routes(deps: AppDeps): Hono {
         );
         if (saved) requireTimePath(saved.grain, saved.kind, saved.config);
       }
+      if (now.needsZone) requireZone(grain, zone);
 
       const owners = input.ownerIds && (await setOwners(tx, c.var.orgId, c.var.personId, id, input.ownerIds));
       if (input.rules) await setRules(tx, c.var.orgId, id, input.rules);

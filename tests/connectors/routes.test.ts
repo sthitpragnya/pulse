@@ -117,7 +117,7 @@ const input = (connectionId: string, over: object = {}) => ({
   ...over,
 });
 /** A day or week metric takes the tool's own time for its number (R67). */
-const forGrain = (grain: string) => ({ grain, config: config('/n', { timestampPath: 'data.at' }) });
+const forGrain = (grain: string) => ({ grain, timeZone: 'UTC', config: config('/n', { timestampPath: 'data.at' }) });
 const createMetric = async (connectionId: string, over: object = {}) =>
   (await ok('POST', '/api/admin/metrics', input(connectionId, over))).metric;
 const listed = async (metricId: string) =>
@@ -617,14 +617,18 @@ describe('metrics', () => {
     expect(await patch(metric.id, { grain })).toMatchObject(refused);
     expect((await listed(metric.id)).grain).toBe('instant');
     // replacing the default rules in the same request removes the obstacle
-    expect((await patch(metric.id, { grain, rules: [above(5)] })).status).toBe(200);
+    expect((await patch(metric.id, { grain, timeZone: 'UTC', rules: [above(5)] })).status).toBe(200);
 
-    // somebody's personal rule, which this request cannot replace
+    // somebody's personal rule stops waiting, and the admin is not told it exists (R77)
     const personal = await createMetric(connection.id, { config: forGrain(grain).config });
     await rows(`INSERT INTO rules (org_id, metric_id, person_id, kind, op, threshold, for_minutes)
       VALUES ('${ids.org}', '${personal.id}', '${ids.rev}', 'threshold', '>', 1, 5)`);
-    expect(await patch(personal.id, { grain, rules: [] })).toMatchObject(refused);
-    expect((await listed(personal.id)).grain).toBe('instant');
+    const done = await patch(personal.id, { grain, timeZone: 'UTC', rules: [] });
+    expect(done).toMatchObject({ status: 200, json: { metric: { grain, rules: [] } } });
+    const theirs = await rows(`SELECT for_minutes FROM rules WHERE metric_id = '${personal.id}' AND person_id = '${ids.rev}'`);
+    expect(theirs).toEqual([{ for_minutes: 0 }]);
+    const said = (await auditRows()).filter((a) => a.target === personal.id).map((a) => a.detail);
+    expect(said.join()).not.toMatch(/minutes|personal/i);
   });
 
   it('allows for_minutes on an instant metric', async () => {

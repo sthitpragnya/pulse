@@ -161,12 +161,14 @@ describe('generic connector', () => {
     ]);
   });
 
-  it('combines rows that share a time, reading a time without an offset as UTC', async () => {
+  it('combines rows that share a time, reading a time without an offset in the zone of the window', async () => {
     const data = [
-      { at: '2026-12-01T01:00:00', count: 2 },
+      { at: '2026-12-01T06:30:00', count: 2 },
       { at: '2026-12-01T01:00:00Z', count: 3 },
     ];
-    expect(await run(context({ data }).ctx, { valuePath: 'data[*].count', timestampPath: 'data[*].at' })).toEqual([
+    const zoned = { ...window, timeZone: 'Asia/Kolkata' };
+    const rowsConfig = config({ valuePath: 'data[*].count', timestampPath: 'data[*].at' });
+    expect(await generic().fetch(context({ data }).ctx, { token: TOKEN }, rowsConfig, zoned)).toEqual([
       { ts: new Date('2026-12-01T01:00:00Z'), value: 5 },
     ]);
   });
