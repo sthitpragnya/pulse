@@ -1,13 +1,14 @@
 import type { AppDeps } from '../contracts/deps.ts';
 import type { OutboundMessage } from '../contracts/messages.ts';
 import { log } from '../lib/log.ts';
-import { withTimeout } from './fetch.ts';
+import { LATE_HOURS } from './digests.ts';
 import { render } from './render.ts';
 
 const AT_ONCE = 8;
 const SEND_TIMEOUT_MS = 20_000;
 // After the 1st, 2nd and 3rd failed attempt; the 4th is the last.
 const RETRY_MINUTES = [1, 5, 15];
+const ATTEMPTS = RETRY_MINUTES.length + 1;
 
 // A 'sending' row this old was claimed by a worker that died.
 const DUE = `((status = 'pending' AND not_before <= $1) OR (status = 'sending' AND claimed_at <= $1::timestamptz - interval '5 minutes'))`;
@@ -16,18 +17,23 @@ type Row = { id: string; org: string };
 type Claimed = {
   kind: string;
   personId: string;
-  payload: { metricId?: string };
+  payload: { metricId?: string; at?: string };
   attempts: number;
   thread?: { channel: string; ts: string };
 };
 
 async function claim(deps: AppDeps, row: Row, now: Date): Promise<Claimed | null> {
   return deps.db.asOrg(row.org, async (tx) => {
-    const [found] = await tx.query<{ kind: string; key: string }>(
-      `SELECT kind, dedupe_key AS key FROM outbox WHERE id = $2 AND ${DUE} FOR UPDATE SKIP LOCKED`,
+    const [found] = await tx.query<{ kind: string; key: string; status: string; attempts: number }>(
+      `SELECT kind, dedupe_key AS key, status, attempts FROM outbox WHERE id = $2 AND ${DUE} FOR UPDATE SKIP LOCKED`,
       [now, row.id],
     );
     if (!found) return null;
+    // Sends that never answered, every time: stop rather than take it up for ever.
+    if (found.status === 'sending' && found.attempts >= ATTEMPTS) {
+      await tx.query(`UPDATE outbox SET status = 'failed' WHERE id = $1`, [row.id]);
+      return null;
+    }
     let thread: Claimed['thread'];
     if (found.kind === 'alert_resolved') {
       // It answers the "fired" message: after it, in its thread, and never without it.
@@ -64,9 +70,13 @@ async function compose(deps: AppDeps, org: string, c: Claimed): Promise<Outbound
   return source?.reason ? { ...msg, lines: [...msg.lines, `Reason: ${source.reason}`] } : null;
 }
 
-async function deliver(deps: AppDeps, row: Row, now: Date) {
+type Result = Awaited<ReturnType<AppDeps['messenger']['sendDm']>>;
+
+/** `blocked`: organizations the messenger has rate limited during this run. */
+async function deliver(deps: AppDeps, row: Row, now: Date, blocked: Set<string>) {
   const c = await claim(deps, row, now);
   if (!c) return;
+  const ids = { orgId: row.org, outboxId: row.id };
   // Only while the claim is still this one: a removed person's row stays skipped, a re-claimed one is not ours.
   const finish = (status: string, notBefore: Date | null = null, sent?: { channel: string; ts: string }) =>
     deps.db.asOrg(row.org, (tx) =>
@@ -76,39 +86,67 @@ async function deliver(deps: AppDeps, row: Row, now: Date) {
         [row.id, now, status, notBefore, sent?.channel ?? null, sent?.ts ?? null],
       ),
     );
+  const answered = async (result: Result) => {
+    if (!('undeliverable' in result)) return finish('sent', null, result);
+    log.error('message undeliverable', { ...ids, reason: result.undeliverable });
+    return finish('failed');
+  };
+  const refused = async (error: unknown) => {
+    log.error('delivery failed', { ...ids, error });
+    const { retryAfter } = (error ?? {}) as { retryAfter?: unknown };
+    if (typeof retryAfter === 'number' && Number.isFinite(retryAfter)) {
+      // A rate limit is not a failed attempt, and everything waiting for this organization waits it out (R87).
+      blocked.add(row.org);
+      const until = new Date(now.getTime() + retryAfter * 1000);
+      return deps.db.asOrg(row.org, async (tx) => {
+        await tx.query(
+          `UPDATE outbox SET status = 'pending', attempts = attempts - 1 WHERE id = $1 AND status = 'sending'
+             AND claimed_at = $2`,
+          [row.id, now],
+        );
+        await tx.query(`UPDATE outbox SET not_before = $1 WHERE status = 'pending' AND not_before < $1`, [until]);
+      });
+    }
+    const wait = RETRY_MINUTES[c.attempts - 1];
+    if (wait === undefined) return finish('failed');
+    return finish('pending', new Date(now.getTime() + wait * 60_000));
+  };
+
+  if (c.kind === 'digest' && now.getTime() - Date.parse(c.payload.at ?? '') > LATE_HOURS * 3_600_000) {
+    return finish('skipped');
+  }
+  let send: Promise<Result>;
   try {
     const msg = await compose(deps, row.org, c);
-    if (!msg) return void (await finish('skipped'));
-    const result = await withTimeout(
-      deps.messenger.sendDm(c.personId, msg, c.thread && { thread: c.thread }),
-      SEND_TIMEOUT_MS,
-    );
-    if ('undeliverable' in result) await finish('failed');
-    else await finish('sent', null, result);
+    if (!msg) return finish('skipped');
+    send = deps.messenger.sendDm(c.personId, msg, c.thread && { thread: c.thread });
   } catch (error) {
-    log.error('delivery failed', { orgId: row.org, outboxId: row.id, error });
-    const wait = RETRY_MINUTES[c.attempts - 1];
-    if (wait === undefined) return void (await finish('failed'));
-    const { retryAfter } = (error ?? {}) as { retryAfter?: unknown };
-    const seconds = Math.max(wait * 60, typeof retryAfter === 'number' ? retryAfter : 0);
-    await finish('pending', new Date(now.getTime() + seconds * 1000));
+    return refused(error);
   }
+  const done = send.then(answered, refused).catch((error) => log.error('delivery not recorded', { ...ids, error }));
+  // A slow send frees its lane, and records its result whenever it comes. Until then the row stays 'sending', so it
+  // is not sent twice; a send that really hangs is taken up again after 5 minutes.
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([done, new Promise<void>((resolve) => (timer = setTimeout(resolve, SEND_TIMEOUT_MS)))]);
+  clearTimeout(timer);
 }
 
-/** Sends what is due, several at once, so that one slow send does not hold up the rest. */
+/** Sends what is due, alerts before digests, several at once so that one slow send does not hold up the rest. */
 export async function deliverDue(deps: AppDeps, now: Date): Promise<void> {
   const due = await deps.db.asPlatform((tx) =>
-    tx.query<Row>(`SELECT id, org_id AS org FROM outbox WHERE ${DUE} ORDER BY not_before, id`, [now]),
+    tx.query<Row>(`SELECT id, org_id AS org FROM outbox WHERE ${DUE} ORDER BY kind = 'digest', not_before, id`, [now]),
   );
   const started = performance.now();
   let next = 0;
+  const blocked = new Set<string>();
   const lane = async () => {
     while (next < due.length) {
       const row = due[next++]!;
+      if (blocked.has(row.org)) continue;
       // Claims are dated when made, not when the run began, or a long run's claims would look abandoned.
       const at = new Date(now.getTime() + Math.floor((performance.now() - started) / 1000) * 1000);
       // A row left 'sending' is taken again after 5 minutes.
-      await deliver(deps, row, at).catch((error) =>
+      await deliver(deps, row, at, blocked).catch((error) =>
         log.error('delivery failed', { orgId: row.org, outboxId: row.id, error }),
       );
     }

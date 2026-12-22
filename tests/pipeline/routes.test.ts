@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { api } from '../../src/contracts/api.ts';
 import { evaluateRules } from '../../src/pipeline/rules.ts';
+import { rebuildRollups, rollUp } from '../../src/pipeline/retention.ts';
+import { spyDb, type Query } from './delivery.ts';
 import { testApp } from '../helpers/app.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
 import { insert, seedPersonas } from '../helpers/seed.ts';
@@ -405,5 +407,119 @@ describe('what owners change', () => {
       expect(res).toEqual({ status: 404, body: { error: 'not_found' } });
     }
     expect(await s.owners()).toEqual([s.w.owner]);
+  });
+});
+
+describe('days are the metric\'s own, and honest (R88)', () => {
+  /** 1 every hour of the last 35 UTC days, rolled up as a fetch would, seen by someone far from UTC. */
+  async function steady(zone: string) {
+    const s = await setup({ grain: 'instant' });
+    await s.w.run('UPDATE persons SET time_zone = $2 WHERE id = $1', [s.w.owner, zone]);
+    const hours = Array.from({ length: 35 * 24 }, (_, i) => point(new Date(daysAgo(34).getTime() + i * 3_600_000), 1));
+    await t.db.asOrg(s.w.org, async (tx) => {
+      await tx.query(
+        `INSERT INTO datapoints (org_id, metric_id, ts, value)
+         SELECT app.current_org(), $1, ts, 1 FROM unnest($2::timestamptz[]) AS ts`,
+        [s.m.id, hours.map((p) => p.ts)],
+      );
+      await rollUp(tx, s.m.id, hours.map((p) => p.ts), NOW);
+    });
+    return s;
+  }
+
+  it.each(['America/New_York', 'Asia/Kolkata'])('draws whole days only for a person in %s', async (zone) => {
+    const s = await steady(zone);
+    const home = (await s.owner('GET /api/home')).body;
+    expect(home.metrics[0].spark).toEqual(Array(30).fill(24));
+    const chart = (await s.owner('GET /api/metrics/:id/series', s.id)).body;
+    expect(chart.points.map((p: any) => p.value)).toEqual(Array(7).fill(24));
+  });
+
+  it('marks a day that has not settled, on Home, the metric page and its chart', async () => {
+    const s = await setup({ settle: 48 * 60 });
+    await s.w.store(s.m.id, point(daysAgo(1), 180));
+    const label = 'yesterday, early figure';
+    expect((await s.owner('GET /api/home')).body.metrics[0].periodLabel).toBe(label);
+    expect((await s.owner('GET /api/metrics/:id', s.id)).body.metric.periodLabel).toBe(label);
+    const chart = (await s.owner('GET /api/metrics/:id/series', s.id)).body;
+    expect(chart.period.label).toBe('last 7d, early figure');
+  });
+
+  it('marks a day last read before it settled, and no other', async () => {
+    const s = await setup();
+    await s.w.store(s.m.id, point(daysAgo(1), 180));
+    expect((await s.owner('GET /api/metrics/:id', s.id)).body.metric.periodLabel).toBe('yesterday');
+    await s.w.run('UPDATE datapoints SET created_at = $2 WHERE metric_id = $1', [s.m.id, daysAgo(1)]);
+    expect((await s.owner('GET /api/metrics/:id', s.id)).body.metric.periodLabel).toBe('yesterday, early figure');
+  });
+
+  it('rebuilds daily totals after a zone change, leaving days past the raw limit alone', async () => {
+    const s = await setup({ grain: 'instant' });
+    // 20:00Z is already the next day in Kolkata.
+    const at = new Date(daysAgo(3).getTime() + 20 * 3_600_000);
+    const old = daysAgo(200);
+    await s.w.store(s.m.id, point(at, 5));
+    await t.db.asOrg(s.w.org, (tx) => rollUp(tx, s.m.id, [at], NOW));
+    await s.w.run(
+      `INSERT INTO rollups_daily (org_id, metric_id, day, avg, sum, last, min, max, count)
+       VALUES ($1, $2, $3, 9, 9, 9, 9, 9, 1)`,
+      [s.w.org, s.m.id, old.toISOString().slice(0, 10)],
+    );
+    await s.w.run(`UPDATE metrics SET time_zone = 'Asia/Kolkata' WHERE id = $1`, [s.m.id]);
+    await t.db.asOrg(s.w.org, (tx) => rebuildRollups(tx, s.m.id, NOW));
+    expect(await s.w.run('SELECT day, sum FROM rollups_daily WHERE metric_id = $1 ORDER BY day', [s.m.id])).toEqual([
+      { day: old.toISOString().slice(0, 10), sum: 9 },
+      { day: daysAgo(2).toISOString().slice(0, 10), sum: 5 },
+    ]);
+  });
+});
+
+describe('smaller things', () => {
+  it('asks no more per metric on Home than the shared comparison does', async () => {
+    const queries = async (metrics: number) => {
+      const s = await setup();
+      for (let i = 1; i < metrics; i++) await s.w.metric({ grain: 'day' });
+      const log: Query[] = [];
+      const { app } = testApp({ db: spyDb(t.db, log), as: { accountId: randomUUID(), personId: s.w.owner, orgId: s.w.org } });
+      expect((await app.request('/api/home')).status).toBe(200);
+      return log.length;
+    };
+    const one = await queries(1);
+    expect((await queries(6)) - one).toBe(5 * 4);
+  });
+
+  it("puts a person's own alert on Home though they do not follow the metric", async () => {
+    const s = await setup({ grain: 'instant' });
+    await s.w.rule(s.m.id, { person_id: s.alerter });
+    await s.w.store(s.m.id, point(NOW, 600));
+    await t.db.asOrg(s.w.org, (tx) => evaluateRules(tx, s.m.id, NOW));
+    const home = (await s.alert('GET /api/home')).body;
+    expect(home.metrics).toEqual([]);
+    expect(home.alerts).toMatchObject([{ metricId: s.m.id }]);
+  });
+
+  it('writes no audit row for a change of nothing', async () => {
+    const s = await setup();
+    expect((await s.owner('PATCH /api/metrics/:id', s.id, {})).status).toBe(200);
+    expect(await s.audits()).toEqual([]);
+  });
+
+  it('does not wait for a fetch that is storing points', async () => {
+    const s = await setup();
+    let release!: () => void;
+    let storing!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const under = new Promise<void>((resolve) => (storing = resolve));
+    const fetch = t.db.asOrg(s.w.org, async (tx) => {
+      await tx.query('INSERT INTO datapoints (org_id, metric_id, ts, value) VALUES ($1, $2, $3, 1)', [s.w.org, s.m.id, NOW]);
+      storing();
+      await held;
+    });
+    await under;
+    const follow = s.view('PUT /api/metrics/:id/follow', s.id);
+    const first = await Promise.race([follow, new Promise((resolve) => setTimeout(() => resolve('blocked'), 1000))]);
+    release();
+    await Promise.all([fetch, follow]);
+    expect(first).toMatchObject({ status: 200 });
   });
 });

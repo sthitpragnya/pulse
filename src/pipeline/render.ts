@@ -1,12 +1,11 @@
 // What a message says, read as its recipient: row security and app.access decide what there is to say.
 import { z } from 'zod';
-import type { Point } from '../contracts/connector.ts';
 import type { OutboundMessage } from '../contracts/messages.ts';
 import { metricLink } from '../contracts/paths.ts';
 import type { Tx } from '../lib/db.ts';
 import { formatValue, sparkline } from '../metrics/format.ts';
-import { comparisonPeriod, type PeriodName, periodTimeZone, resolvePeriod } from '../metrics/periods.ts';
-import { compare, getSeries, type MetricSummary } from '../metrics/query.ts';
+import { comparisonPeriod, type PeriodName, resolvePeriod } from '../metrics/periods.ts';
+import { compare, type MetricSummary } from '../metrics/query.ts';
 
 export type Listed = MetricSummary & {
   level: 1 | 2 | 3;
@@ -34,22 +33,55 @@ export function listMetrics(tx: Tx): Promise<Listed[]> {
 /** Home and the digest show what a person owns or follows. */
 export const isMine = (m: Listed) => m.followed || m.level === 3;
 
-export async function personZone(tx: Tx): Promise<string> {
-  const [row] = await tx.query<{ zone: string }>(
-    'SELECT time_zone AS zone FROM persons WHERE id = app.current_person()',
+export type Status = {
+  id: string;
+  lastSuccessAt: Date | null;
+  pausedReason: string | null;
+  /** The last day or week before `until` is not settled, or was last read before it was (R88). */
+  early: boolean;
+  /** The daily totals of the 30 days before `until`, days in the metric's zone. */
+  spark: number[];
+};
+
+/** Everything about many metrics that one query can answer, each up to its own time. */
+export function statuses(tx: Tx, asked: { id: string; until: Date }[], now: Date): Promise<Status[]> {
+  return tx.query<Status>(
+    `SELECT m.id, s.last_success_at AS "lastSuccessAt", s.paused_reason AS "pausedReason",
+       ((m.grain <> 'instant' OR q.until < $3) AND q.until + make_interval(mins => m.settle_minutes) > $3)
+       OR (m.grain <> 'instant' AND EXISTS (
+         SELECT FROM datapoints d WHERE d.metric_id = m.id AND d.ts < q.until
+           AND d.ts >= ((q.until AT TIME ZONE m.time_zone)
+             - CASE m.grain WHEN 'week' THEN interval '7 days' ELSE interval '1 day' END) AT TIME ZONE m.time_zone
+           AND d.created_at < q.until + make_interval(mins => m.settle_minutes))) AS early,
+       ARRAY(
+         SELECT CASE m.rollup WHEN 'sum' THEN r.sum WHEN 'avg' THEN r.avg WHEN 'max' THEN r.max ELSE r.last END
+         FROM rollups_daily r
+         WHERE r.metric_id = m.id AND r.day >= (q.until AT TIME ZONE m.time_zone)::date - 30
+           AND r.day < (q.until AT TIME ZONE m.time_zone)::date
+         ORDER BY r.day) AS spark
+     FROM unnest($1::uuid[], $2::timestamptz[]) AS q(id, until)
+     JOIN metrics m ON m.id = q.id
+     LEFT JOIN metric_sources s ON s.metric_id = m.id`,
+    [asked.map((a) => a.id), asked.map((a) => a.until), now],
   );
-  return row!.zone;
 }
 
-/** A period of the metric, its value against the one before, and the daily points of the 30 days up to its end. */
-export async function figures(tx: Tx, m: Listed, name: PeriodName, zone: string, now: Date) {
-  const tz = periodTimeZone(m, zone);
-  const period = resolvePeriod(name, tz, now);
-  const result = await compare(tx, m.id, period, comparisonPeriod(period, name, 'previous', tz));
-  const month = resolvePeriod('last-30d', tz, now);
-  const points: Point[] =
-    (await getSeries(tx, m.id, { ...month, to: name === 'last-24h' ? month.to : period.to }, 'day')) ?? [];
-  return { period, value: result?.a ?? null, deltaPct: result?.deltaPct ?? null, spark: points.map((p) => p.value) };
+/**
+ * For each metric: a period in its own zone (R88), the value against the one before, and its status. The values come
+ * from the shared metric functions, one metric after the other: a transaction has one connection.
+ */
+export async function figures(tx: Tx, metrics: Listed[], name: (m: Listed) => PeriodName, now: Date) {
+  const periods = metrics.map((m) => resolvePeriod(name(m), m.timeZone, now));
+  const status = new Map(
+    (await statuses(tx, metrics.map((m, i) => ({ id: m.id, until: periods[i]!.to })), now)).map((s) => [s.id, s]),
+  );
+  const out = [];
+  for (const [i, m] of metrics.entries()) {
+    const period = periods[i]!;
+    const result = await compare(tx, m.id, period, comparisonPeriod(period, name(m), 'previous', m.timeZone));
+    out.push({ m, period, value: result?.a ?? null, deltaPct: result?.deltaPct ?? null, ...status.get(m.id)! });
+  }
+  return out;
 }
 
 const PREVIOUS = { instant: ['yesterday', 'day'], day: ['yesterday', 'day'], week: ['last-week', 'week'] } as const;
@@ -57,42 +89,27 @@ const PREVIOUS = { instant: ['yesterday', 'day'], day: ['yesterday', 'day'], wee
 async function digest(tx: Tx, at: Date, baseUrl: string): Promise<OutboundMessage | null> {
   const metrics = (await listMetrics(tx)).filter(isMine);
   if (!metrics.length) return null;
-  const zone = await personZone(tx);
-  const lines: string[] = [];
-  for (const m of metrics) {
-    const [name, unit] = PREVIOUS[m.grain];
-    const f = await figures(tx, m, name, zone, at);
+  const lines = (await figures(tx, metrics, (m) => PREVIOUS[m.grain][0], at)).map((f) => {
+    const { m } = f;
     const link = metricLink(baseUrl, m.id);
-    if (f.value === null) {
-      lines.push(`${m.name}: no data yet ${link}`);
-      continue;
-    }
-    // Early: not settled yet, or (day and week) a value last read before it had, so it may be a partial count.
-    const settled = new Date(f.period.to.getTime() + m.settleMinutes * 60_000);
-    const early =
-      settled > at ||
-      (m.grain !== 'instant' &&
-        (
-          await tx.query('SELECT 1 FROM datapoints WHERE metric_id = $1 AND ts >= $2 AND ts < $3 AND created_at < $4', [
-            m.id,
-            f.period.from,
-            f.period.to,
-            settled,
-          ])
-        ).length > 0);
+    if (f.value === null) return `${m.name}: no data yet ${link}`;
     const delta =
       f.deltaPct === null
         ? ''
-        : ` (${f.deltaPct > 0 ? '+' : ''}${formatValue(f.deltaPct / 100, 'percent')} vs previous ${unit})`;
-    lines.push(
-      `${m.name}: ${formatValue(f.value, m.unit)}${delta}${early ? ', early figure' : ''} ${sparkline(f.spark)} ${link}`,
-    );
-  }
+        : ` (${f.deltaPct > 0 ? '+' : ''}${formatValue(f.deltaPct / 100, 'percent')} vs previous ${PREVIOUS[m.grain][1]})`;
+    return `${m.name}: ${formatValue(f.value, m.unit)}${delta}${f.early ? ', early figure' : ''} ${sparkline(f.spark)} ${link}`;
+  });
   return { text: 'Your daily digest', lines, buttons: [] };
 }
 
 const alertPayload = z.object({ alertId: z.uuid() });
-const failingPayload = z.object({ metricId: z.uuid() });
+const failingPayload = z.object({ metricId: z.uuid(), at: z.coerce.date().optional() });
+
+function duration(ms: number) {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 120) return `${minutes} minutes`;
+  return minutes < 48 * 60 ? `${Math.floor(minutes / 60)} hours` : `${Math.floor(minutes / 1440)} days`;
+}
 
 /** Null when the alert is gone, its source paused, or the reader is no longer one its rule speaks to. */
 async function alert(tx: Tx, kind: string, alertId: string, baseUrl: string): Promise<OutboundMessage | null> {
@@ -102,13 +119,9 @@ async function alert(tx: Tx, kind: string, alertId: string, baseUrl: string): Pr
     name: string;
     unit: string;
     ruleKind: 'threshold' | 'stale';
-    op: string;
-    threshold: number;
-    staleMinutes: number;
     value: number | null;
   }>(
-    `SELECT m.id AS "metricId", m.name, m.unit, r.kind AS "ruleKind", r.op, r.threshold,
-       r.stale_minutes AS "staleMinutes", a.value
+    `SELECT m.id AS "metricId", m.name, m.unit, r.kind AS "ruleKind", a.value
      FROM alerts a JOIN rules r ON r.id = a.rule_id JOIN metrics m ON m.id = r.metric_id
      WHERE a.id = $1
        AND app.effective_level(app.current_person(), m.id) >= CASE WHEN r.person_id IS NULL THEN 3 ELSE 2 END
@@ -116,26 +129,28 @@ async function alert(tx: Tx, kind: string, alertId: string, baseUrl: string): Pr
     [alertId],
   );
   if (!row) return null;
+  // Nothing of the rule's limits: it may have been edited since it fired.
   const what =
-    row.ruleKind === 'stale'
-      ? `no update for ${row.staleMinutes} minutes`
-      : `${row.value === null ? '' : `${formatValue(row.value, row.unit)}, `}${row.op} ${formatValue(row.threshold, row.unit)}`;
+    row.ruleKind === 'stale' || row.value === null
+      ? `${row.name} has stopped updating`
+      : `${row.name}: ${formatValue(row.value, row.unit)}`;
   const text = kind === 'alert_resolved' ? `Resolved: ${row.name}` : `Alert: ${row.name}`;
-  const lines = [kind === 'alert_resolved' ? `${row.name} is back to normal.` : `${row.name}: ${what}`];
+  const lines = [kind === 'alert_resolved' ? `${row.name} is back to normal.` : what];
   return { text, lines, buttons: [{ id: 'open', label: 'Open', value: metricLink(baseUrl, row.metricId) }] };
 }
 
 /** The reason is not here: a person cannot read last_error, so delivery adds it after this check. */
-async function failing(tx: Tx, metricId: string, baseUrl: string): Promise<OutboundMessage | null> {
-  const [row] = await tx.query<{ name: string }>(
-    `SELECT m.name FROM metrics m JOIN metric_sources s ON s.metric_id = m.id
+async function failing(tx: Tx, metricId: string, at: Date | undefined, baseUrl: string): Promise<OutboundMessage | null> {
+  const [row] = await tx.query<{ name: string; since: Date | null }>(
+    `SELECT m.name, s.last_success_at AS since FROM metrics m JOIN metric_sources s ON s.metric_id = m.id
      WHERE m.id = $1 AND s.paused_reason IS NULL AND app.effective_level(app.current_person(), m.id) = 3`,
     [metricId],
   );
   if (!row) return null;
+  const silent = at && row.since ? ` for ${duration(at.getTime() - row.since.getTime())}` : '';
   return {
     text: `${row.name} is not updating`,
-    lines: [`${row.name} has failed to update several times in a row.`],
+    lines: [`${row.name} has not updated${silent}.`],
     buttons: [{ id: 'open', label: 'Open', value: metricLink(baseUrl, metricId) }],
   };
 }
@@ -159,5 +174,5 @@ export async function render(
     return p.success ? alert(tx, kind, p.data.alertId, baseUrl) : null;
   }
   const p = failingPayload.safeParse(payload);
-  return kind === 'source_failing' && p.success ? failing(tx, p.data.metricId, baseUrl) : null;
+  return kind === 'source_failing' && p.success ? failing(tx, p.data.metricId, p.data.at, baseUrl) : null;
 }

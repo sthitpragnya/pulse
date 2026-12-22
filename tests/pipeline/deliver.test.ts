@@ -7,8 +7,9 @@ import { runFetchTick } from '../../src/pipeline/fetch.ts';
 import { SourceError } from '../../src/contracts/connector.ts';
 import { randomUUID } from 'node:crypto';
 import { testApp } from '../helpers/app.ts';
-import { createTestDb, type TestDb } from '../helpers/db.ts';
-import { createAccount } from '../helpers/seed.ts';
+import { createTestDb, ownerQuery, type TestDb } from '../helpers/db.ts';
+import { createAccount, insert } from '../helpers/seed.ts';
+import { log as appLog } from '../../src/lib/log.ts';
 import { alerting, drop, env, fakeMessenger, revoke, rows, sendDeps, spyDb, type Query } from './delivery.ts';
 import { at, depsFor, quiet, T0, world, type World } from './world.ts';
 
@@ -290,7 +291,7 @@ describe('a failing source', () => {
 });
 
 describe('a send that hangs', () => {
-  it('does not hold up the others, and is retried after its timeout', async () => {
+  it('does not hold up the others, and is taken up again only after 5 minutes', async () => {
     const all = [await fired(), await fired(), await fired()];
     const f = fake();
     const ok = f.fake.handle;
@@ -311,7 +312,42 @@ describe('a send that hangs', () => {
     } finally {
       vi.useRealTimers();
     }
-    expect(await only(all[0]!.w, 'alert_fired')).toMatchObject({ status: 'pending', attempts: 1, not_before: at(1) });
+    expect(await only(all[0]!.w, 'alert_fired')).toMatchObject({ status: 'sending', attempts: 1 });
+    f.fake.handle = ok;
+    await f.run(at(4));
+    expect(f.to(stuck)).toHaveLength(1);
+    await f.run(at(6));
+    expect(f.to(stuck)).toHaveLength(2);
+    expect((await only(all[0]!.w, 'alert_fired')).status).toBe('sent');
+  });
+
+  it('records a result that arrives after the timeout, and so sends once', async () => {
+    const { w } = await fired();
+    const f = fake();
+    let answer!: (result: { channel: string; ts: string }) => void;
+    f.fake.handle = () => new Promise((resolve) => (answer = resolve));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const run = f.run(T0);
+      await vi.waitFor(() => expect(f.calls).toHaveLength(1), { timeout: 5000 });
+      await vi.advanceTimersByTimeAsync(20_000);
+      await run;
+    } finally {
+      vi.useRealTimers();
+    }
+    answer({ channel: 'D-late', ts: '9.9' });
+    await vi.waitFor(async () => expect((await only(w, 'alert_fired')).status).toBe('sent'));
+    await f.run(at(10));
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it('gives up on a row that never answers', async () => {
+    const { w } = await fired();
+    await w.run(`UPDATE outbox SET status = 'sending', claimed_at = $1, attempts = 4`, [T0]);
+    const f = fake();
+    await f.run(at(6));
+    expect(f.calls).toEqual([]);
+    expect((await only(w, 'alert_fired')).status).toBe('failed');
   });
 });
 
@@ -335,5 +371,159 @@ describe('an invited owner', () => {
     await m.resolve(at(1));
     await m.fire(at(2));
     expect(await rows(w, invited!.id)).toMatchObject([{ kind: 'alert_fired', status: 'pending' }]);
+  });
+});
+
+describe('a rate limit (R87)', () => {
+  /** A messenger that takes 50 messages a minute of the given clock, and says how long to wait. */
+  function limited(f: ReturnType<typeof fake>, clock: () => Date) {
+    const ok = f.fake.handle;
+    const used = new Map<number, number>();
+    f.fake.handle = async (person) => {
+      const now = clock().getTime();
+      const minute = Math.floor(now / 60_000);
+      const n = (used.get(minute) ?? 0) + 1;
+      used.set(minute, n);
+      if (n > 50) throw Object.assign(new Error('rate limited'), { retryAfter: 60 - (now % 60_000) / 1000 });
+      return ok(person);
+    };
+  }
+
+  it('costs no attempt, loses no digest, and lets an alert pass the burst', async () => {
+    const w = await world(t);
+    const m = await alerting(t, w);
+    await t.db.asOrg(w.org, async (tx) => {
+      for (let i = 0; i < 299; i++) {
+        const [p] = await tx.query<{ id: string }>(
+          `INSERT INTO persons (org_id, account_id, email, status) VALUES ($1, NULL, $2, 'invited') RETURNING id`,
+          [w.org, `p${i}-${w.org}@pipeline.test`],
+        );
+        const account = await createAccount(t.db, `a${i}-${w.org}@pipeline.test`);
+        await tx.query(`UPDATE persons SET status = 'active', account_id = $2 WHERE id = $1`, [p!.id, account]);
+        await insert(tx, 'subscriptions', { org_id: w.org, person_id: p!.id, metric_id: m.id });
+        await insert(tx, 'grants', {
+          org_id: w.org,
+          granted_by: w.admin,
+          who_kind: 'person',
+          person_id: p!.id,
+          metric_id: m.id,
+          level: 1,
+        });
+      }
+    });
+    await queueDigests(sendDeps(t.db, fake().messenger), T0);
+    await w.run(`UPDATE outbox SET status = 'skipped' WHERE person_id = $1`, [w.admin]);
+    expect((await rows(w, undefined, 'digest')).filter((r) => r.status === 'pending')).toHaveLength(300);
+
+    const f = fake();
+    let now = T0;
+    limited(f, () => now);
+    const fired = at(0.25);
+    let sentAt: Date | undefined;
+    for (; now <= at(10); now = at(0.25, now)) {
+      if (now.getTime() === fired.getTime()) await m.fire(fired);
+      await f.run(now);
+      if (!sentAt && now >= fired && (await rows(w, undefined, 'alert_fired'))[0]?.status === 'sent') sentAt = now;
+    }
+    expect(sentAt! <= at(2, fired)).toBe(true);
+    const all = await rows(w);
+    expect(all.filter((r) => r.kind === 'digest' && r.status === 'sent')).toHaveLength(300);
+    expect(Math.max(...all.map((r) => r.attempts))).toBe(1);
+  });
+
+  it('makes a refused alert wait for retryAfter, not the usual minute, at no cost', async () => {
+    const { w } = await fired();
+    const f = fake();
+    f.fake.handle = broken({ retryAfter: 20 });
+    await f.run(T0);
+    expect(await only(w, 'alert_fired')).toMatchObject({ status: 'pending', attempts: 0, not_before: at(1 / 3) });
+  });
+
+  it('holds back everything else waiting for that organization, and no other', async () => {
+    const limitedOrg = await fired();
+    const other = await fired();
+    await queueDigests(sendDeps(t.db, fake().messenger), T0);
+    const f = fake();
+    const ok = f.fake.handle;
+    f.fake.handle = (person) => (person === limitedOrg.w.owner ? broken({ retryAfter: 600 })() : ok(person));
+    // Not due yet, so not tried now: it waits out the limit all the same.
+    await limitedOrg.w.run(`UPDATE outbox SET not_before = $1 WHERE kind = 'digest' AND person_id = $2`, [
+      at(5),
+      limitedOrg.w.owner,
+    ]);
+    await f.run(T0);
+    for (const row of await rows(limitedOrg.w)) {
+      if (row.status === 'pending') expect(row.not_before).toEqual(at(10));
+    }
+    expect((await only(limitedOrg.w, 'digest')).not_before).toEqual(at(10));
+    expect((await only(other.w, 'alert_fired')).status).toBe('sent');
+  });
+});
+
+describe('what a message says', () => {
+  it('skips a digest queued more than 6 hours ago', async () => {
+    const w = await world(t);
+    await w.metric();
+    const f = fake();
+    await queueDigests(sendDeps(t.db, f.messenger), T0);
+    await f.run(at(26 * 60));
+    expect(f.to(w.owner)).toEqual([]);
+    expect((await only(w, 'digest')).status).toBe('skipped');
+  });
+
+  it('does not quote a limit that was edited after the alert fired', async () => {
+    const { w } = await fired();
+    await w.run('UPDATE rules SET threshold = 1000');
+    const f = fake();
+    await f.run(T0);
+    expect(JSON.stringify(f.calls[0]!.msg)).toContain('600');
+    expect(JSON.stringify(f.calls[0]!.msg)).not.toContain('1,000');
+  });
+
+  it('says for how long a failing source has been silent', async () => {
+    const w = await world(t);
+    await w.metric({ lastSuccessAt: at(-100) });
+    const deps = depsFor(t, async () => {
+      throw new SourceError('permission denied');
+    });
+    for (const minute of [0, 10, 20]) await runFetchTick(deps, at(minute));
+    const f = fake();
+    await f.run(at(20));
+    expect(f.calls[0]!.msg.lines.join(' ')).toContain('has not updated for 2 hours');
+  });
+
+  it('logs why a message could not be delivered', async () => {
+    await fired();
+    const f = fake();
+    f.fake.handle = async () => ({ undeliverable: 'no Slack identity' });
+    const logged = vi.spyOn(appLog, 'error').mockImplementation(() => {});
+    try {
+      await f.run(T0);
+      expect(logged).toHaveBeenCalledWith('message undeliverable', expect.objectContaining({ reason: 'no Slack identity' }));
+    } finally {
+      logged.mockRestore();
+    }
+  });
+});
+
+describe('the number of queries', () => {
+  async function digestQueries(metrics: number) {
+    await drop(t);
+    const w = await world(t);
+    for (let i = 0; i < metrics; i++) await w.metric({ grain: 'day' });
+    const f = fake();
+    await queueDigests(sendDeps(t.db, f.messenger), T0);
+    // Digests were queued for every organization in this database: keep only this one.
+    await ownerQuery(t.ownerUrl, `UPDATE outbox SET status = 'skipped' WHERE person_id <> '${w.owner}'`);
+    const log: Query[] = [];
+    await f.run(T0, spyDb(t.db, log));
+    expect(f.calls).toHaveLength(1);
+    return log.length;
+  }
+
+  // Only the shared compare() still costs four a metric; see the report.
+  it('grows in a digest only by what the shared comparison asks', async () => {
+    const one = await digestQueries(1);
+    expect((await digestQueries(6)) - one).toBe(5 * 4);
   });
 });

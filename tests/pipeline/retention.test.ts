@@ -127,3 +127,45 @@ describe('retention', () => {
     expect((await rollups(w, m.id)).map((r) => r.day)).toEqual([date(700)]);
   });
 });
+
+describe('the outbox and old totals', () => {
+  it('deletes finished messages after 90 days, but for those of a firing alert', async () => {
+    const w = await world(t);
+    const firing = await w.metric();
+    const done = await w.metric();
+    const alertOf = async (metricId: string, state: string) => {
+      const rule = await w.rule(metricId);
+      const [a] = await w.run<{ id: string }>(
+        'INSERT INTO alerts (org_id, rule_id, state) VALUES ($1, $2, $3) RETURNING id',
+        [w.org, rule, state],
+      );
+      return a!.id;
+    };
+    const put = (key: string, status: string, days: number, payload: object = {}) =>
+      w.run(
+        `INSERT INTO outbox (org_id, kind, person_id, payload, dedupe_key, status, not_before)
+         VALUES ($1, 'alert_fired', $2, $3, $4, $5, $6)`,
+        [w.org, w.owner, JSON.stringify(payload), key, status, ago(days)],
+      );
+    await put('old-sent', 'sent', 91);
+    await put('old-skipped', 'skipped', 91);
+    await put('old-failed', 'failed', 91);
+    await put('old-pending', 'pending', 91);
+    await put('new-sent', 'sent', 89);
+    await put('firing', 'sent', 91, { alertId: await alertOf(firing.id, 'firing') });
+    await put('resolved', 'sent', 91, { alertId: await alertOf(done.id, 'resolved') });
+    await run();
+    const left = await w.run<{ dedupe_key: string }>('SELECT dedupe_key FROM outbox ORDER BY dedupe_key');
+    expect(left.map((r) => r.dedupe_key)).toEqual(['firing', 'new-sent', 'old-pending']);
+  });
+
+  it('looks for old totals one metric at a time', async () => {
+    const w = await world(t);
+    await w.metric();
+    const log: Query[] = [];
+    await run(spyDb(t.db, log));
+    const deletes = log.filter((q) => /DELETE FROM rollups_daily/.test(q.sql));
+    expect(deletes.length).toBeGreaterThan(0);
+    for (const q of deletes) expect(q.sql).toContain('metric_id = $1');
+  });
+});

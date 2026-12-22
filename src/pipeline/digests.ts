@@ -2,7 +2,7 @@ import type { AppDeps } from '../contracts/deps.ts';
 import { log } from '../lib/log.ts';
 
 // A digest later than this is not worth sending; the day is skipped.
-const LATE_HOURS = 6;
+export const LATE_HOURS = 6;
 
 /** Queues one digest per person and local date, once their digest time has passed. Its content is made at send time. */
 export async function queueDigests(deps: AppDeps, now: Date): Promise<void> {

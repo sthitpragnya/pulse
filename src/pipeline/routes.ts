@@ -7,9 +7,9 @@ import { api, pathId } from '../contracts/api.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import type { Tx } from '../lib/db.ts';
-import { type PeriodName, periodTimeZone, resolvePeriod } from '../metrics/periods.ts';
+import { resolvePeriod } from '../metrics/periods.ts';
 import { findMetrics, getMetric, getSeries } from '../metrics/query.ts';
-import { figures, isMine, type Listed, listMetrics, personZone } from './render.ts';
+import { figures, isMine, type Listed, listMetrics, statuses } from './render.ts';
 
 type Ctx = Context<{ Variables: PersonVars }>;
 type RuleInput = z.infer<(typeof api)['PATCH /api/metrics/:id/rules/:ruleId']['request']>;
@@ -28,33 +28,32 @@ const listed = (m: Listed) => {
   return { id, slug, name, unit, grain, rollup, timeZone, description, level, followed, labels };
 };
 
-/** The metric with what it shows now: the last finished day or week, or the last 24 hours. */
-async function withFigures(tx: Tx, m: Listed, zone: string) {
-  const name: PeriodName = m.grain === 'week' ? 'last-week' : m.grain === 'day' ? 'yesterday' : 'last-24h';
-  const f = await figures(tx, m, name, zone, new Date());
-  const [source] = await tx.query<{ lastSuccessAt: Date | null; pausedReason: string | null }>(
-    `SELECT last_success_at AS "lastSuccessAt", paused_reason AS "pausedReason" FROM metric_sources
-     WHERE metric_id = $1`,
-    [m.id],
-  );
-  const current = {
-    ...listed(m),
-    periodLabel: f.period.label,
-    value: f.value,
-    deltaPct: f.deltaPct,
-    lastSuccessAt: source?.lastSuccessAt ?? null,
-    pausedReason: source?.pausedReason ?? null,
-  };
-  return { current, spark: f.spark };
+const early = (label: string, is: boolean) => (is ? `${label}, early figure` : label);
+
+/** Each metric with what it shows now: the last finished day or week, or the last 24 hours. */
+async function withFigures(tx: Tx, metrics: Listed[]) {
+  const name = (m: Listed) => (m.grain === 'week' ? 'last-week' : m.grain === 'day' ? 'yesterday' : 'last-24h');
+  return (await figures(tx, metrics, name, new Date())).map((f) => ({
+    current: {
+      ...listed(f.m),
+      periodLabel: early(f.period.label, f.early),
+      value: f.value,
+      deltaPct: f.deltaPct,
+      lastSuccessAt: f.lastSuccessAt,
+      pausedReason: f.pausedReason,
+    },
+    spark: f.spark,
+  }));
 }
 
-/** The newest alerts of these metrics, among the rules this person can see. */
+/** The newest alerts among the rules this person can see: of these metrics, and of their own rules on any. */
 function alerts(tx: Tx, metricIds: string[], firingOnly: boolean) {
   return tx.query(
     `SELECT a.id, m.id AS "metricId", m.name AS "metricName", r.kind, a.state, a.fired_at AS "firedAt",
        a.resolved_at AS "resolvedAt", a.value
      FROM alerts a JOIN rules r ON r.id = a.rule_id JOIN metrics m ON m.id = r.metric_id
-     WHERE m.id = ANY($1::uuid[]) AND (a.state = 'firing' OR NOT $2)
+     WHERE (m.id = ANY($1::uuid[]) OR (r.person_id = app.current_person() AND $2))
+       AND (a.state = 'firing' OR NOT $2)
      ORDER BY a.fired_at DESC, a.id LIMIT 50`,
     [metricIds, firingOnly],
   );
@@ -99,7 +98,8 @@ export function routes(deps: AppDeps): Hono {
     const id = param(c, 'id');
     return deps.db.asOrg(c.get('orgId'), async (tx) => {
       const [metric] = await tx.query<{ name: string; grain: string }>(
-        'SELECT name, grain FROM metrics WHERE id = $1 FOR UPDATE',
+        // NO KEY: a fetch storing points need not wait for this.
+        'SELECT name, grain FROM metrics WHERE id = $1 FOR NO KEY UPDATE',
         [id],
       );
       await requireLevel(tx, c.get('personId'), id, min);
@@ -120,13 +120,7 @@ export function routes(deps: AppDeps): Hono {
   app.get('/api/home', signedIn, async (c) => {
     const data = await deps.db.asPerson(c.get('personId'), async (tx) => {
       const mine = (await listMetrics(tx)).filter(isMine);
-      const zone = await personZone(tx);
-      const metrics = [];
-      // One after the other: a transaction has one connection.
-      for (const m of mine) {
-        const { current, spark } = await withFigures(tx, m, zone);
-        metrics.push({ ...current, spark });
-      }
+      const metrics = (await withFigures(tx, mine)).map(({ current, spark }) => ({ ...current, spark }));
       return { alerts: await alerts(tx, mine.map((m) => m.id), true), metrics };
     });
     return reply(c, 'GET /api/home', data);
@@ -147,7 +141,7 @@ export function routes(deps: AppDeps): Hono {
     const id = param(c, 'id');
     const seen = await deps.db.asPerson(c.get('personId'), async (tx) => {
       const m = await visible(tx, id);
-      const { current } = await withFigures(tx, m, await personZone(tx));
+      const { current } = (await withFigures(tx, [m]))[0]!;
       return {
         metric: { ...current, synonyms: m.synonyms, sourceUrl: m.sourceUrl },
         alerts: await alerts(tx, [id], false),
@@ -173,9 +167,14 @@ export function routes(deps: AppDeps): Hono {
       const metric = await getMetric(tx, id);
       if (!metric) throw new NotFound();
       const query = parseRequest(api['GET /api/metrics/:id/series'].request, c.req.query());
-      const zone = periodTimeZone(metric, await personZone(tx));
-      const period = resolvePeriod(query.period, zone, new Date());
-      return { period, points: await getSeries(tx, id, period, query.granularity) };
+      // Days are the metric's own (R88).
+      const now = new Date();
+      const period = resolvePeriod(query.period, metric.timeZone, now);
+      const [status] = await statuses(tx, [{ id, until: period.to }], now);
+      return {
+        period: { ...period, label: early(period.label, status!.early) },
+        points: await getSeries(tx, id, period, query.granularity),
+      };
     });
     return reply(c, 'GET /api/metrics/:id/series', data);
   });
@@ -273,12 +272,13 @@ export function routes(deps: AppDeps): Hono {
     const body = await rawBody(c);
     const changed = await change(c, 3, async (tx, m) => {
       const input = parseRequest(api['PATCH /api/metrics/:id'].request, body);
+      const changes = Object.keys(input).length > 0;
       const [row] = await tx.query(
         `UPDATE metrics SET description = coalesce($2, description), synonyms = coalesce($3, synonyms)
          WHERE id = $1 RETURNING description, synonyms`,
         [m.id, input.description ?? null, input.synonyms ?? null],
       );
-      await audited(tx, c, m, input);
+      if (changes) await audited(tx, c, m, input);
       return row;
     });
     return reply(c, 'PATCH /api/metrics/:id', changed);

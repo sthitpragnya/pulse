@@ -93,6 +93,6 @@ export async function notifyFailing(tx: Tx, sourceId: string, metricId: string, 
   const since = lastSuccessAt?.toISOString() ?? 'never';
   for (const person of await owners(tx, metricId)) {
     const key = `failing:${sourceId}:${since}:${person}`;
-    await queue(tx, 'source_failing', person, { sourceId, metricId }, key, now);
+    await queue(tx, 'source_failing', person, { sourceId, metricId, at: now }, key, now);
   }
 }

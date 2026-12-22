@@ -6,6 +6,7 @@ import { RAW_RETENTION_DAYS } from '../metrics/query.ts';
 
 const BATCH = 10_000;
 const RECENT_DAYS = 3;
+const OUTBOX_DAYS = 90;
 
 /**
  * Rolls up the days, in the metric's zone, that hold these times. A day that began before the raw limit may already
@@ -32,6 +33,25 @@ export async function rollUp(tx: Tx, metricId: string, times: Date[], now: Date)
   );
 }
 
+/**
+ * Recomputes a metric's daily totals from its raw points, for after its time zone changed (R88). Only days that are
+ * whole in the raw data: older ones are left as they are. Only in asOrg.
+ */
+export async function rebuildRollups(tx: Tx, metricId: string, now: Date) {
+  await tx.query(
+    `DELETE FROM rollups_daily r USING metrics m WHERE m.id = $1 AND r.metric_id = m.id
+       AND r.day::timestamp AT TIME ZONE m.time_zone >= $2::timestamptz - make_interval(days => $3)`,
+    [metricId, now, RAW_RETENTION_DAYS],
+  );
+  const days = await tx.query<{ ts: Date }>(
+    `SELECT min(d.ts) AS ts FROM datapoints d JOIN metrics m ON m.id = d.metric_id
+     WHERE d.metric_id = $1 AND date_trunc('day', d.ts, m.time_zone) >= $2::timestamptz - make_interval(days => $3)
+     GROUP BY date_trunc('day', d.ts, m.time_zone)`,
+    [metricId, now, RAW_RETENTION_DAYS],
+  );
+  if (days.length) await rollUp(tx, metricId, days.map((d) => d.ts), now);
+}
+
 async function prune(deps: AppDeps, orgId: string, metricId: string, now: Date) {
   await deps.db.asOrg(orgId, async (tx) => {
     // One time for every day that is about to lose points, and for the last few days.
@@ -43,6 +63,11 @@ async function prune(deps: AppDeps, orgId: string, metricId: string, now: Date) 
       [metricId, now, RAW_RETENTION_DAYS, RECENT_DAYS],
     );
     if (days.length) await rollUp(tx, metricId, days.map((d) => d.ts), now);
+    // By metric, so that the primary key finds them.
+    await tx.query(
+      `DELETE FROM rollups_daily WHERE metric_id = $1 AND day < ($2::timestamptz - interval '2 years')::date`,
+      [metricId, now],
+    );
   });
   let deleted: number;
   do {
@@ -63,7 +88,13 @@ export async function runRetention(deps: AppDeps, now: Date): Promise<void> {
   for (const { id: orgId } of orgs) {
     try {
       const metrics = await deps.db.asOrg(orgId, async (tx) => {
-        await tx.query(`DELETE FROM rollups_daily WHERE day < ($1::timestamptz - interval '2 years')::date`, [now]);
+        // Finished messages, but for those of an alert that still fires: its "resolved" and cooldown read them (R87).
+        await tx.query(
+          `DELETE FROM outbox o WHERE o.status IN ('sent', 'skipped', 'failed')
+             AND coalesce(o.claimed_at, o.not_before) < $1::timestamptz - make_interval(days => $2)
+             AND NOT EXISTS (SELECT FROM alerts a WHERE a.state = 'firing' AND a.id::text = o.payload->>'alertId')`,
+          [now, OUTBOX_DAYS],
+        );
         return tx.query<{ id: string }>('SELECT id FROM metrics');
       });
       for (const { id } of metrics) {

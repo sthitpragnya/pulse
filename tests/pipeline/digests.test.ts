@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { metricLink } from '../../src/contracts/paths.ts';
 import { deliverDue } from '../../src/pipeline/deliver.ts';
 import { queueDigests } from '../../src/pipeline/digests.ts';
+import { rollUp } from '../../src/pipeline/retention.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
 import { insert } from '../helpers/seed.ts';
 import { drop, env, fakeMessenger, rows, sendDeps, settings } from './delivery.ts';
@@ -141,12 +142,14 @@ describe('what a digest says', () => {
     await w.grant(unfollowed.id, w.owner, 1);
     await follow(w, logins.id, w.owner);
     await follow(w, signups.id, w.owner);
-    await w.store(
-      signups.id,
+    const days = [
       point('2026-12-08T00:00Z', 1000),
       point('2026-12-09T00:00Z', 1300),
       point('2026-12-10T00:00Z', 77),
-    );
+    ];
+    await w.store(signups.id, ...days);
+    // As a fetch does: the sparkline reads the daily totals.
+    await t.db.asOrg(w.org, (tx) => rollUp(tx, signups.id, days.map((d) => d.ts), NOW));
 
     const { msg, all, line } = await send(w);
     const text = msg.lines.join('\n');

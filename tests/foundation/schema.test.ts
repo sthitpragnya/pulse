@@ -306,7 +306,7 @@ const RIGHTS: Record<string, Rights> = {
     metrics: { SELECT: 'id org_id' },
     connections: { SELECT: 'id org_id status' },
     metric_sources: { SELECT: 'id org_id metric_id connection_id next_run_at lease_until' },
-    outbox: { SELECT: 'id org_id status not_before claimed_at attempts' },
+    outbox: { SELECT: 'id org_id kind status not_before claimed_at attempts' },
     slack_workspaces: { SELECT: 'id org_id team_id removed_at' },
   },
 };
