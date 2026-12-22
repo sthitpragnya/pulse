@@ -10,12 +10,12 @@ const refs: Ref[] = [
   { id: 'v4', display: '$1,284.00' },
   { id: 'v10', display: '412 ms' },
 ];
-const names = ['p95 latency', 'Signups'];
+const names = ['checkout latency', 'Signups'];
 const render = (draft: string, visible = names) => renderReply(draft, refs, visible);
 
 describe('renderReply accepts', () => {
   it.each([
-    ['p95 latency was {{v1}}', 'p95 latency was 1,284'],
+    ['checkout latency was {{v1}}', 'checkout latency was 1,284'],
     ['Signups were {{v1}}, {{v2}} on the {{v3}}.', 'Signups were 1,284, -12.5% on the previous last 7d.'],
     ['Revenue was {{v4}}.', 'Revenue was $1,284.00.'],
     ['{{v10}} against {{v1}}; again {{v1}}.', '412 ms against 1,284; again 1,284.'],
@@ -30,8 +30,8 @@ describe('renderReply accepts', () => {
   });
 
   it('a name inside a longer name, in either order', () => {
-    for (const visible of [['latency', 'p95 latency'], ['p95 latency', 'latency']]) {
-      expect(render('p95 latency was {{v1}}', visible).ok).toBe(true);
+    for (const visible of [['latency', 'double opt-in latency'], ['double opt-in latency', 'latency']]) {
+      expect(render('latency was {{v1}}', visible).ok).toBe(true);
     }
   });
 });
@@ -70,7 +70,14 @@ describe('renderReply rejects', () => {
   });
 
   it('a name followed by more digits', () => {
-    expect(render('p95 latency0 was {{v1}}').ok).toBe(false);
+    expect(render('checkout latency0 was {{v1}}').ok).toBe(false);
+  });
+
+  it('a name holding a number, unless it comes through a reference', () => {
+    for (const name of ['p95 latency', '1000000 club', 'Top ½', 'Million dollar club', 'Error rate %']) {
+      expect(render(`${name} was {{v1}}`, [name]).ok, name).toBe(false);
+      expect(renderReply('{{v1}} is up', [{ id: 'v1', display: name }], [name])).toEqual({ ok: true, text: `${name} is up` });
+    }
   });
 
   it('names are removed as whole words only, so a short one cannot break up a number word', () => {
