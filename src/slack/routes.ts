@@ -1,6 +1,127 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { createMiddleware } from 'hono/factory';
+import { api } from '../contracts/api.ts';
+import { ApiError, NotFound, parseBody, reply, requireAdmin } from '../contracts/access.ts';
 import type { AppDeps } from '../contracts/deps.ts';
+import type { PersonVars } from '../contracts/session.ts';
+import { paths, toolsErrorLink } from '../contracts/paths.ts';
+import { log } from '../lib/log.ts';
+import { completeInstall, liveWorkspace, newState, SCOPES, SlackError, uninstall, validState } from './install.ts';
+import { validSignature } from './verify.ts';
 
-export function routes(_deps: AppDeps): Hono {
-  return new Hono();
+const COOKIE = 'pulse_slack_state';
+
+export function routes(deps: AppDeps): Hono {
+  const app = new Hono();
+  // deps are read per request: building the app must not need them.
+  const requirePerson = createMiddleware<{ Variables: PersonVars }>((c, next) => deps.session.requirePerson(c, next));
+  const admin = (orgId: string, personId: string) => deps.db.asOrg(orgId, (tx) => requireAdmin(tx, personId));
+  const settings = () => {
+    if (!deps.env.slack) throw new NotFound();
+    return deps.env.slack;
+  };
+  const cookie = () =>
+    ({ path: '/slack', httpOnly: true, sameSite: 'Lax', secure: deps.env.baseUrl.startsWith('https:') }) as const;
+
+  app.get('/slack/install', requirePerson, async (c) => {
+    const slack = settings();
+    const { orgId, personId } = c.var;
+    await admin(orgId, personId);
+    const state = newState(slack.clientSecret, orgId, personId);
+    setCookie(c, COOKIE, state, { ...cookie(), maxAge: 600 });
+    const url = new URL('https://slack.com/oauth/v2/authorize');
+    url.search = String(
+      new URLSearchParams({
+        client_id: slack.clientId,
+        scope: SCOPES.join(','),
+        state,
+        redirect_uri: `${deps.env.baseUrl}/slack/oauth`,
+      }),
+    );
+    return c.redirect(url.href);
+  });
+
+  app.get('/slack/oauth', requirePerson, async (c) => {
+    const slack = settings();
+    const { orgId, personId } = c.var;
+    const state = c.req.query('state') ?? '';
+    const sent = getCookie(c, COOKIE) ?? '';
+    deleteCookie(c, COOKIE, cookie());
+    try {
+      if (!state || !validState(slack.clientSecret, state, sent, orgId, personId)) throw new ApiError('forbidden');
+      await admin(orgId, personId);
+      if (c.req.query('error')) throw new ApiError('forbidden'); // declined at Slack
+      const code = c.req.query('code');
+      if (!code) throw new ApiError('invalid');
+      await completeInstall(deps, orgId, personId, code);
+    } catch (error) {
+      const known =
+        error instanceof ApiError ? error.code
+        : (error as { code?: string }).code === '23505' ? 'conflict'
+        : error instanceof SlackError ? 'invalid'
+        : 'internal';
+      if (error instanceof SlackError) log.error('slack install failed', { code: error.code });
+      else if (known === 'internal') log.error('slack install failed', { error });
+      return c.redirect(toolsErrorLink(deps.env.baseUrl, known));
+    }
+    return c.redirect(`${deps.env.baseUrl}${paths.tools}`);
+  });
+
+  app.get('/api/admin/slack', requirePerson, async (c) => {
+    const { orgId, personId } = c.var;
+    const workspaces = await deps.db.asOrg(orgId, async (tx) => {
+      await requireAdmin(tx, personId);
+      return tx.query(
+        `SELECT id, team_id AS "teamId", installed_by AS "installedBy", created_at AS "createdAt",
+           removed_at AS "removedAt" FROM slack_workspaces ORDER BY created_at`,
+      );
+    });
+    return reply(c, 'GET /api/admin/slack', { workspaces });
+  });
+
+  // Nothing of a request from Slack is read before its signature holds.
+  const signed = createMiddleware(async (c, next) => {
+    const raw = Buffer.from(await c.req.arrayBuffer());
+    const secret = deps.env.slack?.signingSecret;
+    const header = (name: string) => c.req.header(name) ?? '';
+    if (!secret || !validSignature(secret, header('x-slack-request-timestamp'), header('x-slack-signature'), raw)) {
+      throw new ApiError('unauthenticated');
+    }
+    await next();
+  });
+  const limit = bodyLimit({
+    maxSize: 1024 * 1024,
+    onError: () => {
+      throw new ApiError('invalid');
+    },
+  });
+
+  app.post('/slack/events', limit, signed, (c) => events(c));
+  // Questions and buttons come with Task 11; until then they are only acknowledged.
+  app.post('/slack/commands', limit, signed, (c) => reply(c, 'POST /slack/commands', {}));
+  app.post('/slack/interactions', limit, signed, (c) => reply(c, 'POST /slack/interactions', {}));
+
+  async function events(c: Context) {
+    const body = (await parseBody(c, api['POST /slack/events'].request)) as Record<string, any>;
+    if (body.type === 'url_verification') return reply(c, 'POST /slack/events', { challenge: body.challenge });
+    const { team_id: teamId, event_id: eventId, event } = body;
+    if (body.type === 'event_callback' && event?.type === 'app_uninstalled') {
+      const workspace = await liveWorkspace(deps, String(teamId));
+      if (workspace && typeof eventId === 'string' && /^\w{1,100}$/.test(eventId)) {
+        await deps.db.asOrg(workspace.orgId, async (tx) => {
+          // Recorded with what it did, so a redelivery or a replay does nothing.
+          const fresh = await tx.query(
+            'INSERT INTO slack_events (event_id, org_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING event_id',
+            [eventId, workspace.orgId],
+          );
+          if (fresh.length) await uninstall(tx, workspace.id, 'app_uninstalled');
+        });
+      }
+    }
+    return reply(c, 'POST /slack/events', {});
+  }
+
+  return app;
 }

@@ -1,0 +1,40 @@
+{
+  "display_information": { "name": "Pulse", "description": "Your team's metrics, sent to the people who follow them." },
+  "features": {
+    "bot_user": { "display_name": "Pulse", "always_online": true },
+    "app_home": { "messages_tab_enabled": true, "messages_tab_read_only_enabled": false },
+    "slash_commands": [
+      {
+        "command": "/metrics",
+        "url": "https://pulse.example.com/slack/commands",
+        "description": "Ask about a metric",
+        "usage_hint": "signups last week",
+        "should_escape": false
+      }
+    ]
+  },
+  "oauth_config": {
+    "redirect_urls": ["https://pulse.example.com/slack/oauth"],
+    "scopes": {
+      "bot": [
+        "chat:write",
+        "im:write",
+        "im:history",
+        "app_mentions:read",
+        "commands",
+        "users:read",
+        "users:read.email",
+        "files:write"
+      ]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "request_url": "https://pulse.example.com/slack/events",
+      "bot_events": ["app_mention", "app_uninstalled", "message.im"]
+    },
+    "interactivity": { "is_enabled": true, "request_url": "https://pulse.example.com/slack/interactions" },
+    "org_deploy_enabled": false,
+    "token_rotation_enabled": false
+  }
+}
