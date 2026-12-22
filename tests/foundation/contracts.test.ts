@@ -180,6 +180,7 @@ describe('api schemas', () => {
     status: 'failing',
     statusReason: 'permission denied',
     createdAt: '2026-12-22T00:00:00.000Z',
+    fields: [{ key: 'apiKey', masked: '••••' }],
   };
   const leak = 'sk_live_must_not_appear';
   const leaking = {
@@ -198,6 +199,13 @@ describe('api schemas', () => {
     const { response } = schemas[route]!;
     expect(response.safeParse(body(connection)).data).toEqual(body(connection));
     expect(JSON.stringify(response.safeParse(body(leaking)).data ?? {})).not.toContain(leak);
+  });
+
+  it('takes only the mask for a stored secret (R21)', () => {
+    const { response } = schemas['PATCH /api/admin/connections/:id']!;
+    for (const field of [{ key: 'apiKey', masked: leak }, { key: 'apiKey', masked: '••••', value: leak }]) {
+      expect(response.safeParse({ connection: { ...connection, fields: [field] } }).success).toBe(false);
+    }
   });
 
   // No open object, record or unknown anywhere, and no field named like a secret.

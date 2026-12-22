@@ -301,6 +301,11 @@ describe('findMetrics', () => {
     });
   });
 
+  it('returns what is needed to pick the period zone (R22)', async () => {
+    const [m] = await junior((tx) => findMetrics(tx, 'quokka'));
+    expect(m).toMatchObject({ grain: 'instant', rollup: 'sum', timeZone: 'UTC' });
+  });
+
   it('treats %, _ and backslash as text', async () => {
     expect(await found('100%')).toEqual([percent]);
     expect(await found('%')).toEqual([percent]);

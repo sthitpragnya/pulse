@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { canonicalTimeZone, comparisonPeriod, resolvePeriod } from '../../src/metrics/periods.ts';
+import { canonicalTimeZone, comparisonPeriod, periodTimeZone, resolvePeriod } from '../../src/metrics/periods.ts';
 import { createTestDb, ownerQuery, type TestDb } from '../helpers/db.ts';
 
 type Name = Parameters<typeof resolvePeriod>[0];
@@ -137,6 +137,24 @@ describe('comparisonPeriod', () => {
     );
     expect(compared('yesterday', 'same-day-last-month', 'America/New_York', '2026-04-09T12:00Z')).toEqual(
       span('2026-03-08T05:00Z', '2026-03-09T04:00Z'),
+    );
+  });
+});
+
+describe('periodTimeZone (R22)', () => {
+  it.each([
+    ['day', 'America/New_York'],
+    ['week', 'America/New_York'],
+    ['instant', 'Asia/Kolkata'],
+  ] as const)('resolves a %s metric in %s', (grain, zone) => {
+    expect(periodTimeZone({ grain, timeZone: 'America/New_York' }, 'Asia/Kolkata')).toBe(zone);
+  });
+});
+
+describe('same-day-last-month at a month boundary', () => {
+  it('takes one day for 28 February, not everything up to 1 February', () => {
+    expect(compared('yesterday', 'same-day-last-month', 'UTC', '2026-03-01T12:00Z')).toEqual(
+      span('2026-01-28T00:00Z', '2026-01-29T00:00Z'),
     );
   });
 });
