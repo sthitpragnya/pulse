@@ -1,4 +1,4 @@
-// R94: what a save does to stored points, and to a fetch that is still running.
+// R94: what a save does to a metric's history, and to a fetch that is still running.
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -61,135 +61,103 @@ const readings = async (id: string, zone: string) =>
       WHERE metric_id = '${id}' ORDER BY ts`)
   ).map((r) => [r.at, r.value]);
 
-describe('a change of zone (R94)', () => {
-  it('moves date-only points of a generic metric to the same date', async () => {
-    const id = await metric();
-    await point(id, '2026-03-08 00:00', 'America/Los_Angeles', 1);
-    await point(id, '2026-11-01 00:00', 'America/Los_Angeles', 2);
-    for (const zone of ['America/New_York', 'Asia/Kolkata', 'America/Los_Angeles']) {
-      await patch(id, { timeZone: zone });
-      expect(await readings(id, zone)).toEqual([
-        ['2026-03-08 00:00', 1],
-        ['2026-11-01 00:00', 2],
-      ]);
-    }
-  });
-
-  it('leaves real moments where they are', async () => {
-    const id = await metric();
-    await point(id, '2026-11-01 00:00', 'UTC', 1);
-    await point(id, '2026-11-02 13:30', 'UTC', 2);
-    await patch(id, { timeZone: 'Asia/Kolkata' });
-    expect(await readings(id, 'UTC')).toEqual([
-      ['2026-11-01 00:00', 1],
-      ['2026-11-02 13:30', 2],
-    ]);
-  });
-
-  it('moves the date of a day that starts at 01:00, both ways', async () => {
-    const id = await metric({ timeZone: 'America/Santiago' });
-    // 6 September 2026 has no midnight there
-    await point(id, '2026-09-06 00:00', 'America/Santiago', 1);
-    expect(await readings(id, 'America/Santiago')).toEqual([['2026-09-06 01:00', 1]]);
-    await patch(id, { timeZone: 'UTC' });
-    expect(await readings(id, 'UTC')).toEqual([['2026-09-06 00:00', 1]]);
-    await patch(id, { timeZone: 'America/Santiago' });
-    expect(await readings(id, 'America/Santiago')).toEqual([['2026-09-06 01:00', 1]]);
-  });
-
-  it('leaves an instant metric alone', async () => {
-    const id = await metric({ grain: 'instant' });
-    await point(id, '2026-11-01 00:00', 'America/Los_Angeles', 1);
-    await patch(id, { timeZone: 'UTC' });
-    expect(await readings(id, 'America/Los_Angeles')).toEqual([['2026-11-01 00:00', 1]]);
-  });
-});
-
 const DAY = 86_400_000;
-const dayOf = (ago: number) => new Date(Date.now() - ago * DAY).toISOString().slice(0, 10);
-const totals = async (id: string) =>
-  (await sql(`SELECT to_char(day, 'YYYY-MM-DD') AS day FROM rollups_daily WHERE metric_id = '${id}' ORDER BY day`)).map(
-    (r) => r.day,
-  );
-const total = (id: string, day: string) =>
-  sql(`INSERT INTO rollups_daily (org_id, metric_id, day, avg, sum, last, min, max, count)
-    VALUES ('${ids.org}', '${id}', '${day}', 1, 1, 1, 1, 1, 1)`);
-/** A point and its daily total for each of these days ago, at this time of the day in `zone`. */
-async function history(id: string, time: string, zone: string, ago: number[]) {
-  for (const [i, days] of ago.entries()) {
-    await point(id, `${dayOf(days)} ${time}`, zone, i + 1);
-    await total(id, dayOf(days));
-  }
-}
 
-describe('the last days after a change of zone (R94)', () => {
-  it('deletes timestamps that only look like dates, so no day doubles', async () => {
-    const id = await metric({ timeZone: 'UTC' });
-    await history(id, '00:00', 'UTC', [20, 6, 2, 1]);
-    for (const zone of ['America/New_York', 'UTC']) {
-      await patch(id, { timeZone: zone });
-      // the older one moved once; beside real moments it then stays, on the same date
-      expect(await readings(id, zone)).toEqual([[`${dayOf(20)} ${zone === 'UTC' ? '05:00' : '00:00'}`, 1]]);
-      expect(await totals(id)).toEqual([dayOf(20)]);
-      // the next fetch reads them again, at their real moments
-      await history(id, '00:00', 'UTC', [6, 2, 1]);
-    }
+/** A metric with a point, a daily total, an open and a resolved alert, and a fetch that succeeded. */
+async function running(over: object = {}) {
+  const id = await metric({ rules: [{ kind: 'stale', staleMinutes: 60 }], ...over });
+  await point(id, '2026-03-08 00:00', 'America/Los_Angeles', 1);
+  await point(id, '2026-11-02 13:30', 'UTC', 2);
+  await sql(`INSERT INTO rollups_daily (org_id, metric_id, day, avg, sum, last, min, max, count)
+    VALUES ('${ids.org}', '${id}', '2026-03-08', 1, 1, 1, 1, 1, 1)`);
+  await sql(`INSERT INTO alerts (org_id, rule_id, state) SELECT '${ids.org}', id, state FROM rules,
+    unnest(ARRAY['firing', 'resolved']) AS state WHERE metric_id = '${id}'`);
+  await sql(`UPDATE metric_sources SET last_success_at = now(), created_at = now() - interval '90 days',
+    next_run_at = now() + interval '1 day' WHERE metric_id = '${id}'`);
+  return id;
+}
+const kept = async (id: string) =>
+  (
+    await sql(`SELECT
+      (SELECT count(*) FROM datapoints WHERE metric_id = '${id}')::int AS points,
+      (SELECT count(*) FROM rollups_daily WHERE metric_id = '${id}')::int AS totals,
+      (SELECT coalesce(string_agg(a.state, ',' ORDER BY a.state), '') FROM alerts a JOIN rules r ON r.id = a.rule_id
+        WHERE r.metric_id = '${id}') AS alerts,
+      s.last_success_at IS NULL AS "noSuccess", s.created_at > now() - interval '1 minute' AS restarted,
+      s.next_run_at <= now() AS due FROM metric_sources s WHERE s.metric_id = '${id}'`)
+  )[0];
+const ALL = { points: 2, totals: 1, alerts: 'firing,resolved', noSuccess: false, restarted: false, due: false };
+// a stale rule counts from the last success, or else from the source's created_at
+const NONE = { points: 0, totals: 0, alerts: 'resolved', noSuccess: true, restarted: true, due: true };
+
+describe('a new time zone (R94)', () => {
+  it.each(['day', 'week'])('restarts the history of a %s metric', async (grain) => {
+    const id = await running({ grain });
+    await patch(id, { timeZone: 'Asia/Kolkata' });
+    expect(await kept(id)).toEqual(NONE);
   });
 
-  it('deletes them after a move east too', async () => {
-    const id = await metric({ timeZone: 'UTC' });
-    await history(id, '00:00', 'UTC', [20, 7, 6, 1]);
-    await patch(id, { timeZone: 'Asia/Tokyo' });
-    expect(await readings(id, 'Asia/Tokyo')).toEqual([[`${dayOf(20)} 00:00`, 1]]);
+  it('is not the zone the metric already has, and a rename deletes nothing', async () => {
+    const id = await running();
+    await patch(id, { name: `Renamed ${randomUUID()}`, timeZone: 'America/Los_Angeles' });
+    expect(await kept(id)).toEqual(ALL);
+  });
+
+  it('leaves the history of an instant metric', async () => {
+    const id = await running({ grain: 'instant' });
+    await patch(id, { timeZone: 'UTC' });
+    expect((await kept(id)).points).toBe(2);
+  });
+
+  it('keeps one value a day from a tool that ignores {{from}} and always sends 20 days', async () => {
+    const id = await running({ timeZone: 'UTC' });
+    await patch(id, { timeZone: 'America/New_York' });
+    const sent = Array.from({ length: 20 }, (_, i) => ({
+      ts: new Date((Math.floor(Date.now() / DAY) - i) * DAY),
+      value: 100,
+    }));
+    const spy = vi.spyOn(connectors.get('generic')!, 'fetch').mockResolvedValue(sent);
+    const [{ id: sourceId }] = await sql(`SELECT id FROM metric_sources WHERE metric_id = '${id}'`);
+    const source = createFetchSource(testApp({ db: t.db, env: env() }).deps);
+    for (let fetch = 0; fetch < 2; fetch++) {
+      for (const p of await source(ids.org, sourceId, { from: new Date(Date.now() - 7 * DAY), to: new Date() })) {
+        await sql(`INSERT INTO datapoints (org_id, metric_id, ts, value)
+          VALUES ('${ids.org}', '${id}', '${p.ts.toISOString()}', ${p.value})
+          ON CONFLICT (metric_id, ts) DO UPDATE SET value = excluded.value`);
+      }
+    }
+    spy.mockRestore();
+    const [sum] = await sql(`SELECT count(*)::int AS n, sum(value) AS sum FROM datapoints WHERE metric_id = '${id}'`);
+    expect(sum).toEqual({ n: 20, sum: 2000 });
   });
 
   it.each([
-    ['date-only points', '00:00', 'America/Los_Angeles'],
-    ['real moments', '13:30', 'UTC'],
-  ])('deletes recent %s and their totals', async (_, time, zone) => {
+    [0, 0],
+    [5, 5],
+    [200, 30],
+  ])('after %i days without a fetch, reads %i days further back', async (waited, further) => {
     const id = await metric();
-    await history(id, time, zone, [20, 6, 1]);
-    await patch(id, { timeZone: 'Asia/Kolkata' });
-    expect(await readings(id, time === '00:00' ? 'Asia/Kolkata' : 'UTC')).toEqual([[`${dayOf(20)} ${time}`, 1]]);
-    expect(await totals(id)).toEqual([dayOf(20)]);
-  });
-
-  it('reaches back over two weeks for a week metric', async () => {
-    const id = await metric({ grain: 'week', timeZone: 'UTC' });
-    await history(id, '13:30', 'UTC', [40, 12]);
-    await patch(id, { timeZone: 'Asia/Kolkata' });
-    expect(await readings(id, 'UTC')).toEqual([[`${dayOf(40)} 13:30`, 1]]);
-  });
-
-  it('has the next fetch read the whole window, and leaves the last success for stale rules', async () => {
-    const id = await metric({ timeZone: 'UTC' });
     const [{ id: sourceId }] = await sql(
-      `UPDATE metric_sources SET last_success_at = now(), created_at = now() - interval '90 days'
-       WHERE metric_id = '${id}' RETURNING id`,
+      `UPDATE metric_sources SET created_at = now() - interval '${waited} days' WHERE metric_id = '${id}' RETURNING id`,
     );
-    const last = async () => (await sql(`SELECT last_success_at FROM metric_sources WHERE metric_id = '${id}'`))[0];
-    const before = await last();
-    await history(id, '00:00', 'UTC', [20, 6, 1]);
-    await patch(id, { timeZone: 'America/New_York' });
-    expect(await last()).toEqual(before);
-
-    const asked: Date[] = [];
+    const asked: number[] = [];
     const spy = vi.spyOn(connectors.get('generic')!, 'fetch').mockImplementation(async (_c, _k, _g, window) => {
-      asked.push(window.from);
+      asked.push(window.from.getTime());
       return [];
     });
     const source = createFetchSource(testApp({ db: t.db, env: env() }).deps);
-    const usual = () => source(ids.org, sourceId, { from: new Date(Date.now() - 3 * DAY), to: new Date() });
-    await usual();
-    expect(Date.now() - asked[0]!.getTime()).toBeGreaterThanOrEqual(7 * DAY);
-    // once recent points are back, the usual window is enough
-    await history(id, '00:00', 'UTC', [2]);
-    await usual();
-    expect(Date.now() - asked[1]!.getTime()).toBeLessThan(5 * DAY);
+    const window = { from: new Date(Date.now() - 7 * DAY), to: new Date() };
+    await source(ids.org, sourceId, window);
+    await sql(`UPDATE metric_sources SET last_success_at = now() WHERE id = '${sourceId}'`);
+    await source(ids.org, sourceId, window);
     spy.mockRestore();
+    // the start of a local day, so up to 25 hours before
+    expect(Math.floor((window.from.getTime() - asked[0]!) / DAY)).toBeGreaterThanOrEqual(further);
+    expect(Math.floor((window.from.getTime() - asked[0]!) / DAY)).toBeLessThanOrEqual(further + 1);
+    expect(window.from.getTime() - asked[1]!).toBeLessThan(2 * DAY);
   });
 
-  it('answers a save normally when the key cannot be read, with nothing left unhandled', async () => {
+  it('fails a save that needs the zone when the key cannot be read, with nothing left unhandled', async () => {
     const id = await metric();
     await sql(`UPDATE connections SET kind = 'ga4', credentials_encrypted = '\\x00'
       WHERE id = (SELECT connection_id FROM metric_sources WHERE metric_id = '${id}')`);
@@ -198,22 +166,15 @@ describe('the last days after a change of zone (R94)', () => {
     const unhandled: unknown[] = [];
     const listen = (reason: unknown) => unhandled.push(reason);
     process.on('unhandledRejection', listen);
-    const saved = await call('PATCH', `/api/admin/metrics/${id}`, { name: 'Unreadable' });
+    const saved = await call('PATCH', `/api/admin/metrics/${id}`, { config });
     await sleep(100);
     process.off('unhandledRejection', listen);
     spy.mockRestore();
-    expect(saved.status).toBe(200);
-    expect(saved.json.metric.lastError).toMatch(/time zone was not checked/i);
+    expect(saved).toMatchObject({ status: 400, json: { message: expect.stringContaining('could not be asked') } });
     expect(unhandled).toEqual([]);
-  });
-
-  it('does not put the unchecked zone over an error that is there', async () => {
-    const id = await metric();
-    await sql(`UPDATE connections SET kind = 'ga4', credentials_encrypted = '\\x00'
-      WHERE id = (SELECT connection_id FROM metric_sources WHERE metric_id = '${id}')`);
-    await sql(`UPDATE metric_sources SET last_error = 'No permission' WHERE metric_id = '${id}'`);
-    const saved = await call('PATCH', `/api/admin/metrics/${id}`, { name: 'Kept' });
-    expect(saved.json.metric.lastError).toBe('No permission');
+    // a rename does not ask
+    const renamed = await call('PATCH', `/api/admin/metrics/${id}`, { name: `Renamed ${randomUUID()}` });
+    expect(renamed.json.metric.lastError).toBeNull();
   });
 });
 

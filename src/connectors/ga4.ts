@@ -175,7 +175,7 @@ async function report(ctx: ConnectorCtx, creds: Ga4Credentials, q: Report) {
     meta.rowsHidden ||= !!(subjectToThresholding || dataLossFromOtherRow || samplingMetadatas?.length);
     if (q.zone && meta.timeZone !== undefined && zoneOf(meta.timeZone) !== q.zone)
       throw new SourceError(
-        `The property's time zone is now ${zoneOf(meta.timeZone)}, not ${q.zone}: save the metric again to move it`,
+        `The property's time zone is now ${zoneOf(meta.timeZone)}, not ${q.zone}: the metric's time zone must be changed`,
       );
     for (const row of page.rows) {
       const number = row.metricValues[0]?.value;

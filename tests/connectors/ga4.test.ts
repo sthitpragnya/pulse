@@ -618,7 +618,8 @@ describe('values', () => {
       const zoned = { ...window, timeZone: 'America/New_York' };
       const reason = await reasonOf(ga4().fetch(ctx(google), creds, config, zoned));
       expect(reason).toContain('America/Los_Angeles');
-      expect(reason).toMatch(/save the metric again/i);
+      expect(reason).toContain('America/New_York');
+      expect(reason).toMatch(/metric's time zone must be changed/i);
     }
   });
 
@@ -882,38 +883,46 @@ describe('through the routes', () => {
     return createFetchSource(testApp({ db: t.db, env: env() }).deps)(org, source.id, { from: new Date(), to: new Date() });
   };
 
-  it('moves stored points to the same local date and time when the metric is saved (R92)', async () => {
-    const { google, id } = await withPoints('America/Los_Angeles');
-    const before = await rollups(id);
-    let last = 'America/Los_Angeles';
-    for (const zone of ['America/New_York', 'America/Los_Angeles', 'Asia/Kolkata', 'Pacific/Auckland', 'America/Los_Angeles']) {
-      google.zone = zone;
-      google.data = { '2026-12-01': { activeUsers: 7 } };
-      await expect(fetchOnce(id)).rejects.toThrow(/save the metric again/i);
-      expect(await stored(id, last)).toEqual(readings);
-
-      const saved = await send('PATCH', `/api/admin/metrics/${id}`, {});
-      expect(saved.status, JSON.stringify(saved.json)).toBe(200);
-      expect(saved.json.metric.timeZone).toBe(zone);
-      expect(await stored(id, zone)).toEqual(readings);
-      await expect(fetchOnce(id)).resolves.toBeDefined();
-      // a second save changes nothing
-      expect((await send('PATCH', `/api/admin/metrics/${id}`, {})).json.metric.timeZone).toBe(zone);
-      expect(await stored(id, zone)).toEqual(readings);
-      last = zone;
-    }
-    expect(await rollups(id)).toEqual(before);
+  const restart = (own: string, metric: string) => ({
+    status: 400,
+    json: { error: 'invalid', message: expect.stringMatching(new RegExp(`${own}.*${metric}.*history`)) },
   });
 
-  it('takes the zone of the connection a metric moves to (R92)', async () => {
+  it('keeps the history until a save names the new zone of the property (R92, R94)', async () => {
+    const { google, id } = await withPoints('America/Los_Angeles');
+    google.zone = 'America/New_York';
+    google.data = { '2026-12-01': { activeUsers: 7 } };
+    await expect(fetchOnce(id)).rejects.toThrow(/America\/New_York.*America\/Los_Angeles.*time zone must be changed/);
+    expect((await send('PATCH', `/api/admin/metrics/${id}`, { name: 'Same' })).json.metric.timeZone).toBe(
+      'America/Los_Angeles',
+    );
+    expect(await send('PATCH', `/api/admin/metrics/${id}`, { config: dau })).toMatchObject(
+      restart('America/New_York', 'America/Los_Angeles'),
+    );
+    expect(await stored(id, 'America/Los_Angeles')).toEqual(readings);
+
+    const saved = await send('PATCH', `/api/admin/metrics/${id}`, { timeZone: 'America/New_York' });
+    expect(saved.status, JSON.stringify(saved.json)).toBe(200);
+    expect(saved.json.metric.timeZone).toBe('America/New_York');
+    expect(await stored(id, 'America/New_York')).toEqual([]);
+    expect(await rollups(id)).toEqual([]);
+    await expect(fetchOnce(id)).resolves.toBeDefined();
+  });
+
+  it('moves to a connection in another zone only when the save names it (R94)', async () => {
     const { id } = await withPoints('America/Los_Angeles');
     const other = await property('Asia/Kolkata');
-    const moved = await send('PATCH', `/api/admin/metrics/${id}`, { connectionId: other.connectionId });
+    const move = { connectionId: other.connectionId };
+    expect(await send('PATCH', `/api/admin/metrics/${id}`, move)).toMatchObject(
+      restart('Asia/Kolkata', 'America/Los_Angeles'),
+    );
+    expect(await stored(id, 'America/Los_Angeles')).toEqual(readings);
+    const moved = await send('PATCH', `/api/admin/metrics/${id}`, { ...move, timeZone: 'Asia/Kolkata' });
     expect(moved.json.metric.timeZone).toBe('Asia/Kolkata');
-    expect(await stored(id, 'Asia/Kolkata')).toEqual(readings);
+    expect(await stored(id, 'Asia/Kolkata')).toEqual([]);
   });
 
-  it('moves points when a metric leaves Google for a connection in another zone (R94)', async () => {
+  it('restarts when a metric leaves Google for a connection in a named other zone (R94)', async () => {
     const { id } = await withPoints('America/Los_Angeles');
     const generic = await send('POST', '/api/admin/connections', { kind: 'generic', name: 'G', credentials: { token: 'x' } });
     const config = {
@@ -925,28 +934,25 @@ describe('through the routes', () => {
       timeZone: 'America/New_York',
     });
     expect(moved.status, JSON.stringify(moved.json)).toBe(200);
-    expect(await stored(id, 'America/New_York')).toEqual(readings);
+    expect(await stored(id, 'America/New_York')).toEqual([]);
   });
 
-  it('says on the metric that the zone was not checked, and why', async () => {
+  it('fails a save that needs the zone, with the reason, when Google refuses or is too slow', async () => {
     const { google, id } = await withPoints('America/Los_Angeles');
     google.answer = { status: 403, body: errors[403] };
-    const saved = await send('PATCH', `/api/admin/metrics/${id}`, { name: 'Unchecked' });
-    expect(saved.json.metric.lastError).toMatch(/time zone was not checked.*viewer access/i);
-    const other = await property('Asia/Kolkata');
-    other.google.answer = { status: 403, body: errors[403] };
-    const move = await send('PATCH', `/api/admin/metrics/${id}`, { connectionId: other.connectionId });
-    expect(move).toMatchObject({ status: 400, json: { message: expect.stringMatching(/time zone.*viewer access/i) } });
-  });
+    const refused = await send('PATCH', `/api/admin/metrics/${id}`, { config: dau });
+    expect(refused).toMatchObject({ status: 400, json: { message: expect.stringMatching(/time zone.*viewer access/i) } });
 
-  it('waits 10 seconds for the zone and no longer', async () => {
-    const { google, id } = await withPoints('America/Los_Angeles');
     routed.fetch = () => new Promise(() => {});
+    const asked = google.requests.length;
+    expect((await send('PATCH', `/api/admin/metrics/${id}`, { name: 'Slow' })).status).toBe(200);
+    expect(google.requests.length).toBe(asked);
     const started = Date.now();
-    const saved = await send('PATCH', `/api/admin/metrics/${id}`, { name: 'Slow' });
+    const slow = await send('PATCH', `/api/admin/metrics/${id}`, { config: dau });
     expect(Date.now() - started).toBeLessThan(15_000);
-    expect(saved.json.metric.lastError).toMatch(/time zone was not checked.*too long/i);
+    expect(slow).toMatchObject({ status: 400, json: { message: expect.stringMatching(/too long/i) } });
     routed.fetch = google.fetch;
+    expect(await stored(id, 'America/Los_Angeles')).toEqual(readings);
   });
 
   it('can still be renamed while Google is unreachable', async () => {

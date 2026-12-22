@@ -5,11 +5,11 @@ import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
 import { ApiError, audit, NotFound, parseBody, reply, requireAdmin } from '../contracts/access.ts';
 import { api, pathId } from '../contracts/api.ts';
-import { SourceError, type Connector, type Grain } from '../contracts/connector.ts';
+import { SourceError, type Connector } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import type { Tx } from '../lib/db.ts';
-import { canonicalTimeZone, instant, resolvePeriod, wall } from '../metrics/periods.ts';
+import { canonicalTimeZone, resolvePeriod } from '../metrics/periods.ts';
 import { mask } from './generic.ts';
 import {
   connectorCtx,
@@ -17,7 +17,6 @@ import {
   fetchPoints,
   openCredentials,
   periodStart,
-  readBack,
   sealCredentials,
   secretKeys,
   testConnection,
@@ -225,71 +224,31 @@ async function ownZone(deps: AppDeps, orgId: string, c: StoredConnection): Promi
 
 /**
  * The zone of the source's days. A connector that knows its own decides it, and another one asked for is refused
- * (R92); otherwise it is what was asked for, or undefined. `unchecked` hears why a connector could not be asked;
- * without it that is `invalid`.
+ * (R92); otherwise it is what was asked for, or undefined.
  */
-async function sourceTimeZone(
-  deps: AppDeps,
-  orgId: string,
-  c: StoredConnection,
-  asked?: string,
-  unchecked?: (reason: string) => void,
-) {
+async function sourceTimeZone(deps: AppDeps, orgId: string, c: StoredConnection, asked?: string) {
   const wanted = asked === undefined ? undefined : canonicalTimeZone(asked);
   if (wanted === null) throw invalid('Unknown time zone');
   if (!connectorOf(c.kind).timeZone) return wanted;
-  let own: string;
-  try {
-    own = (await ownZone(deps, orgId, c))!;
-  } catch (error) {
-    const { reason } = error as SourceError;
-    if (!unchecked) throw invalid(`Could not read the time zone from the tool: ${reason}`);
-    unchecked(reason);
-    return undefined;
-  }
-  if (wanted && wanted !== own) throw invalid(otherZone(own));
+  const own = await ownZone(deps, orgId, c).catch((error: SourceError) => {
+    throw invalid(`Could not read the time zone from the tool: ${error.reason}`);
+  });
+  if (wanted && wanted !== own) throw invalid(otherZone(own!));
   return own;
 }
 
 const otherZone = (own: string) => `The days of this source are in ${own}: leave the time zone out`;
 
-const DAY_MS = 86_400_000;
-
-/**
- * What a change of zone does to a day or week metric's points (R94). If every one stands at the start of a local day,
- * each goes to the start of the same date in the new zone; otherwise they are real moments and stay. Then those of the
- * last days, moved or not, are deleted with their daily totals, for the next fetch to read again.
- */
-async function rezone(tx: Tx, metricId: string, from: string, to: string, grain: Grain, settleMinutes: number) {
-  const rows = await tx.query<{ ts: Date; value: number; read: Date }>(
-    'SELECT ts, value, created_at AS read FROM datapoints WHERE metric_id = $1 ORDER BY ts',
+/** A day or week metric's history starts again in its new zone (R94): the next fetch reads the last days anew. */
+async function restart(tx: Tx, metricId: string) {
+  await tx.query('DELETE FROM datapoints WHERE metric_id = $1', [metricId]);
+  await tx.query('DELETE FROM rollups_daily WHERE metric_id = $1', [metricId]);
+  await tx.query(
+    `DELETE FROM alerts WHERE state = 'firing' AND rule_id IN (SELECT id FROM rules WHERE metric_id = $1)`,
     [metricId],
   );
-  // The local date, and `instant()` as the connectors use it, so a day that has no midnight comes out the same.
-  const dateOf = (ts: Date, zone: string) => Math.floor(wall(ts.getTime(), zone) / DAY_MS) * DAY_MS;
-  const dayStarts = rows.every((r) => r.ts.getTime() === instant(dateOf(r.ts, from), from));
-  const since = periodStart(readBack(new Date(), grain, settleMinutes), grain, to);
-  const kept: { ts: Date; value: number; read: Date }[] = [];
-  const gone = new Set<string>();
-  for (const r of rows) {
-    const ts = dayStarts ? new Date(instant(dateOf(r.ts, from), to)) : r.ts;
-    // Either time: a midnight that was a real moment comes back from the tool where it was, not where it moved.
-    if (ts >= since || r.ts >= since) gone.add(new Date(dateOf(r.ts, from)).toISOString().slice(0, 10));
-    else kept.push({ ...r, ts });
-  }
-  await tx.query('DELETE FROM datapoints WHERE metric_id = $1', [metricId]);
-  await tx.query(
-    `INSERT INTO datapoints (org_id, metric_id, ts, value, created_at)
-     SELECT DISTINCT ON (t.ts) app.current_org(), $1::uuid, t.ts, t.value, t.read
-     FROM unnest($2::timestamptz[], $3::float8[], $4::timestamptz[]) WITH ORDINALITY AS t(ts, value, read, n)
-     ORDER BY t.ts, t.n DESC`,
-    [metricId, kept.map((r) => r.ts), kept.map((r) => r.value), kept.map((r) => r.read)],
-  );
-  await tx.query(
-    `DELETE FROM rollups_daily WHERE metric_id = $1
-       AND (day >= ($2::timestamptz AT TIME ZONE $3)::date OR day = ANY($4::date[]))`,
-    [metricId, since, to, [...gone]],
-  );
+  // As a new source, so that a stale rule counts from now.
+  await tx.query('UPDATE metric_sources SET last_success_at = NULL, created_at = now() WHERE metric_id = $1', [metricId]);
 }
 
 export function routes(deps: AppDeps): Hono {
@@ -525,8 +484,7 @@ export function routes(deps: AppDeps): Hono {
     const id = c.req.param('id');
     if (!pathId.safeParse(id).success) throw new NotFound();
 
-    // A connector that knows its zone is asked at every save, and a new connection or grain may need one. The call
-    // stays outside the transaction.
+    // A connector that knows its zone is asked when a save depends on it. The call stays outside the transaction.
     const now = await asAdmin(c, async (tx) => {
       const [now] = await tx.query<{ grain: string; timeZone: string; archived: boolean; connectionId: string | null }>(
         `SELECT m.grain, m.time_zone AS "timeZone", m.archived_at IS NOT NULL AS archived,
@@ -545,22 +503,15 @@ export function routes(deps: AppDeps): Hono {
     if (asked === null) throw invalid('Unknown time zone');
 
     let zone = asked;
-    let unchecked: string | undefined;
     const tells = !!(now.connection && connectors.get(now.connection.kind)?.timeZone);
     if (tells) {
       zone = undefined;
       const { credentials } = now.connection!;
-      if (credentials && (now.moved || !now.archived || asked !== undefined)) {
-        // A rename must not need the tool; a change that depends on its zone does.
-        const needed = now.moved || now.newGrain || (asked !== undefined && asked !== now.timeZone);
-        zone = await sourceTimeZone(
-          deps,
-          c.var.orgId,
-          { ...now.connection!, credentials },
-          input.timeZone,
-          needed ? undefined : (reason) => (unchecked = reason),
-        );
-      } else if (asked !== undefined && asked !== now.timeZone) throw invalid(otherZone(now.timeZone));
+      const differs = asked !== undefined && asked !== now.timeZone;
+      // A rename, and any other save that leaves the source as it is, needs no tool.
+      if (credentials && (now.moved || differs || (!now.archived && (now.newGrain || input.config !== undefined))))
+        zone = await sourceTimeZone(deps, c.var.orgId, { ...now.connection!, credentials }, input.timeZone);
+      else if (differs) throw invalid(otherZone(now.timeZone));
     }
     const needsZone = !tells && now.grain !== 'instant' && (now.moved || now.newGrain);
 
@@ -573,8 +524,8 @@ export function routes(deps: AppDeps): Hono {
          FROM metric_sources WHERE metric_id = $1 FOR UPDATE`,
         [id],
       );
-      const [before] = await tx.query<{ grain: string; timeZone: string; settle: number; archivedAt: Date | null }>(
-        `SELECT grain, time_zone AS "timeZone", settle_minutes AS settle, archived_at AS "archivedAt"
+      const [before] = await tx.query<{ grain: string; timeZone: string; archivedAt: Date | null }>(
+        `SELECT grain, time_zone AS "timeZone", archived_at AS "archivedAt"
          FROM metrics WHERE id = $1 FOR UPDATE`,
         [id],
       );
@@ -598,6 +549,13 @@ export function routes(deps: AppDeps): Hono {
       }
 
       // What a running fetch would bring is then out of date: without its lease, its result is dropped (R94).
+      // Only a request that names the zone changes it: the change deletes history (R94).
+      if (zone !== undefined && input.timeZone === undefined && zone !== before.timeZone) {
+        throw invalid(
+          `The days of this source are in ${zone}, not the metric's ${before.timeZone}. ` +
+            `Saving with timeZone ${zone} starts the metric's history again`,
+        );
+      }
       const rezoned = zone !== undefined && zone !== before.timeZone;
       const outdated =
         rezoned ||
@@ -660,8 +618,7 @@ export function routes(deps: AppDeps): Hono {
       }
       if (needsZone) requireZone(grain, zone);
 
-      if (rezoned && before.grain !== 'instant' && grain !== 'instant')
-        await rezone(tx, id, before.timeZone, zone!, grain as Grain, input.settleMinutes ?? before.settle);
+      if (rezoned && (before.grain !== 'instant' || grain !== 'instant')) await restart(tx, id);
       // Read again at once, unless it is paused or archived.
       if (outdated)
         await tx.query(
@@ -669,13 +626,6 @@ export function routes(deps: AppDeps): Hono {
            WHERE metric_id = $1 AND paused_reason IS NULL AND $2`,
           [id, !before.archivedAt],
         );
-      // Shown with the metric until a fetch succeeds, so that nobody takes the save for a check of the zone.
-      if (unchecked)
-        await tx.query('UPDATE metric_sources SET last_error = coalesce(last_error, $2) WHERE metric_id = $1', [
-          id,
-          `The time zone was not checked when this was saved: ${unchecked}`.slice(0, 200),
-        ]);
-
       const owners = input.ownerIds && (await setOwners(tx, c.var.orgId, c.var.personId, id, input.ownerIds));
       if (input.rules) await setRules(tx, c.var.orgId, id, input.rules);
       const after = await adminMetric(tx, id);
