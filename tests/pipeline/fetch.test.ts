@@ -1,5 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SourceError } from '../../src/contracts/connector.ts';
+import { log } from '../../src/lib/log.ts';
 import { runFetchTick } from '../../src/pipeline/fetch.ts';
 import { createTestDb, ownerQuery, type TestDb } from '../helpers/db.ts';
 import { at, depsFor, fakeSource, point, quiet, T0, world, type World } from './world.ts';
@@ -323,5 +325,67 @@ describe('failures', () => {
     expect(source.last_error).toEqual(expect.any(String));
     expect(source.last_error).not.toBe('');
     expect(JSON.stringify([source, await w.outbox()])).not.toMatch(/MARKER/);
+  });
+
+  it('stores the reason of a SourceError (R57)', async () => {
+    const w = await world(t);
+    const m = await w.metric();
+    const fake = fakeSource(() => {
+      throw new SourceError('permission denied');
+    });
+    await runFetchTick(depsFor(t, fake.fetch), T0);
+    expect((await w.source(m.id)).last_error).toBe('permission denied');
+  });
+
+  it('stores `Fetch failed` for any other error, and logs it (R57)', async () => {
+    const w = await world(t);
+    const m = await w.metric();
+    const error = new Error('unexpected');
+    const logged = vi.spyOn(log, 'error').mockImplementation(() => {});
+    try {
+      const fake = fakeSource(() => {
+        throw error;
+      });
+      await runFetchTick(depsFor(t, fake.fetch), T0);
+      expect(logged).toHaveBeenCalledWith('fetch failed', { orgId: w.org, sourceId: m.sourceId, error });
+    } finally {
+      logged.mockRestore();
+    }
+    expect((await w.source(m.id)).last_error).toBe('Fetch failed');
+  });
+
+  it('gives up on a source that never answers, before its lease ends', async () => {
+    const w = await world(t);
+    const m = await w.metric();
+    const fake = fakeSource(() => new Promise<never>(() => {}));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const tick = runFetchTick(depsFor(t, fake.fetch), T0);
+      await vi.waitFor(() => expect(fake.calls).toHaveLength(1), { timeout: 5000 });
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      await tick;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await w.source(m.id)).toMatchObject({ last_error: 'Timed out', lease_until: null });
+  });
+});
+
+describe('rollups', () => {
+  it("keeps each touched day's rollup, in the metric's time zone, once however often it is fetched", async () => {
+    const w = await world(t);
+    const m = await w.metric({ zone: 'Asia/Kolkata' });
+    const fake = fakeSource(() => [point('2026-12-09T18:00Z', 2), point('2026-12-09T19:00Z', 3), point(T0, 5)]);
+    const deps = depsFor(t, fake.fetch);
+    await runFetchTick(deps, T0);
+    await runFetchTick(deps, at(1));
+    const rows = await w.run(
+      'SELECT day, avg, sum, last, min, max, count FROM rollups_daily WHERE metric_id = $1 ORDER BY day',
+      [m.id],
+    );
+    expect(rows).toEqual([
+      { day: '2026-12-09', avg: 2, sum: 2, last: 2, min: 2, max: 2, count: 1 },
+      { day: '2026-12-10', avg: 4, sum: 8, last: 5, min: 3, max: 5, count: 2 },
+    ]);
   });
 });
