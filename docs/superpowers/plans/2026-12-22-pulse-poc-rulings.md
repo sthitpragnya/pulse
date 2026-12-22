@@ -226,7 +226,9 @@ later ruling changed an earlier one, only the current rule is written here.
   settled is marked `early figure` everywhere.
 - **R90 (Pipeline).** An alert keeps the condition it fired on (`op`, `threshold`, `stale_minutes`, copied to `alerts`), and
   its messages, Home and the metric page say it: `MRR is $600, below $1,000`.
-- **R95 (Task 16).** `rebuildRollups` has no use after R94 and is removed when the branches are merged.
+- **R95 (Task 16).** An instant metric keeps its points when its zone changes, so its daily totals are rebuilt from the raw
+  values, except for the two oldest days with raw values and anything older. `rebuildRollups` moves to `src/metrics` and
+  Connectors' metric PATCH calls it in that case only.
 - **R91 (all).** `src/metrics/query.ts` has `summarizeMany`, one query for many metrics and periods, with exactly the values
   of `summarize`. Pipeline adds it.
 - **R74 (Connectors).** A connector is told the metric's zone: `window.timeZone`, for `fetch` and for the preview, whose
