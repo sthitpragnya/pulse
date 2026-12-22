@@ -1,0 +1,173 @@
+# Pulse PoC: rulings in force
+
+Decisions made while building Wave 0, where the [plan](2026-12-22-pulse-poc.md) was silent or wrong. Where the plan and a
+ruling differ, the ruling holds. The numbers are the original ones, so code comments that cite them still resolve. Where a
+later ruling changed an earlier one, only the current rule is written here.
+
+## Repository and tooling
+
+- **R6.** If a dependency version named in a task does not exist on npm, use the current stable major and report it.
+- **R38.** Tests and their hooks time out after 120 seconds. The local Compose Postgres runs with `fsync=off` and
+  `max_connections=500`, so that several agents can run the suite at once. It holds throwaway development data only; never
+  use these settings on a deployed database.
+- **R40.** This file is the committed record of the rulings. Plan rule 2 gives it to every agent.
+
+## Database: roles, rights and migrations
+
+- **R1.** `db/migrations/0000_roles.sql` creates the roles `pulse_app`, `pulse_user`, `pulse_org` and `pulse_platform`.
+  Roles belong to the whole cluster, so this is safe to repeat and to run from several new databases at once. No
+  production password is in a migration.
+- **R13.** Migrations work when the owner is not a superuser (managed Azure Postgres): an owner with only `LOGIN`,
+  `CREATEROLE` and `CREATEDB`.
+- **R2, R11, R44.** `pulse_platform` reads and writes `accounts`, `account_tokens` and `sessions`, and may select, insert
+  and delete `auth_attempts`. Elsewhere it reads only what routes work: ids, organization ids, due times, statuses, the
+  Slack team id; on `persons` also `account_id`, `email`, the invite token hash and expiry, `time_zone` and
+  `digest_time`; on `outbox` also `claimed_at` and `attempts`. It never reads a metric name or value.
+- **R11.** Pausing a source sets `next_run_at` to null.
+- **R18.** Row security does not protect against SQL injection, because all requests share one login. SQL text is always a
+  constant and every value is a bound parameter. The audit actor always comes from the signed-in person, never from the
+  request.
+- **R45.** The database layer returns `numeric` as a number and `date` as its text (`YYYY-MM-DD`). A `time` column comes
+  back with seconds: `hhmm()` from `src/lib/db.ts` turns it into `HH:MM`.
+
+## People, organizations and access
+
+- **R3.** `app.create_org(name, account)` returns the new person's id. It is callable by `pulse_platform` only, and in one
+  transaction creates the organization, its settings row, the active admin and an audit row. It refuses an account whose
+  email is not verified.
+- **R4.** `app.access` and the functions built on it return rows only when the person belongs to the current organization.
+- **R5.** `audit()` takes the organization from the transaction. Callers never pass it.
+- **R10.** Personal rules and their alerts are visible only to their person; `app.admin_metrics()` lists default rules
+  only. A label still attached to a metric cannot be deleted; detach it first.
+- **R12.** `persons.name` is nullable, copied from the account by `app.create_org` and when an invitation is accepted.
+  Screens show the email when it is null.
+- **R14.** To show a metric's owners, check the viewer's level, then call `app.metric_owners` in `asOrg`.
+- **R15.** When a person becomes `removed`, the database deletes their grants, group memberships, subscriptions and
+  personal rules, clears any invite token and drops admin. Inviting them again starts from nothing.
+- **R16.** The database refuses any change (demote, remove, delete) that would leave an organization without an active
+  admin, also when two happen at once.
+- **R31.** `POST /api/admin/people` for an already invited email sends a new invitation and the old link stops working; for
+  an active person it is a conflict.
+- **R39.** Deleting a metric archives it: `archived_at` is set and its source's `next_run_at` becomes null. `app.access`
+  leaves archived metrics out for everyone, so level, values, search, owners and Ask all follow; an admin therefore no
+  longer sees old Ask replies that used it. `app.admin_metrics()` still lists it. Datapoints are kept.
+- **R47.** A Slack workspace is unique only among installs that are not removed, so look it up by team id with
+  `removed_at IS NULL`. Uninstalling deletes that install's identities.
+
+## Rate limits, sign-in and origin
+
+- **R7.** Dev-only behaviour (`PULSE_DEV_LOGIN`, `PULSE_ALLOW_PRIVATE_HOSTS`, the logging mailer) works only when
+  `NODE_ENV` is exactly `development` or `test`. Unset or anything else counts as production.
+- **R23.** A password needs at least 12 characters where one is set (sign-up, reset, accepting an invitation). Sign-in only
+  requires a non-empty one.
+- **R42.** `GET /auth/google` takes no invitation token. Web keeps the token and calls `POST /auth/accept-invite` after
+  sign-in.
+- **R44.** Attempts are counted in `auth_attempts` (`kind`, `key_hash`, `created_at`; no `org_id`). The key is a hash,
+  never the plain email or address.
+- **R49.** `requirePerson` and `requireAccount` check the request origin; Access also checks it on its own public `POST`
+  routes.
+
+## Shared contracts and server behaviour
+
+- **R20, R28.** `AppDeps` is in `src/contracts/deps.ts`. It carries `db`, `env`, `mailer` and what crosses agents:
+  `session`, `fetchSource`, `messenger`, `ask`, `renderPng`. Until Wave 2, `main.ts` passes stubs that throw
+  `not built yet`. A client only one agent uses stays in that agent's folder.
+- **R27.** `src/contracts/session.ts` defines `PersonVars`, `AccountVars` and `Session { requirePerson, requireAccount }`.
+  The middlewares set the variables or answer 401. Access implements them; `tests/helpers/app.ts` has `testApp()` with a
+  fake session, so routes can be tested without Access.
+- **R20, R30, R48.** Every error body is `{ error: <code> }`, with an optional `message` that is safe to show: `invalid`
+  (400), `unauthenticated` (401), `forbidden` (403), `not_found` (404), `conflict` and `last_admin` (409), `rate_limited`
+  (429), `internal` (500, always logged). Throw `ApiError`; `NotFound` and `Forbidden` extend it, and the 404 body is the
+  same whether a thing is hidden, in another organization or does not exist. Database errors never reach the body.
+- **R30, R46.** Validate a query with `parseRequest` and read a JSON body with `parseBody`, never `c.req.json()` alone:
+  broken JSON is `invalid` and nothing from the body is logged.
+- **R43.** Every JSON route answers through `reply(c, route, data)`, which checks the JSON form of `data` against the
+  route's response schema. A mismatch is a logged 500 that names the route and fields, never values.
+- **R29, R37.** `src/contracts/paths.ts` holds every Web path and the links used outside Web. Tokens go in the URL
+  fragment. A browser flow that ends in a redirect (Google sign-in, Slack install) reports failure as `#error=<code>` on
+  the sign-in or tools page. Button values: `open` is an absolute URL, `follow` and `choose_metric` are a metric id.
+- **R8.** Log redaction also covers `cookie`.
+
+## Environment
+
+- **R28, R41.** `PULSE_BASE_URL` is the public origin: required and https in production, `http://localhost:5180` (Vite) by
+  default in development. `PULSE_SIGNUP_ALLOWLIST` is a list of lowercase emails. The Google, Slack and AI settings are
+  each null when wholly unset, and an error naming the missing variable when partly set. Keep `.env.example` in step.
+  Task 16 serves `dist/web` in production, with `index.html` for unknown page paths.
+
+## Metrics, periods and queries
+
+- **R17, R19.** Stored time zones must be ones Postgres knows. `canonicalTimeZone` returns the current name for old ones
+  that Node and browsers still report, and null for an unknown zone; call it before saving.
+- **R22.** A period for a `day` or `week` metric is resolved in the metric's zone, for an `instant` metric in the person's:
+  use `periodTimeZone`.
+- **R26.** `same-day-last-month` keeps the length of `last-7d`, `last-30d`, `this-week` and `last-week`: the end moves back
+  a month and the wall-clock length stays.
+- **R31.** `MetricSummary` has `id, slug, name, description, synonyms, unit, grain, rollup, timeZone`; `getMetric` returns
+  one, or null when not visible.
+- **R33.** Query functions return nothing in `asOrg`, and null for an id that is not a uuid (`pathId` checks one in a
+  route). Text with a NUL character is refused. Home and the metric page say which period a value covers (`periodLabel`).
+  One transaction is one connection: do not run queries on it in parallel.
+- **R48.** `deltaPct` is a percent (50 means 50%), while `formatValue(x, 'percent')` takes a fraction.
+
+## API shapes, configs and secrets
+
+- **R21.** A connection response lists its secret fields as `{ key, masked: '••••' }`.
+- **R24.** `src/contracts/configs.ts` holds the closed schemas for the `ga4` and `generic` credentials and metric config.
+  Admin metric responses and templates carry `config` (partial for templates).
+- **R32, R36.** In a generic config, a header, query parameter or body key whose name suggests a secret must hold exactly
+  one `{{secret:name}}` reference, after an optional scheme (`Bearer`, `Basic`, `Token`, `ApiKey`, `GenieKey`,
+  `Token token=`), and nothing else. Secret-looking names contain `auth` (not the word author), `cookie`, `key`, `token`,
+  `secret`, `credential`, `passw` or `pwd`, or are exactly `sig`, `signature` or `code` (with or without `X-`). A header
+  value starting `Bearer` or `Basic` must be such a reference too. URLs are http or https without a user or password. A
+  body is JSON, is stored re-serialised, and is refused if it holds an unsafe integer or nests more than 64 deep.
+- **R32, R34, R50.** A metric's `sourceUrl` has no user or password, and no query or fragment parameter named
+  `api_key`, `application_key`, `access_token`, `auth_token`, `auth`, `token`, `client_secret`, `secret`, `password`,
+  `pwd`, `sig`, `signature` or `X-Amz-Signature`.
+- **R25.** `GET /api/metrics/:id/owner-candidates` (Pipeline, level 3 only): active people who do not own the metric yet.
+- **R31, R35.** Admin metric responses carry `ownerIds`; `GET /api/me` carries `slackLinked`. In the admin metric `PATCH`,
+  a field left out changes nothing. `ownerIds` means only people holding a direct personal Own grant on the metric: the
+  patch adds and removes those, never label or group grants; an admin adding themselves is audited with
+  `self_grant: true`. A rule with an `id` is updated in place and keeps its alerts, one without is created, existing
+  default rules left out are deleted, and an `id` that is not a default rule of this metric is `not_found`.
+- **R9.** `ask_log.metric_ids` is null until an answer is complete and is the only thing that decides whether an admin may
+  see the reply: hidden when null or when any id is not visible to that admin. An empty array may be shown.
+- **R33, R37.** The audit page takes an opaque `cursor`, holding the entry's time at full database precision and its id,
+  and an `action` filter.
+
+## Carried to Wave 1 tasks
+
+**All agents**
+- Pass `deps.session.requirePerson` or `requireAccount` on each route. A `Hono` app typed with their variables is not
+  assignable to the `Hono` that `routes()` returns.
+
+**Access (Tasks 4 and 5)**
+- Re-inviting a removed person: set the status first, then add groups and grants.
+- Hand over admin by promoting, then demoting, or in one `UPDATE`.
+- Removing a person must also end that organization's sessions.
+- An identical grant raises a unique violation (23505): answer with a friendly conflict.
+- Copy the account's name when an invitation is accepted.
+- Accept an invitation by token and status in one `UPDATE`, never by id.
+- The API shape of `reasons` wins over any `string[]` form.
+- Test the invitation resend rule (R31) with the route.
+- Making a label unrestricted revives its older group grants: the screen must warn (also Task 15).
+
+**Connectors (Tasks 6 and 7)**
+- `lastError`, `statusReason` and a preview's `reason` never contain response bodies.
+- Warn before a restricted label is detached from a metric (also Tasks 5 and 15).
+
+**Pipeline (Tasks 8 and 9)**
+- `render` reads `last_error` in `asOrg`, after checking the recipient's level.
+- The log drops an error's `cause`; this must be fixed before the first live connection.
+
+**Web (Tasks 14 and 15)**
+- Special-case the `generic` connector: its secret names are free-form, so it has no fixed credential fields.
+
+## Known limits left in place
+
+- `today` compared with a month earlier, on the 29th to 31st, can cover a clamped day of a different length. Fix before
+  Ask offers "same day last month".
+- An instant metric read in another zone, at the 90-day edge of raw data, can count a rolled-up day whole.
+- `deltaPct` can be huge when the comparison value is a floating-point leftover near zero.
+- The Ask log page cursor is a time only.
+- Secrets in a config are recognised by name: one pasted into a URL path or under an innocent name is not caught.

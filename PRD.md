@@ -1,6 +1,6 @@
 # Pulse — metrics routed to the people who own them
 
-PRD · v0.2 · 2026-12-22 · Status: decisions of 2026-12-22 included, awaiting approval
+PRD · v0.2 · 2026-12-22 · Status: decisions of 2026-12-22 included, approved; the PoC is being built
 
 Working name **Pulse**. Proposed app description: *"Connects the tools each team already uses and pushes every metric to its owners and followers on Slack, with scoped access and on-demand questions."*
 
@@ -51,7 +51,7 @@ Pulse is a product sold to organizations. Each customer has its own **organizati
 - **Setting up:** whoever creates the organization becomes its first admin. Admins can name or remove other admins; the last one cannot be removed.
 - **Joining:** by an admin's email invitation only. Sharing an email domain with an organization gives no access to it.
 - **Groups** (e.g. Engineering, Finance) are created and filled by admins inside Pulse. Changes take effect at once.
-- **Leaving:** removing a person ends their sessions, digests, alerts and Slack answers at once.
+- **Leaving:** removing a person ends their sessions, digests, alerts and Slack answers at once. Inviting them again starts from nothing: no grants, groups, subscriptions or personal rules come back.
 - One account can belong to several organizations, and works in one at a time.
 - Enterprise single sign-on (Entra ID, Okta, SAML) and automatic user provisioning follow in Phase 1.
 
@@ -80,7 +80,7 @@ Access is **deny by default**: a person sees a metric only through a grant.
 
 ### Enforcement
 - On the web, the database rules enforce access: the stored data refuses metrics the person cannot see, independent of the screens. The same rules keep organizations apart, for background work too.
-- Slack questions, digests and alerts run in the background as the app, not as a signed-in person. Every background path calls **the same single access function** the database rules use, and tests prove a person without access gets nothing on each path: web, Slack DM, Slack channel, AI answer, digest, alert.
+- Slack questions, digests and alerts run in the background, but whatever they show is read as the recipient, under the same database rules. Every path therefore goes through **the same single access function**, and tests prove a person without access gets nothing on each path: web, Slack DM, Slack channel, AI answer, digest, alert.
 
 ### Slack identity
 - A Slack workspace belongs to exactly one organization. A Slack user is matched to a person **in that organization** by their Slack profile's email.
@@ -204,7 +204,7 @@ Available in Slack and as an **Ask** panel in the web app. It answers questions 
    - a monthly AI spend cap per organization (default US$20);
    - questions unrelated to metrics get a polite refusal.
 6. **Channel privacy:** answers in channels are visible only to the asker (§6).
-7. **Logs:** question, the metrics and periods chosen, tool calls and the reply. Admins see the question and metrics, but the reply only if they can see every metric in it. Kept in Pulse's database; no automatic deletion until the data pipeline exists (Phase 2).
+7. **Logs:** question, the metrics and periods chosen, tool calls and the reply. Admins see the question and metrics, but the reply only once it is complete and only if they can see every metric in it. Kept in Pulse's database; no automatic deletion until the data pipeline exists (Phase 2).
 8. **Kill switch:** admins can turn the AI off. Exact commands (`/metrics signups last-week`) still work without it.
 
 ---
