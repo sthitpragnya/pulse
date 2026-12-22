@@ -1,0 +1,209 @@
+import type { Hono } from 'hono';
+import { createMiddleware } from 'hono/factory';
+import { ApiError, audit, Forbidden, NotFound, parseBody, reply, requireAdmin } from '../contracts/access.ts';
+import { api, pathId } from '../contracts/api.ts';
+import type { AppDeps } from '../contracts/deps.ts';
+import type { AccountVars, PersonVars } from '../contracts/session.ts';
+import { inviteLink } from '../contracts/paths.ts';
+import { hhmm } from '../lib/db.ts';
+import { canonicalTimeZone } from '../metrics/periods.ts';
+import { checkStrength, hashPassword } from './passwords.ts';
+import { currentSession, newToken, sameOrigin, sha256, startSession, switchSession } from './session.ts';
+
+type Invitation = { id: string; org_id: string; email: string };
+
+export function orgRoutes(app: Hono, deps: AppDeps) {
+  const { db, env, mailer } = deps;
+  const origin = sameOrigin(env);
+  // Looked up per request: Foundation's tests build the app without a session.
+  const requireAccount = createMiddleware<{ Variables: AccountVars }>((c, next) => deps.session.requireAccount(c, next));
+  const requirePerson = createMiddleware<{ Variables: PersonVars }>((c, next) => deps.session.requirePerson(c, next));
+
+  const orgName = async (orgId: string) =>
+    (await db.asOrg(orgId, (tx) => tx.query<{ name: string }>('SELECT name FROM orgs WHERE id = $1', [orgId])))[0]!.name;
+
+  async function invitation(token: string): Promise<Invitation> {
+    const [row] = await db.asPlatform((tx) =>
+      tx.query<Invitation>(
+        `SELECT id, org_id, email FROM persons
+         WHERE invite_token_hash = $1 AND status = 'invited' AND invite_expires_at > clock_timestamp()`,
+        [sha256(token)],
+      ),
+    );
+    if (!row) throw new NotFound();
+    return row;
+  }
+
+  app.get('/auth/options', (c) => reply(c, 'GET /auth/options', { google: env.google !== null }));
+
+  app.post('/auth/invite', origin, async (c) => {
+    const { token } = await parseBody(c, api['POST /auth/invite'].request);
+    const invite = await invitation(token);
+    return reply(c, 'POST /auth/invite', { orgName: await orgName(invite.org_id), email: invite.email });
+  });
+
+  app.post('/auth/accept-invite', origin, async (c) => {
+    const { token, name, password } = await parseBody(c, api['POST /auth/accept-invite'].request);
+    const invite = await invitation(token);
+    const current = await currentSession(db, env, c);
+    const [found] = await db.asPlatform((tx) =>
+      tx.query<{ id: string; name: string; verified: boolean }>(
+        'SELECT id, name, email_verified_at IS NOT NULL AS verified FROM accounts WHERE email = $1',
+        [invite.email],
+      ),
+    );
+    if (current && current.accountId !== found?.id) throw new Forbidden();
+
+    let account: { id: string; name: string };
+    if (found?.verified) {
+      // The token alone never sets or replaces a confirmed account's password.
+      if (!current) throw new ApiError('unauthenticated');
+      account = found;
+    } else {
+      if (!name || !password) throw new ApiError('invalid');
+      checkStrength(password);
+      const hash = await hashPassword(password);
+      account = await db.asPlatform(async (tx) => {
+        // Of two requests only one gets a row: the other finds the account confirmed.
+        const [row] = await tx.query<{ id: string; name: string }>(
+          `INSERT INTO accounts AS a (email, name, password_hash, email_verified_at) VALUES ($1, $2, $3, now())
+           ON CONFLICT (email) DO UPDATE SET name = excluded.name, password_hash = excluded.password_hash,
+             email_verified_at = now() WHERE a.email_verified_at IS NULL
+           RETURNING id, name`,
+          [invite.email, name, hash],
+        );
+        if (!row) throw new ApiError('conflict');
+        // What someone planted on the unconfirmed account goes with the old password (R51).
+        await tx.query('DELETE FROM sessions WHERE account_id = $1', [row.id]);
+        await tx.query('DELETE FROM account_tokens WHERE account_id = $1', [row.id]);
+        return row;
+      });
+    }
+
+    // A session left over from an earlier membership must not come back to life.
+    await db.asPlatform((tx) => tx.query('DELETE FROM sessions WHERE person_id = $1', [invite.id]));
+    await db.asOrg(invite.org_id, async (tx) => {
+      // By token and status in one UPDATE, so an invitation works once.
+      const [person] = await tx.query<{ id: string }>(
+        `UPDATE persons SET status = 'active', account_id = $2, name = $3, invite_token_hash = NULL, invite_expires_at = NULL
+         WHERE invite_token_hash = $1 AND status = 'invited' AND invite_expires_at > clock_timestamp()
+         RETURNING id`,
+        [sha256(token), account.id, account.name],
+      );
+      if (!person) throw new NotFound();
+      await audit(tx, person.id, 'person.join', person.id, { name: account.name });
+    });
+    await db.asPlatform((tx) => startSession(tx, env, c, account.id, invite.id));
+    return reply(c, 'POST /auth/accept-invite', {});
+  });
+
+  app.post('/auth/switch-org', requireAccount, async (c) => {
+    const { orgId } = await parseBody(c, api['POST /auth/switch-org'].request);
+    if (!(await db.asPlatform((tx) => switchSession(tx, env, c, orgId)))) throw new NotFound();
+    return reply(c, 'POST /auth/switch-org', {});
+  });
+
+  app.post('/api/orgs', requireAccount, async (c) => {
+    const { name, timeZone } = await parseBody(c, api['POST /api/orgs'].request);
+    const zone = canonicalTimeZone(timeZone ?? 'UTC');
+    if (!zone) throw new ApiError('invalid');
+    const [account] = await db.asPlatform((tx) =>
+      tx.query<{ email: string }>('SELECT email FROM accounts WHERE id = $1', [c.var.accountId]),
+    );
+    if (!env.signupAllowlist.includes(account!.email)) throw new Forbidden();
+    const created = await db.asPlatform(async (tx) => {
+      // Checked first: the time zone is saved after the organization exists.
+      if (!(await tx.query('SELECT 1 FROM pg_timezone_names WHERE name = $1', [zone])).length) throw new ApiError('invalid');
+      const [made] = await tx.query<{ id: string }>('SELECT app.create_org($1, $2) AS id', [name, c.var.accountId]);
+      const [person] = await tx.query<{ id: string; org_id: string }>('SELECT id, org_id FROM persons WHERE id = $1', [made!.id]);
+      await switchSession(tx, env, c, person!.org_id);
+      return person!;
+    });
+    await db.asOrg(created.org_id, (tx) => tx.query('UPDATE persons SET time_zone = $2 WHERE id = $1', [created.id, zone]));
+    return reply(c, 'POST /api/orgs', { orgId: created.org_id });
+  });
+
+  app.get('/api/me', requireAccount, async (c) => {
+    const { accountId, personId, orgId } = c.var;
+    const { account, memberships } = await db.asPlatform(async (tx) => ({
+      account: (await tx.query<{ email: string; name: string }>('SELECT email, name FROM accounts WHERE id = $1', [accountId]))[0]!,
+      memberships: await tx.query<{ org_id: string }>("SELECT org_id FROM persons WHERE account_id = $1 AND status = 'active'", [
+        accountId,
+      ]),
+    }));
+    const orgs = [];
+    for (const { org_id } of memberships) orgs.push({ id: org_id, name: await orgName(org_id) });
+    orgs.sort((a, b) => a.name.localeCompare(b.name));
+
+    let person = null;
+    let slackLinked = false;
+    if (personId && orgId) {
+      const [row] = await db.asPerson(personId, (tx) =>
+        tx.query<{ is_admin: boolean; time_zone: string; digest_time: string }>(
+          'SELECT is_admin, time_zone, digest_time FROM persons WHERE id = $1',
+          [personId],
+        ),
+      );
+      person = { id: personId, orgId, isAdmin: row!.is_admin, timeZone: row!.time_zone, digestTime: hhmm(row!.digest_time) };
+      slackLinked = await db.asOrg(
+        orgId,
+        async (tx) => (await tx.query('SELECT 1 FROM slack_identities WHERE person_id = $1', [personId])).length > 0,
+      );
+    }
+    return reply(c, 'GET /api/me', { ...account, person, orgs, slackLinked });
+  });
+
+  app.post('/api/admin/people', requirePerson, async (c) => {
+    const { email, isAdmin = false } = await parseBody(c, api['POST /api/admin/people'].request);
+    const { personId, orgId } = c.var;
+    const token = newToken();
+    const person = await db.asOrg(orgId, async (tx) => {
+      await requireAdmin(tx, personId);
+      // An invited or removed person is invited afresh, and the old link stops working (R31).
+      const [row] = await tx.query<{ id: string; email: string; name: string | null; status: string; isAdmin: boolean }>(
+        `INSERT INTO persons AS p (org_id, email, is_admin, invite_token_hash, invite_expires_at)
+         VALUES (app.current_org(), $1, $2, $3, now() + interval '7 days')
+         ON CONFLICT (org_id, email) DO UPDATE SET status = 'invited', is_admin = excluded.is_admin,
+           invite_token_hash = excluded.invite_token_hash, invite_expires_at = excluded.invite_expires_at
+           WHERE p.status <> 'active'
+         RETURNING id, email, name, status, is_admin AS "isAdmin"`,
+        [email, isAdmin, sha256(token)],
+      );
+      if (!row) throw new ApiError('conflict', 'That person is already in this organization.');
+      await audit(tx, personId, 'person.invite', row.id, { name: row.name ?? row.email, isAdmin });
+      const groups = await tx.query<{ group_id: string }>('SELECT group_id FROM person_groups WHERE person_id = $1', [row.id]);
+      return { ...row, groupIds: groups.map((g) => g.group_id) };
+    });
+    await mailer.send(
+      email,
+      'You are invited to Pulse',
+      `Join ${await orgName(orgId)} on Pulse. The link works for 7 days:\n${inviteLink(env.baseUrl, token)}\n`,
+    );
+    return reply(c, 'POST /api/admin/people', { person });
+  });
+
+  app.delete('/api/admin/people/:id', requirePerson, async (c) => {
+    const { personId, orgId } = c.var;
+    const target = c.req.param('id');
+    await db.asOrg(orgId, async (tx) => {
+      await requireAdmin(tx, personId);
+      if (!pathId.safeParse(target).success) throw new NotFound();
+      const [before] = await tx.query<{ status: string; name: string }>(
+        'SELECT status, coalesce(name, email) AS name FROM persons WHERE id = $1',
+        [target],
+      );
+      if (!before || before.status === 'removed') throw new NotFound();
+      try {
+        await tx.query("UPDATE persons SET status = 'removed' WHERE id = $1", [target]);
+      } catch (error) {
+        // The only check this update can break is the last-admin trigger (R16).
+        if ((error as { code?: string }).code === '23514') throw new ApiError('last_admin');
+        throw error;
+      }
+      await audit(tx, personId, before.status === 'invited' ? 'invite.cancel' : 'person.remove', target, { name: before.name });
+    });
+    // requirePerson already refuses them; this drops the rows.
+    await db.asPlatform((tx) => tx.query('DELETE FROM sessions WHERE person_id = $1', [target]));
+    return reply(c, 'DELETE /api/admin/people/:id', {});
+  });
+}
