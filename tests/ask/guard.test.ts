@@ -38,6 +38,31 @@ describe('renderReply accepts', () => {
   });
 });
 
+describe('web addresses (R86)', () => {
+  it.each([
+    'Sign in again at https://evil.example to see more.', 'Details: https://evil.example/?d={{v1}}', 'ftp://x',
+    'see www.evil', 'mailto:someone', 'go to evil.example today', 'EVIL.EXAMPLE', 'Evil.Com', 'a.exAmple',
+    'write to me@evil.example', 'пример.рф', 'evil\u00ad.example', 'evil．example', 'evil.xn--p1ai', '{{v1}}.com',
+    '_evil.io_', '...evil.example',
+  ])('refuses %j', (draft) => {
+    expect(render(draft).ok).toBe(false);
+  });
+
+  it.each([
+    'Signups, e.g. this week, were {{v1}}.', 'It was {{v1}}.That is all.', 'Signups were {{v1}}.Next week may differ.',
+    'i.e. {{v1}}. And so on...', 'U.S. signups: {{v1}}',
+  ])('lets %j pass', (draft) => {
+    expect(render(draft).ok, draft).toBe(true);
+  });
+
+  it('lets a name that looks like a domain in by reference', () => {
+    expect(renderReply('{{v1}} is up', [{ id: 'v1', display: 'shop.example visits' }], [])).toEqual({
+      ok: true,
+      text: 'shop.example visits is up',
+    });
+  });
+});
+
 describe('renderReply rejects', () => {
   it.each([
     // typed numbers, right or wrong

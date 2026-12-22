@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createAsk } from '../../src/ask/answer.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
-import { compares, query, world } from './fake.ts';
+import { compares, fakeLlm, query, world } from './fake.ts';
 
 let t: TestDb;
 beforeAll(async () => {
@@ -95,14 +96,43 @@ describe('the monthly cap', () => {
   it('holds when many questions arrive at once', async () => {
     const w = await world(t);
     await w.settings({ ai_monthly_cap_usd: 10 });
-    const model = ordinary(w, 1); // the most a call can cost
+    // One instance per question, or the three-at-once limit would turn most away before they book.
+    const models = Array.from({ length: 40 }, () => ordinary(w, 1)); // 1 is the most a call can cost
     const people = [w.p.junior, w.p.rev, w.p.eng, w.p.pm];
-    const replies = await Promise.all(Array.from({ length: 40 }, (_, i) => model.say(people[i % 4]!, 'signups?')));
+    const replies = await Promise.all(models.map((model, i) => model.say(people[i % 4]!, 'signups?')));
+    const calls = models.flatMap((model) => model.calls);
     expect(replies.some((r) => r.kind === 'answer')).toBe(true);
     // At most what one question can add on top of the cap; unchecked, forty would spend 80 or more.
-    expect(model.calls.length).toBeLessThanOrEqual(17);
+    expect(calls.length).toBeLessThanOrEqual(17);
     const spent = (await w.rows()).reduce((sum, r) => sum + r.cost_usd, 0);
-    expect(spent).toBeCloseTo(model.calls.length, 6); // no reservation is left behind
+    expect(spent).toBeCloseTo(calls.length, 6); // no reservation is left behind
+  });
+
+  it('books one at a time, so two questions cannot both see room for one', async () => {
+    const w = await world(t);
+    await w.settings({ ai_monthly_cap_usd: 0.5 });
+    // Hold each booking open after it has read the month's total: without the lock the others read the same one.
+    const db: typeof t.db = {
+      ...w.deps.db,
+      asOrg: (org, fn) =>
+        w.deps.db.asOrg(org, (tx) =>
+          fn({
+            query: async <T>(sql: string, params?: unknown[]) => {
+              const rows = await tx.query<T>(sql, params);
+              if (sql.includes('AS settled')) await new Promise((resolve) => setTimeout(resolve, 200));
+              return rows;
+            },
+          }),
+        ),
+    };
+    const fake = fakeLlm({ interpret: query(w.p.signups), answer: compares(w.p.signups), cost: 1 });
+    const people = [w.p.junior, w.p.rev, w.p.eng, w.p.pm];
+    await Promise.all(
+      people.map((personId) =>
+        createAsk({ ...w.deps, db }, fake.llm)({ personId, question: 'signups?', surface: 'web' }),
+      ),
+    );
+    expect(fake.calls).toHaveLength(1);
   });
 });
 

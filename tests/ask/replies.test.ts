@@ -1,4 +1,5 @@
 // Task 13, fix round 1: what a reply must say (R78), what a failed call costs (R79), and the limits around a question.
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createAsk } from '../../src/ask/answer.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
@@ -257,5 +258,107 @@ describe('questions in flight', () => {
     expect((await model.say(w.p.junior, 'signups?')).kind).toBe('answer');
     asPerson.mockRestore();
     asOrg.mockRestore();
+  });
+});
+
+describe('figures under a draft that compares (R86)', () => {
+  const values: Script['answer'] = (call, n) => {
+    const r = result(call);
+    return `{{${r.metric.nameRef}}} in the {{${r.period.ref}}} was {{${r.comparedValue.ref}}}, ` +
+      `and in the {{${r.comparedWith.ref}}} it was {{${r.value.ref}}}.`;
+  };
+
+  it('shows what each value is, so a swap shows', async () => {
+    const w = await world(t);
+    const answer: Script['answer'] = (call, n) =>
+      n === 0
+        ? [{ name: 'compare', input: { metricId: w.p.signups, period: 'last-week', comparison: 'previous' } }]
+        : values(call, n);
+    const reply = await signups(w, { answer }).say(w.p.junior, 'q');
+    const [, line, ...more] = reply.text.split('\n');
+    expect(line).toBe(`${w.name('signups')}, last week: 40; previous last week: 20`);
+    expect(more).toEqual([]);
+  });
+
+  it('has a line per metric', async () => {
+    const w = await world(t);
+    const both = [w.p.signups, w.p.latency];
+    const model = w.ask({
+      interpret: query(...both),
+      answer: (call, n) => {
+        if (n === 0) return both.map((metricId) => ({ name: 'stats', input: { metricId, period: 'last-week' } }));
+        const [a, b] = call.messages.filter((m) => m.role === 'tool').map((m) => JSON.parse((m as { content: string }).content));
+        return `{{${a.metric.nameRef}}} and {{${b.metric.nameRef}}} in the {{${a.period.ref}}} and ` +
+          `{{${b.period.ref}}} peaked at {{${b.max.ref}}} and {{${a.max.ref}}}.`;
+      },
+    });
+    const reply = await model.say(w.p.junior, 'q');
+    expect(reply.text.split('\n').slice(1)).toEqual([
+      `${w.name('signups')}, last week maximum: 40`,
+      `${w.name('latency')}, last week maximum: 7`,
+    ]);
+  });
+
+  it('is not added under one value of one metric', async () => {
+    const w = await world(t);
+    expect((await signups(w).say(w.p.junior, 'q')).text).toBe(`${w.name('signups')} in the last week was 40.`);
+  });
+
+  it('asks the model to give no causes', async () => {
+    const w = await world(t);
+    const model = signups(w);
+    await model.say(w.p.junior, 'q');
+    expect(model.loop()[0]!.system).toMatch(/no causes/i);
+  });
+});
+
+describe('a single point (R86)', () => {
+  const point =
+    (metricId: string, withTime: boolean): Script['answer'] =>
+    (call, n) => {
+      if (n === 0) return [{ name: 'get_series', input: { metricId, period: 'last-week' } }];
+      const r = result(call);
+      const last = r.points.at(-1);
+      const when = withTime ? ` on {{${last.time.ref}}}` : '';
+      return `{{${r.metric.nameRef}}} in the {{${r.period.ref}}} was {{${last.value.ref}}}${when}.`;
+    };
+
+  it('is not sent as the value of the period', async () => {
+    const w = await world(t);
+    const reply = await signups(w, { answer: point(w.p.signups, false) }).say(w.p.junior, 'q');
+    expect(reply.text).toBe(fallback(w));
+  });
+
+  it('is sent with its time', async () => {
+    const w = await world(t);
+    const reply = await signups(w, { answer: point(w.p.signups, true) }).say(w.p.junior, 'q');
+    expect(reply.text).toMatch(/ was 40 on \d{4}-\d{2}-\d{2}\.$/);
+    expect((await w.row()).fallback_used).toBe(false);
+  });
+});
+
+describe('more metrics of one name than can be offered', () => {
+  it('says so, and how to ask for another by its slug', async () => {
+    const w = await world(t);
+    const extra = ['orders-c', 'orders-d', 'orders-e', 'orders-f'];
+    await w.rename(w.p.signups, 'Orders');
+    await w.rename(w.p.latency, 'Orders');
+    await t.db.asOrg(w.p.org, async (tx) => {
+      for (const slug of extra) {
+        const id = randomUUID();
+        await insert(tx, 'metrics', {
+          id, org_id: w.p.org, slug, name: 'Orders', description: 'x', unit: 'count', grain: 'day', rollup: 'sum',
+          time_zone: 'UTC',
+        });
+        await insert(tx, 'grants', { org_id: w.p.org, granted_by: w.p.priya, who_kind: 'everyone', metric_id: id, level: 1 });
+      }
+    });
+    const model = signups(w);
+    const reply = await model.say(w.p.junior, 'orders last-week');
+    expect((reply as { options: unknown[] }).options).toHaveLength(5);
+    expect(reply.text).toContain('6 metrics have that name');
+    const slug = /such as: (\S+) last-week$/.exec(reply.text)![1]!;
+    expect((await model.say(w.p.junior, `${slug} last-week`)).text).toContain(`Orders (${slug}), last week:`);
+    expect(model.calls).toHaveLength(0);
   });
 });

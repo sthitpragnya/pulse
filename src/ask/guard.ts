@@ -24,6 +24,20 @@ const NOT_A_COUNT = /(?<![\p{L}\p{N}])(?:which|no|this|that)[ \t]+one(?![\p{L}\p
 /** Slack italics around a single value. */
 const ITALIC_REF = /(?<![\p{L}\p{N}_])_(\{\{v[0-9]{1,6}\}\})_(?![\p{L}\p{N}_])/gu;
 
+// Names that look like domains come in by reference, so only the model's own text is searched (R86).
+const ADDRESS = /:\/\/|www\.|mailto:/i;
+const DOTTED = /[\p{L}\p{N}-][.。](xn--[a-z0-9-]+|\p{L}{2,})(?![\p{L}\p{N}-])/giu;
+/** Endings that are a domain however they are written; any other capitalised word starts a sentence. */
+const COMMON_TLD = new Set(
+  'com net org io ai co app dev xyz info biz me ly gg link top shop site online tech cloud ru cn tk uk de example test'
+    .split(' '),
+);
+
+/** A web address or a bare domain: `evil.example`, but not `e.g.` or `week.Next`. */
+const holdsLink = (text: string) =>
+  ADDRESS.test(text) ||
+  [...text.matchAll(DOTTED)].some(([, end]) => !/^\p{Lu}\p{Ll}+$/u.test(end!) || COMMON_TLD.has(end!.toLowerCase()));
+
 const MAX_DRAFT = 4000;
 const REF = /\{\{(v[0-9]{1,6})\}\}/g;
 /** Text beside a reference that changes what its value says. */
@@ -54,6 +68,8 @@ export function renderReply(
   if (/[{}]/.test(rest)) return no('broken reference');
 
   if (speaksNumbers(rest.replace(NOT_A_COUNT, ' '))) return no('a number not taken from a reference');
+  // A reference stands as a letter, so "{{v1}}.com" is seen as the address it would make.
+  if (holdsLink(seen.replace(REF, 'x').normalize('NFKC'))) return no('a web address');
   // One pass, so a value that looks like a reference is not expanded again.
   return { ok: true, text: draft.replace(REF, (_, id: string) => values.get(id)!) };
 }

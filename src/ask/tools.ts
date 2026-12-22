@@ -68,7 +68,8 @@ export function createTools(
   // What each reference stands for, so a draft can be held to naming what its values are about (R78).
   const nameRefs = new Map<string, string>(); // metric id → ref id
   const periodRefs = new Map<string, PeriodName>(); // ref ids naming the period asked for
-  const claims = new Map<string, { period: PeriodName; needs: string[] }>(); // value ref ids
+  // Value ref ids. `metric` and `part` say in the server's own words whose value it is and which (R86).
+  const claims = new Map<string, { period: PeriodName; needs: string[]; metric: string; part: string }>();
   const chartsOf = new Map<ChartSpec, { period: PeriodName; ids: string[] }>();
   const label = ctx.label ?? ((m: MetricSummary) => m.name);
 
@@ -82,11 +83,11 @@ export function createTools(
     periodRefs.set(out.ref, period);
     return out;
   };
-  /** A value, with the period asked for and the other references that must be cited beside it. */
-  const value = (v: number | null, unit: string, period: PeriodName, ...needs: string[]) => {
+  /** A value, with what it is and the references that must be cited beside it. */
+  const value = (v: number | null, unit: string, claim: { period: PeriodName; needs: string[]; metric: string; part: string }) => {
     if (v === null) return null;
     const out = ref(formatValue(v, unit));
-    claims.set(out.ref, { period, needs });
+    claims.set(out.ref, claim);
     return out;
   };
 
@@ -134,10 +135,12 @@ export function createTools(
       return {
         metric: about,
         period,
-        points: line.points.map((p) => ({
-          time: ref(p.x),
-          value: value(p.y, metric.unit, input.period, about.nameRef, period.ref),
-        })),
+        // A point is not the period's value: its own time goes beside it (R86).
+        points: line.points.map((p) => {
+          const time = ref(p.x);
+          const needs = [about.nameRef, period.ref, time.ref];
+          return { time, value: value(p.y, metric.unit, { period: input.period, needs, metric: label(metric), part: p.x }) };
+        }),
       };
     },
 
@@ -151,15 +154,15 @@ export function createTools(
       const about = named(metric);
       const period = periodRef(current.label, input.period);
       const comparedWith = ref(earlier.label);
-      const of = (v: number | null, unit: string, when = period) =>
-        value(v, unit, input.period, about.nameRef, when.ref);
+      const of = (v: number | null, unit: string, part: string, when = period) =>
+        value(v, unit, { period: input.period, needs: [about.nameRef, when.ref], metric: label(metric), part });
       return {
         metric: about,
         period,
-        value: of(result.a, metric.unit),
+        value: of(result.a, metric.unit, current.label),
         comparedWith,
-        comparedValue: of(result.b, metric.unit, comparedWith),
-        change: of(result.deltaPct === null ? null : result.deltaPct / 100, 'percent'),
+        comparedValue: of(result.b, metric.unit, earlier.label, comparedWith),
+        change: of(result.deltaPct === null ? null : result.deltaPct / 100, 'percent', `change from ${earlier.label}`),
       };
     },
 
@@ -171,14 +174,27 @@ export function createTools(
       const about = named(metric);
       const period = periodRef(current.label, input.period);
       if (!s) return { metric: about, period, noData: true };
-      const of = (v: number, unit = metric.unit) => value(v, unit, input.period, about.nameRef, period.ref);
+      const of = (v: number, part: string, unit = metric.unit) =>
+        value(v, unit, {
+          period: input.period,
+          needs: [about.nameRef, period.ref],
+          metric: label(metric),
+          part: `${current.label} ${part}`,
+        });
       return {
         metric: about,
         period,
-        min: of(s.min),
-        max: of(s.max),
-        average: of(s.avg),
-        distribution: s.buckets.map((b) => ({ from: of(b.from), to: of(b.to), count: of(b.count, 'count') })),
+        min: of(s.min, 'minimum'),
+        max: of(s.max, 'maximum'),
+        average: of(s.avg, 'average'),
+        distribution: s.buckets.map((b) => {
+          const range = `${formatValue(b.from, metric.unit)} to ${formatValue(b.to, metric.unit)}`;
+          return {
+            from: of(b.from, 'range from'),
+            to: of(b.to, 'range to'),
+            count: of(b.count, `count from ${range}`, 'count'),
+          };
+        }),
       };
     },
 

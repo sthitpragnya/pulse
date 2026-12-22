@@ -39,7 +39,7 @@ const SYSTEM =
   'beside each value, period and metric name (ref, nameRef): write it as {{v7}}, with the ref’s own id, and it is ' +
   'filled in for you. Always use the references for names, numbers and periods. Put words between two references. ' +
   'Put no sign, currency or unit next to a reference. Name the metric and the period asked for by their ' +
-  'references, and cite at least one value or draw a chart.';
+  'references, and cite at least one value or draw a chart. Give no causes, reasons or explanations for a value.';
 
 type Query = Extract<Interpretation, { kind: 'query' }>;
 /** A reply about to be sent: the metrics it is about, and what to log. */
@@ -53,12 +53,30 @@ const chartFor = (tools: Tools, query: Query) =>
     return of.period === query.period && of.ids.every((id) => query.metricIds.includes(id));
   });
 
+const citedIn = (draft: string) => new Set([...draft.matchAll(/\{\{(v\d+)\}\}/g)].map((m) => m[1]!));
+
+/**
+ * What each cited value is, one line per metric, so that swapped values show (R86). Nothing for a single value of a
+ * single metric. Built from what the tools already read.
+ */
+function figures(draft: string, tools: Tools, metrics: number): string {
+  const cited = citedIn(draft);
+  const values = [...tools.claims].filter(([id]) => cited.has(id));
+  if (values.length < 2 && metrics < 2) return '';
+  const displays = new Map(tools.refs.map((r) => [r.id, r.display]));
+  const lines = new Map<string, Set<string>>();
+  for (const [id, { metric, part }] of values) {
+    lines.set(metric, (lines.get(metric) ?? new Set()).add(`${part}: ${displays.get(id)}`));
+  }
+  return [...lines].map(([metric, parts]) => `\n${metric}, ${[...parts].join('; ')}`).join('');
+}
+
 /**
  * The metrics a draft says it is about, or null when it may not be sent (R78): it must name the metric and the period
  * asked for, and give a value or a chart. Every value needs its own metric and period beside it.
  */
 function about(draft: string, tools: Tools, query: Query): string[] | null {
-  const cited = new Set([...draft.matchAll(/\{\{(v\d+)\}\}/g)].map((m) => m[1]!));
+  const cited = citedIn(draft);
   const values = [...cited].flatMap((id) => tools.claims.get(id) ?? []);
   if (!values.every((v) => v.period === query.period && v.needs.every((id) => cited.has(id)))) return null;
   if (![...cited].some((id) => tools.periodRefs.get(id) === query.period)) return null;
@@ -161,7 +179,8 @@ export function createAsk(
           // For the log, everything the model was shown counts: its reply may name any of it (R9).
           const ids = [...new Set([...query.metricIds, ...tools.ids])];
           const chart = chartFor(tools, query);
-          const reply: AskReply = { kind: 'answer', text: rendered.text, metricIds, ...(chart && { chart }) };
+          const text = rendered.text + figures(draft, tools, metricIds.length);
+          const reply: AskReply = { kind: 'answer', text, metricIds, ...(chart && { chart }) };
           return { reply, ids, interpretation: query };
         }
         if (step === MAX_STEPS) break;
@@ -179,9 +198,9 @@ export function createAsk(
     }
 
     /** Several metrics fit: ask which. The labels tell equal names apart. */
-    function which(metrics: MetricSummary[], interpretation: Interpretation): Outcome {
+    function which(metrics: MetricSummary[], interpretation: Interpretation, text = 'Which one do you mean?'): Outcome {
       const options = metrics.map((m) => ({ metricId: m.id, label: label(m) }));
-      const reply: AskReply = { kind: 'clarify', text: 'Which one do you mean?', options };
+      const reply: AskReply = { kind: 'clarify', text, options };
       return { reply, ids: metrics.map((m) => m.id), interpretation };
     }
 
@@ -226,7 +245,12 @@ export function createAsk(
         const asked = { period, ...(comparison && { comparison }) };
         if (named.length > 1) {
           const some = named.slice(0, MAX_OPTIONS);
-          return which(some, { kind: 'clarify', metricIds: some.map((m) => m.id), ...asked });
+          const next = named[MAX_OPTIONS];
+          const text =
+            next &&
+            `Which one do you mean? ${named.length} metrics have that name and these are the first ${MAX_OPTIONS}. ` +
+              `For another, ask with its slug, such as: ${next.slug} ${period}`;
+          return which(some, { kind: 'clarify', metricIds: some.map((m) => m.id), ...asked }, text);
         }
         if (named[0]) return template({ kind: 'query', metricIds: [named[0].id], ...asked }, false);
       }
