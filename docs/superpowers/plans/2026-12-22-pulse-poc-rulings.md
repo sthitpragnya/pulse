@@ -182,6 +182,12 @@ later ruling changed an earlier one, only the current rule is written here.
 - **R59 (Access).** `POST /auth/invite` returns the organization's name and the invited email for a valid token, and
   not_found otherwise. `GET /auth/options` says whether Google sign-in is set up. Signing up again with an unconfirmed
   email replaces its name and password and sends a new link; the old link stops working.
+- **R69 (Access).** Mails that anyone can trigger (sign-up, forgotten password) are limited to 5 an hour per email and 20
+  an hour per caller's address; invitations to 5 a day per invited email and organization, and 200 a day per
+  organization. Past a limit the public routes answer as usual and send nothing; the admin route answers `rate_limited`.
+  Sign-in keeps its own share of the password-hash queue, so sign-ups cannot block it. Attempt rows older than a day are
+  deleted.
+- **R70 (all).** Migrations are edited in place until the first deployment; after that, only new files.
 - **R60 (Access, Task 17).** The caller's address is the socket's, or, with `env.proxyHops` = n above 0, the nth entry from
   the right of `X-Forwarded-For`. Azure needs it set, or everyone would share one sign-in limit.
 - **R61 (Slack).** An install stores the workspace's name; `GET /api/admin/slack` returns it, and whether a Slack app is set up.

@@ -405,6 +405,12 @@ it('caps the reason a connector may show (R57)', () => {
   expect(new SourceError('x'.repeat(5000)).reason).toHaveLength(200);
 });
 
+it('keeps the name of a new organization in its audit entry (R58)', async () => {
+  const [row] = await t.db.asOrg(p.org, (tx) => tx.query("SELECT detail FROM audit_log WHERE action = 'org.create'"));
+  const [org] = await t.db.asOrg(p.org, (tx) => tx.query('SELECT name FROM orgs WHERE id = $1', [p.org]));
+  expect(row).toEqual({ detail: { name: (org as { name: string }).name } });
+});
+
 it('knows every audit action the database writes itself (R58)', () => {
   const sql = readFileSync(new URL('../../db/migrations/0002_access.sql', import.meta.url), 'utf8');
   const written = [...sql.matchAll(/v_person, '([a-z]+\.[a-z]+)'/g)].map((m) => m[1]);
