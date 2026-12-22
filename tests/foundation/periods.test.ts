@@ -238,3 +238,18 @@ describe('canonicalTimeZone (R19)', () => {
     expect(canonicalTimeZone(name)).toBeNull();
   });
 });
+
+describe('a part of a day compared with a month earlier (R62)', () => {
+  it.each([
+    // The month before is too short: its last day, up to the same time.
+    ['today', '2026-03-31T12:00Z', '2026-02-28T00:00Z', '2026-02-28T12:00Z'],
+    ['today', '2026-03-29T12:00Z', '2026-02-28T00:00Z', '2026-02-28T12:00Z'],
+    ['today', '2026-04-15T12:00Z', '2026-03-15T00:00Z', '2026-03-15T12:00Z'],
+    ['today', '2026-04-15T00:00Z', '2026-03-15T00:00Z', '2026-03-15T00:00Z'],
+    ['last-24h', '2026-03-31T12:00Z', '2026-02-27T12:00Z', '2026-02-28T12:00Z'],
+    ['last-24h', '2026-03-01T12:00Z', '2026-01-31T12:00Z', '2026-02-01T12:00Z'],
+    ['last-24h', '2026-04-15T12:00Z', '2026-03-14T12:00Z', '2026-03-15T12:00Z'],
+  ] as const)('%s at %s', (name, now, from, to) => {
+    expect(compared(name, 'same-day-last-month', 'UTC', now)).toEqual(span(from, to));
+  });
+});

@@ -96,6 +96,10 @@ export function comparisonPeriod(
   } else if (byMonth) {
     a = monthBack(from, 'month-end');
     b = monthBack(to, 'month-end');
+  } else if (name === 'today' || name === 'last-24h') {
+    // Up to the same time of day, on the month's last day when it is shorter: never a part of a day against a whole one.
+    b = monthBack(to, 'last-day');
+    a = b - (to - from);
   } else if ((DAYS_BACK[name] ?? 1) > 1) {
     // Several days: clamping both ends on their own would shrink the period, so only the end moves by a month.
     b = endMonthBack();

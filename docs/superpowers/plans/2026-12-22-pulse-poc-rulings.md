@@ -109,6 +109,8 @@ later ruling changed an earlier one, only the current rule is written here.
   use `periodTimeZone`.
 - **R26.** `same-day-last-month` keeps the length of `last-7d`, `last-30d`, `this-week` and `last-week`: the end moves back
   a month and the wall-clock length stays.
+- **R62.** `today` and `last-24h` compared with a month earlier end at the same time of day, on the month's last day when
+  it is shorter, and keep their length.
 - **R31.** `MetricSummary` has `id, slug, name, description, synonyms, unit, grain, rollup, timeZone`; `getMetric` returns
   one, or null when not visible.
 - **R33.** Query functions return nothing in `asOrg`, and null for an id that is not a uuid (`pathId` checks one in a
@@ -189,8 +191,6 @@ later ruling changed an earlier one, only the current rule is written here.
 
 ## Known limits left in place
 
-- `today` compared with a month earlier, on the 29th to 31st, can cover a clamped day of a different length. Fix before
-  Ask offers "same day last month".
 - An instant metric read in another zone, at the 90-day edge of raw data, can count a rolled-up day whole.
 - `deltaPct` can be huge when the comparison value is a floating-point leftover near zero.
 - The Ask log page cursor is a time only.
