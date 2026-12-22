@@ -184,7 +184,8 @@ later ruling changed an earlier one, only the current rule is written here.
   email replaces its name and password and sends a new link; the old link stops working.
 - **R69 (Access).** Mails that anyone can trigger are limited to 5 an hour per email for sign-up and 5 for a forgotten
   password, counted apart, and 20 an hour per caller's address for both together; tries with a link's token (confirm, reset,
-  accept) to 30 per 15 minutes per caller's address, checked before any hashing; invitations to 5 a day per invited email and organization, and 200 a day per
+  accept) to 30 per 15 minutes per caller's address, checked before any hashing; a try that succeeds is not counted, nor is
+  one refused for its password's strength; invitations to 5 a day per invited email and organization, and 200 a day per
   organization. Past a mail limit the public routes answer as usual and send nothing; past the limit on tries they
   answer `rate_limited`; the admin route answers `rate_limited`.
   Sign-in keeps its own share of the password-hash queue, so sign-ups cannot block it. Attempt rows older than a day are
@@ -198,7 +199,9 @@ later ruling changed an earlier one, only the current rule is written here.
   in the caller's address is ignored, and an IPv6 caller counts by its /64. A sign-in that was never checked counts as nothing.
 - **R84 (Access).** A new password is refused when it is on a bundled public list of common passwords, or is a common word
   with only digits and symbols added; the common words are the 5,000 most frequent letters-only entries of the same source,
-  4 letters or longer. Entries that hold an `@` are left out of both. The list's licence must allow a public repository and is kept next to it.
+  4 letters or longer. Entries that hold an `@` are left out of both. Usual
+  look-alikes count as their letter (`P4ssw0rd`, `@dmin`), and a password needs at least 5 different characters. The
+  refusal says what to do: use three or more unrelated words. The list's licence must allow a public repository and is kept next to it.
 - **R70 (all).** Migrations are edited in place until the first deployment; after that, only new files.
 - **R60 (Access, Task 17).** The caller's address is the socket's, or, with `env.proxyHops` = n above 0, the nth entry from
   the right of `X-Forwarded-For`. Azure needs it set, or everyone would share one sign-in limit.
