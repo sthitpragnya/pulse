@@ -661,7 +661,7 @@ export function routes(deps: AppDeps): Hono {
       if (needsZone) requireZone(grain, zone);
 
       if (rezoned && before.grain !== 'instant' && grain !== 'instant')
-        await rezone(tx, id, before.timeZone, zone!, before.grain, input.settleMinutes ?? before.settle);
+        await rezone(tx, id, before.timeZone, zone!, grain as Grain, input.settleMinutes ?? before.settle);
       // Read again at once, unless it is paused or archived.
       if (outdated)
         await tx.query(
