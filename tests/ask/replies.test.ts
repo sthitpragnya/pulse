@@ -332,7 +332,9 @@ describe('a single point (R86)', () => {
   it('is sent with its time', async () => {
     const w = await world(t);
     const reply = await signups(w, { answer: point(w.p.signups, true) }).say(w.p.junior, 'q');
-    expect(reply.text).toMatch(/ was 40 on \d{4}-\d{2}-\d{2}\.$/);
+    const [draft, line] = reply.text.split('\n');
+    expect(draft).toMatch(/ was 40 on \d{4}-\d{2}-\d{2}\.$/);
+    expect(line).toMatch(new RegExp(`^${w.name('signups')}, \\d{4}-\\d{2}-\\d{2}: 40$`));
     expect((await w.row()).fallback_used).toBe(false);
   });
 });
@@ -360,5 +362,57 @@ describe('more metrics of one name than can be offered', () => {
     const slug = /such as: (\S+) last-week$/.exec(reply.text)![1]!;
     expect((await model.say(w.p.junior, `${slug} last-week`)).text).toContain(`Orders (${slug}), last week:`);
     expect(model.calls).toHaveLength(0);
+  });
+});
+
+describe('one value that is not the plain value of the period (R86)', () => {
+  const cites =
+    (tool: 'stats' | 'compare', draft: (r: any) => string): Script['answer'] =>
+    (call, n) =>
+      n === 0
+        ? [{ name: tool, input: { metricId: metric, period: 'last-week', ...(tool === 'compare' && { comparison: 'previous' }) } }]
+        : draft(result(call));
+  let metric = '';
+  const said = (r: any, value: { ref: string }) =>
+    `{{${r.metric.nameRef}}} in the {{${r.period.ref}}} was {{${value.ref}}}.`;
+
+  it.each([
+    ['the maximum', cites('stats', (r) => said(r, r.max)), 'last week maximum: 40'],
+    [
+      'the earlier value',
+      cites('compare', (r) => `${said(r, r.comparedValue)} That was the {{${r.comparedWith.ref}}}.`),
+      'previous last week: 20',
+    ],
+    ['the change', cites('compare', (r) => said(r, r.change)), 'change from previous last week: 100%'],
+  ])('%s gets its line', async (_, answer, line) => {
+    const w = await world(t);
+    metric = w.p.signups;
+    const reply = await signups(w, { answer }).say(w.p.junior, 'q');
+    expect(reply.text.split('\n').slice(1)).toEqual([`${w.name('signups')}, ${line}`]);
+  });
+
+  it('a value and its period side by side is sent', async () => {
+    const w = await world(t);
+    metric = w.p.signups;
+    const answer = cites('compare', (r) => `{{${r.metric.nameRef}}} had {{${r.value.ref}}} {{${r.period.ref}}}.`);
+    const reply = await signups(w, { answer }).say(w.p.junior, 'q');
+    expect(reply.text).toBe(`${w.name('signups')} had 40 last week.`);
+  });
+
+  it('the hint for another slug keeps the comparison', async () => {
+    const w = await world(t);
+    await t.db.asOrg(w.p.org, async (tx) => {
+      await tx.query("UPDATE metrics SET name = 'Orders' WHERE id = ANY($1)", [[w.p.signups, w.p.latency]]);
+      for (const slug of ['orders-c', 'orders-d', 'orders-e', 'orders-f']) {
+        const id = randomUUID();
+        await insert(tx, 'metrics', {
+          id, org_id: w.p.org, slug, name: 'Orders', description: 'x', unit: 'count', grain: 'day', rollup: 'sum',
+          time_zone: 'UTC',
+        });
+        await insert(tx, 'grants', { org_id: w.p.org, granted_by: w.p.priya, who_kind: 'everyone', metric_id: id, level: 1 });
+      }
+    });
+    const reply = await signups(w).say(w.p.junior, 'orders last-week vs previous');
+    expect(reply.text).toMatch(/ last-week vs previous$/);
   });
 });

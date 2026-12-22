@@ -1,5 +1,6 @@
 // The model never writes a number: it writes {{vN}} and this fills it in. A doubtful draft is rejected, not repaired.
-export type Ref = { id: string; display: string }; // "v1" → "1,284"
+// "v1" → "1,284". `kind` is set for the words that may follow another reference; a value has none.
+export type Ref = { id: string; display: string; kind?: 'period' | 'name' };
 
 // shortcut: number words are English only; add a list per language before the model answers in another one.
 const UNITS =
@@ -26,17 +27,11 @@ const ITALIC_REF = /(?<![\p{L}\p{N}_])_(\{\{v[0-9]{1,6}\}\})_(?![\p{L}\p{N}_])/g
 
 // Names that look like domains come in by reference, so only the model's own text is searched (R86).
 const ADDRESS = /:\/\/|www\.|mailto:/i;
-const DOTTED = /[\p{L}\p{N}-][.。](xn--[a-z0-9-]+|\p{L}{2,})(?![\p{L}\p{N}-])/giu;
-/** Endings that are a domain however they are written; any other capitalised word starts a sentence. */
-const COMMON_TLD = new Set(
-  'com net org io ai co app dev xyz info biz me ly gg link top shop site online tech cloud ru cn tk uk de example test'
-    .split(' '),
-);
+// Domain names ignore case, so any "letters.letters" is one; a missing space after a full stop costs the template.
+const DOTTED = /[\p{L}\p{N}-][.。]\p{L}{2}/u;
 
-/** A web address or a bare domain: `evil.example`, but not `e.g.` or `week.Next`. */
-const holdsLink = (text: string) =>
-  ADDRESS.test(text) ||
-  [...text.matchAll(DOTTED)].some(([, end]) => !/^\p{Lu}\p{Ll}+$/u.test(end!) || COMMON_TLD.has(end!.toLowerCase()));
+/** A web address or a bare domain: `evil.Page`, but not `e.g.`. */
+const holdsLink = (text: string) => ADDRESS.test(text) || DOTTED.test(text);
 
 const MAX_DRAFT = 4000;
 const REF = /\{\{(v[0-9]{1,6})\}\}/g;
@@ -47,9 +42,19 @@ const TOUCHING = [
   /\}\}[.,](?:\p{N}|\{\{)|\p{N}[.,]\{\{/u,
   /(?:^|[\s(])[\p{Pd}−]\{\{/u, // a minus sign
   /\+\s*\{\{/, // the value carries its own sign
-  /\}\}[^\S\n]+\{\{/, // "1 284"
   /\}\}\s+(?:k|m|grand)(?!\p{L})/iu,
 ];
+
+/** Each reference and the one that follows it after spaces only. */
+const SIDE_BY_SIDE = /\{\{v[0-9]{1,6}\}\}[^\S\n]+(?=\{\{(v[0-9]{1,6})\}\})/g;
+
+/** May this follow another reference (R89)? Not a value ("1 284"), nor a name that reads as part of the number. */
+function mayFollow(ref: Ref | undefined): boolean {
+  if (ref?.kind !== 'name') return ref?.kind === 'period';
+  const [first] = ref.display.split(/\s/);
+  const numberWord = speaksNumbers(first!) && !/\p{N}/u.test(first!); // "Million users", but not "p95 latency"
+  return /^\p{L}/u.test(ref.display) && !numberWord && !/^(?:k|m|bn|grand)(?!\p{L})/iu.test(ref.display);
+}
 
 export function renderReply(
   draft: string,
@@ -61,6 +66,8 @@ export function renderReply(
   if (/\p{Cf}/u.test(draft)) return no('invisible characters');
   const seen = draft.replace(HIDDEN, '').replace(ITALIC_REF, '$1');
   if (TOUCHING.some((pattern) => pattern.test(seen))) return no('text joined to a reference');
+  const second = (id: string) => mayFollow(refs.find((r) => r.id === id));
+  if ([...seen.matchAll(SIDE_BY_SIDE)].some((m) => !second(m[1]!))) return no('two references side by side');
 
   const values = new Map(refs.map((r) => [r.id, r.display]));
   if ([...draft.matchAll(REF)].some((m) => !values.has(m[1]!))) return no('unknown reference');

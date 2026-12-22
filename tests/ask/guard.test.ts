@@ -42,15 +42,16 @@ describe('web addresses (R86)', () => {
   it.each([
     'Sign in again at https://evil.example to see more.', 'Details: https://evil.example/?d={{v1}}', 'ftp://x',
     'see www.evil', 'mailto:someone', 'go to evil.example today', 'EVIL.EXAMPLE', 'Evil.Com', 'a.exAmple',
-    'write to me@evil.example', 'пример.рф', 'evil\u00ad.example', 'evil．example', 'evil.xn--p1ai', '{{v1}}.com',
+    'write to me@evil.example', 'пример.рф', 'Details: evil.Page/?d={{v1}}', 'evil.Live/x', 'Evil.Eu',
+    'Hooks.Evil.Studio/a', 'evil.com-', 'evil.com-/x', 'evil.example- now', 'It was {{v1}}.That is all.',
+    'Signups were {{v1}}.Next week may differ.', 'evil\u00ad.example', 'evil．example', 'evil.xn--p1ai', '{{v1}}.com',
     '_evil.io_', '...evil.example',
   ])('refuses %j', (draft) => {
     expect(render(draft).ok).toBe(false);
   });
 
   it.each([
-    'Signups, e.g. this week, were {{v1}}.', 'It was {{v1}}.That is all.', 'Signups were {{v1}}.Next week may differ.',
-    'i.e. {{v1}}. And so on...', 'U.S. signups: {{v1}}',
+    'Signups, e.g. this week, were {{v1}}.', 'i.e. {{v1}}. And so on...', 'U.S. signups: {{v1}}',
   ])('lets %j pass', (draft) => {
     expect(render(draft).ok, draft).toBe(true);
   });
@@ -61,6 +62,40 @@ describe('web addresses (R86)', () => {
       text: 'shop.example visits is up',
     });
   });
+});
+
+describe('two references side by side (R89)', () => {
+  const beside = (second: { display: string; kind?: 'period' | 'name' }, draft = '{{v1}} {{v2}}') =>
+    renderReply(draft, [{ id: 'v1', display: '45' }, { id: 'v2', ...second }], []);
+
+  it.each([
+    [{ display: 'last week', kind: 'period' }, '45 last week'],
+    [{ display: 'previous last 7d', kind: 'period' }, '45 previous last 7d'],
+    [{ display: 'Signups', kind: 'name' }, '45 Signups'],
+    [{ display: 'p95 latency', kind: 'name' }, '45 p95 latency'],
+  ] as const)('lets a period or a name follow: %j', (second, text) => {
+    expect(beside(second)).toEqual({ ok: true, text });
+  });
+
+  it.each([
+    { display: '284' },
+    { display: '2026-12-09' }, // a point's time
+    { display: '1000 club', kind: 'name' },
+    { display: 'Million dollar club', kind: 'name' },
+    { display: 'k requests', kind: 'name' },
+    { display: '% done', kind: 'name' },
+    { display: '$ revenue', kind: 'name' },
+    { display: '-errors', kind: 'name' },
+  ] as const)('refuses %j after a value', (second) => {
+    expect(beside(second).ok).toBe(false);
+  });
+
+  it.each(['{{v1}}{{v2}}', '{{v1}} k {{v2}}', '{{v1}} % {{v2}}', '{{v1}} ${{v2}}', '{{v1}} +{{v2}}', '{{v2}} {{v1}}'])(
+    'refuses %j',
+    (draft) => {
+      expect(beside({ display: 'last week', kind: 'period' }, draft).ok).toBe(false);
+    },
+  );
 });
 
 describe('renderReply rejects', () => {

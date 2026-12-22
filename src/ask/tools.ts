@@ -73,13 +73,13 @@ export function createTools(
   const chartsOf = new Map<ChartSpec, { period: PeriodName; ids: string[] }>();
   const label = ctx.label ?? ((m: MetricSummary) => m.name);
 
-  const ref = (display: string) => {
+  const ref = (display: string, kind?: Ref['kind']) => {
     const id = `v${refs.length + 1}`;
-    refs.push({ id, display });
+    refs.push({ id, display, ...(kind && { kind }) });
     return { ref: id, value: display };
   };
   const periodRef = (display: string, period: PeriodName) => {
-    const out = ref(display);
+    const out = ref(display, 'period');
     periodRefs.set(out.ref, period);
     return out;
   };
@@ -97,7 +97,7 @@ export function createTools(
     if (!names.includes(name)) names.push(name);
     ids.add(id);
     let nameRef = nameRefs.get(id);
-    if (!nameRef) nameRefs.set(id, (nameRef = ref(label(metric)).ref));
+    if (!nameRef) nameRefs.set(id, (nameRef = ref(label(metric), 'name').ref));
     return { id, name, nameRef };
   }
 
@@ -153,7 +153,7 @@ export function createTools(
       if (!result) return NOT_FOUND;
       const about = named(metric);
       const period = periodRef(current.label, input.period);
-      const comparedWith = ref(earlier.label);
+      const comparedWith = ref(earlier.label, 'period');
       const of = (v: number | null, unit: string, part: string, when = period) =>
         value(v, unit, { period: input.period, needs: [about.nameRef, when.ref], metric: label(metric), part });
       return {
