@@ -220,8 +220,9 @@ later ruling changed an earlier one, only the current rule is written here.
   read `outbox.kind` for that. A digest more than 6 hours old is skipped. Finished outbox rows are deleted after 90 days,
   except those of a firing alert.
 - **R88 (Pipeline).** Days on Home, in digests and on the metric page are days in the metric's zone, and a value that has not
-  settled is marked `early figure` everywhere. Changing a metric's zone rebuilds its daily totals from the raw values
-  that are kept.
+  settled is marked `early figure` everywhere. When a metric's zone changes and its points
+  stay where they are (R94), its daily totals are rebuilt from the raw values, except for the two oldest days with raw
+  values, which keep their totals. When the points move, the totals are already right and nothing is rebuilt.
 - **R90 (Pipeline).** An alert keeps the condition it fired on (`op`, `threshold`, `stale_minutes`, copied to `alerts`), and
   its messages, Home and the metric page say it: `MRR is $600, below $1,000`.
 - **R91 (all).** `src/metrics/query.ts` has `summarizeMany`, one query for many metrics and periods, with exactly the values
