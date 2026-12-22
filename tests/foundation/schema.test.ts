@@ -64,6 +64,29 @@ describe('catalog', () => {
     }
   });
 
+  it('lets PUBLIC execute nothing in app, and fixes search_path in every SECURITY DEFINER function', async () => {
+    const { rows } = await ownerQuery(
+      t.ownerUrl,
+      `SELECT p.proname FROM pg_proc p
+       WHERE p.pronamespace = 'app'::regnamespace AND (
+         EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a WHERE a.grantee = 0)
+         OR p.prosecdef AND NOT coalesce(p.proconfig::text LIKE '%search_path=%', false))`,
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('gives pulse_user no right but SELECT', async () => {
+    const { rows } = await ownerQuery(
+      t.ownerUrl,
+      `SELECT table_name, privilege_type FROM information_schema.column_privileges
+       WHERE grantee IN ('pulse_user', 'PUBLIC') AND table_schema = 'public' AND privilege_type <> 'SELECT'
+       UNION ALL
+       SELECT table_name, privilege_type FROM information_schema.table_privileges
+       WHERE grantee IN ('pulse_user', 'PUBLIC') AND table_schema = 'public' AND privilege_type <> 'SELECT'`,
+    );
+    expect(rows).toEqual([]);
+  });
+
   it('includes org_id in every foreign key between org_id tables', async () => {
     const tenant = await orgTables(t.ownerUrl);
     const values = tenant.map((x) => `('${x.name}'::regclass, '${x.key}')`).join(', ');
@@ -97,6 +120,12 @@ describe('constraints', () => {
     expect(await read()).toEqual(before);
   });
 
+  it('blocks audit changes by trigger too, even for the table owner', async () => {
+    for (const sql of [`UPDATE audit_log SET action = 'changed'`, 'DELETE FROM audit_log', 'TRUNCATE audit_log']) {
+      await expect(ownerQuery(t.ownerUrl, sql), sql).rejects.toThrow('append-only');
+    }
+  });
+
   it('allows one firing alert per rule', async () => {
     const alert = (rule: string, state: string) =>
       add('alerts', { rule_id: rule, state, fired_at: new Date(), value: 1 });
@@ -118,6 +147,23 @@ describe('constraints', () => {
     await refused(grant({ who_kind: 'group', group_id: p.engineering }));
     await refused(grant({ who_kind: 'everyone' }));
     await grant({ who_kind: 'person', person_id: p.junior });
+  });
+
+  it('keeps a group grant and a restriction made at the same time from both succeeding', async () => {
+    const grant = `INSERT INTO grants (org_id, who_kind, group_id, label_id, level, granted_by)
+      VALUES ('${p.org}', 'group', '${p.product}', '${p.companyLabel}', 1, '${p.priya}')`;
+    const restrict = `UPDATE labels SET restricted = true WHERE id = '${p.companyLabel}'`;
+    for (const [first, second] of [[grant, restrict], [restrict, grant]] as const) {
+      let late: Promise<unknown> = Promise.resolve();
+      await t.db.asOrg(p.org, async (tx) => {
+        await tx.query(first);
+        late = asOrg(second).then(() => 'accepted', (e: DbError) => e.code);
+        // Long enough for the second to run while the first is still uncommitted.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      });
+      expect(await late).toBe('23514');
+      await asOrg('DELETE FROM grants WHERE label_id = $1', [p.companyLabel]);
+    }
   });
 
   it('rejects restricting a label that has group or everyone grants, naming them', async () => {

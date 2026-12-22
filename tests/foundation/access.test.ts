@@ -201,13 +201,12 @@ describe('organizations are apart', () => {
       );
       expect(rows, `${table.name} is not seeded`).toHaveLength(1);
       const sql = `INSERT INTO ${table.name} SELECT * FROM jsonb_populate_record(NULL::${table.name}, $1::jsonb)`;
-      for (const attempt of [asOrg(p.otherOrg, sql, [rows[0].row]), asPerson(p.outsider, sql, [rows[0].row])]) {
-        await expect(attempt, table.name).rejects.toMatchObject({ code: '42501' });
-      }
+      await expect(asOrg(p.otherOrg, sql, [rows[0].row]), table.name).rejects.toMatchObject({ code: '42501' });
+      await expect(asPerson(p.outsider, sql, [rows[0].row]), table.name).rejects.toMatchObject({ code: '42501' });
     }
   });
 
-  type Refs = Record<'person' | 'metric' | 'group' | 'label' | 'connection' | 'rule', string>;
+  type Refs = Record<'person' | 'metric' | 'group' | 'label' | 'connection' | 'rule' | 'team', string>;
   type Case = [table: string, pointers: (keyof Refs)[], row: (r: Refs) => Record<string, unknown>];
   const cases: Case[] = [
     ['person_groups', ['person', 'group'], (r) => ({ person_id: r.person, group_id: r.group })],
@@ -224,7 +223,7 @@ describe('organizations are apart', () => {
     ['outbox', ['person'], (r) => ({ kind: 'alert', person_id: r.person, payload: {}, dedupe_key: randomUUID(), not_before: new Date(), status: 'pending' })],
     ['ask_log', ['person'], (r) => ({ person_id: r.person, surface: 'web', question: 'q' })],
     ['slack_workspaces', ['person'], (r) => ({ team_id: randomUUID(), bot_token_encrypted: Buffer.from('x'), installed_by: r.person })],
-    ['slack_identities', ['person'], (r) => ({ team_id: randomUUID(), slack_user_id: 'U1', person_id: r.person })],
+    ['slack_identities', ['person', 'team'], (r) => ({ team_id: r.team, slack_user_id: 'U1', person_id: r.person })],
     ['audit_log', ['person'], (r) => ({ actor_person_id: r.person, action: 'a', target: 't', detail: {} })],
   ];
 
@@ -236,6 +235,7 @@ describe('organizations are apart', () => {
       label: p.otherLabel,
       connection: p.otherConnection,
       rule: p.otherRule,
+      team: p.otherTeam,
     };
     const theirs: Refs = {
       person: p.junior,
@@ -244,6 +244,7 @@ describe('organizations are apart', () => {
       label: p.companyLabel,
       connection: p.connection,
       rule: p.latencyRule,
+      team: p.team,
     };
     const attempt = (refs: Refs) =>
       t.db.asOrg(p.otherOrg, async (tx) => {
@@ -357,8 +358,7 @@ describe('what a person can read and write', () => {
         person_id: p.rev,
         surface: 'web',
         question: `both question ${p.tag}`,
-        interpretation: { metricIds: [p.signups, p.mrr] },
-        tool_calls: JSON.stringify([p.signups, p.mrr].map((metricId) => ({ name: 'getSeries', args: { metricId } }))),
+        metric_ids: [p.signups, p.mrr],
         reply: `both reply ${p.tag}`,
       }),
     );
@@ -375,6 +375,82 @@ describe('what a person can read and write', () => {
     const after = await adminRows(p.priya, 'admin_ask_log');
     expect(after).toContain(`rev reply ${p.tag}`);
     expect(after).toContain(`both reply ${p.tag}`);
+  });
+
+  it('decides on the reply by metric_ids alone, hiding it when incomplete or unknown (R9)', async () => {
+    const cases: [name: string, metricIds: (string | null)[] | null, shown: boolean][] = [
+      ['null', null, false],
+      ['empty', [], true],
+      ['unknown', [p.signups, randomUUID()], false],
+      ['foreign', [p.otherMetric], false],
+      ['null-element', [p.signups, null], false],
+      ['visible', [p.signups], true],
+    ];
+    for (const [name, metricIds] of cases) {
+      await t.db.asOrg(p.org, (tx) =>
+        insert(tx, 'ask_log', {
+          org_id: p.org,
+          person_id: p.rev,
+          surface: 'web',
+          question: `${name} question`,
+          // Says "visible" in every case, and must not be believed.
+          interpretation: { metricIds: [p.signups] },
+          tool_calls: JSON.stringify([{ name: 'getSeries', args: { metricId: p.signups } }]),
+          metric_ids: metricIds,
+          reply: `${name} reply`,
+        }),
+      );
+    }
+    const rows = await asPerson<{ question: string; reply: string | null; reply_hidden: boolean }>(
+      p.priya,
+      'SELECT question, reply, reply_hidden FROM app.admin_ask_log()',
+    );
+    for (const [name, , shown] of cases) {
+      expect(rows.find((r) => r.question === `${name} question`), name).toEqual({
+        question: `${name} question`,
+        reply: shown ? `${name} reply` : null,
+        reply_hidden: !shown,
+      });
+    }
+  });
+
+  it('hides personal rules, and their alerts, from everyone else', async () => {
+    const id = randomUUID();
+    await t.db.asOrg(p.org, async (tx) => {
+      await insert(tx, 'rules', { id, org_id: p.org, metric_id: p.signups, person_id: p.junior, kind: 'threshold', op: '>', threshold: 77.5 });
+      await insert(tx, 'alerts', { org_id: p.org, rule_id: id, state: 'firing', value: 78 });
+    });
+    for (const [person, n] of [[p.junior, 1], [p.pm, 0], [p.priya, 0]] as const) {
+      expect(await asPerson(person, 'SELECT id FROM rules WHERE id = $1', [id])).toHaveLength(n);
+      expect(await asPerson(person, 'SELECT id FROM alerts WHERE rule_id = $1', [id])).toHaveLength(n);
+    }
+    expect(await adminRows(p.priya, 'admin_metrics')).not.toContain('77.5');
+  });
+
+  it('tells a person about the access of others only if they are an admin', async () => {
+    const about = (asker: string) =>
+      t.db.asPerson(asker, async (tx) => ({
+        access: (await tx.query('SELECT * FROM app.access($1)', [p.rev])).length > 0,
+        level: await levelIn(tx, p.rev, p.mrr),
+        owners: (await tx.query('SELECT app.metric_owners($1)', [p.mrr])).length,
+      }));
+    expect(await about(p.junior)).toEqual({ access: false, level: 0, owners: 0 });
+    expect(await about(p.priya)).toEqual({ access: true, level: 3, owners: 1 });
+  });
+
+  it('ignores pulse.org_id in a person transaction', async () => {
+    const invited = randomUUID();
+    await t.db.asOrg(p.org, (tx) =>
+      insert(tx, 'persons', { id: invited, org_id: p.org, email: `inv-${p.tag}@a.test`, status: 'invited', is_admin: true }),
+    );
+    for (const [person, org] of [[p.outsider, p.otherOrg], [invited, null], [randomUUID(), null]] as const) {
+      await t.db.asPerson(person, async (tx) => {
+        await tx.query(`SELECT set_config('pulse.org_id', $1, true)`, [p.org]);
+        expect(await tx.query('SELECT app.current_org() AS org')).toEqual([{ org }]);
+        expect(await tx.query('SELECT id FROM orgs WHERE id = $1', [p.org])).toEqual([]);
+        expect(await tx.query('SELECT id FROM persons WHERE org_id = $1', [p.org])).toEqual([]);
+      });
+    }
   });
 
   it('gives an invited or removed admin no admin rights', async () => {

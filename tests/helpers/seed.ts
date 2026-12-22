@@ -68,6 +68,8 @@ export async function seedPersonas(db: Db) {
     otherLabel: id(),
     otherConnection: id(),
     otherRule: id(),
+    team: `T${tag}`,
+    otherTeam: `O${tag}`,
   };
 
   const accounts: Record<string, string> = {};
@@ -199,7 +201,7 @@ export async function seedPersonas(db: Db) {
         person_id: person,
         surface: 'web',
         question: `${name} question ${tag}`,
-        interpretation: { metricIds: [metricId] },
+        metric_ids: [metricId],
         tool_calls: JSON.stringify([{ name: 'getSeries', args: { metricId } }]),
         reply: `${name} reply ${tag}`,
       });
@@ -207,11 +209,11 @@ export async function seedPersonas(db: Db) {
 
     await insert(tx, 'slack_workspaces', {
       org_id: org,
-      team_id: `T${tag}`,
+      team_id: ids.team,
       bot_token_encrypted: Buffer.from('not-a-real-token'),
       installed_by: priya,
     });
-    await insert(tx, 'slack_identities', { org_id: org, team_id: `T${tag}`, slack_user_id: `U${tag}`, person_id: ids.junior });
+    await insert(tx, 'slack_identities', { org_id: org, team_id: ids.team, slack_user_id: `U${tag}`, person_id: ids.junior });
     await insert(tx, 'slack_events', { org_id: org, event_id: `Ev${tag}` });
     await insert(tx, 'audit_log', { org_id: org, actor_person_id: priya, action: 'seed', target: 'org', detail: {} });
   });
@@ -243,6 +245,12 @@ export async function seedPersonas(db: Db) {
       kind: 'threshold',
       op: '>',
       threshold: 1,
+    });
+    await insert(tx, 'slack_workspaces', {
+      org_id: otherOrg,
+      team_id: ids.otherTeam,
+      bot_token_encrypted: Buffer.from('not-a-real-token'),
+      installed_by: outsider,
     });
   });
 
