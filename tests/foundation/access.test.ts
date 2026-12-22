@@ -460,6 +460,8 @@ describe('what a person can read and write', () => {
     await t.db.asOrg(p.org, (tx) =>
       insert(tx, 'persons', { id: second, org_id: p.org, email: `adm-${p.tag}@a.test`, status: 'invited', is_admin: true }),
     );
+    // R16: another active admin, so that priya can be removed at all.
+    await asOrg(p.org, 'UPDATE persons SET is_admin = true WHERE id = $1', [p.eng]);
     await setStatus(p.priya, 'removed');
     for (const person of [second, p.priya]) {
       expect(await isAdmin(person)).toBe(false);

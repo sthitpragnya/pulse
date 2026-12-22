@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { orgTables, shortName } from '../helpers/catalog.ts';
 import { createTestDb, ownerQuery, type TestDb } from '../helpers/db.ts';
-import { insert, seedPersonas, type Personas } from '../helpers/seed.ts';
+import { createAccount, insert, seedPersonas, type Personas } from '../helpers/seed.ts';
 
 let t: TestDb;
 let p: Personas;
@@ -186,5 +186,323 @@ describe('constraints', () => {
     await asOrg('DELETE FROM grants WHERE label_id = $1', [label]);
     await restrict();
     expect(await asOrg('SELECT restricted FROM labels WHERE id = $1', [label])).toEqual([{ restricted: true }]);
+  });
+});
+
+// Every column of every table, as the brief and rulings give them. A new table or column must be added here,
+// with who may use it.
+const COLUMNS: Record<string, string> = {
+  accounts: 'id email name password_hash google_sub email_verified_at created_at',
+  account_tokens: 'id token_hash account_id purpose expires_at used_at created_at',
+  sessions: 'id token_hash account_id person_id expires_at created_at',
+  schema_migrations: 'name applied_at',
+  orgs: 'id name created_at',
+  persons:
+    'id org_id account_id email name status is_admin invite_token_hash invite_expires_at time_zone digest_time created_at',
+  groups: 'id org_id name created_at',
+  person_groups: 'org_id person_id group_id created_at',
+  metrics:
+    'id org_id slug name description unit grain rollup time_zone settle_minutes synonyms source_url archived_at created_at',
+  labels: 'id org_id name restricted created_at',
+  metric_labels: 'org_id metric_id label_id created_at',
+  grants: 'id org_id who_kind person_id group_id metric_id label_id level granted_by created_at',
+  audit_log: 'id org_id actor_person_id action target detail at created_at',
+  app_settings: 'org_id ai_enabled ai_monthly_cap_usd created_at',
+  connections: 'id org_id kind name credentials_encrypted status status_reason created_at',
+  metric_sources:
+    'id org_id metric_id connection_id config cadence_seconds next_run_at lease_until last_success_at last_error consecutive_failures paused_reason created_at',
+  datapoints: 'org_id metric_id ts value created_at',
+  rollups_daily: 'org_id metric_id day avg sum last min max count created_at',
+  rules: 'id org_id metric_id person_id kind op threshold for_minutes stale_minutes created_at',
+  alerts: 'id org_id rule_id state fired_at resolved_at value created_at',
+  subscriptions: 'id org_id person_id metric_id created_at',
+  outbox:
+    'id org_id kind person_id payload dedupe_key not_before status attempts claimed_at slack_channel slack_ts created_at',
+  slack_workspaces: 'id org_id team_id bot_token_encrypted installed_by removed_at created_at',
+  slack_identities: 'id org_id team_id slack_user_id person_id checked_at link_prompted_at created_at',
+  slack_events: 'event_id org_id received_at created_at',
+  ask_log:
+    'id org_id person_id surface question interpretation tool_calls metric_ids reply fallback_used cost_usd at created_at',
+};
+
+/** '*' is every column listed above. DELETE is a right on the whole table. */
+type Rights = Record<string, Partial<Record<'SELECT' | 'INSERT' | 'UPDATE', string>> & { DELETE?: true }>;
+const each = (tables: string, rights: Rights[string]): Rights =>
+  Object.fromEntries(tables.split(' ').map((table) => [table, rights]));
+const read = { SELECT: '*' };
+const all = { SELECT: '*', INSERT: '*', UPDATE: '*', DELETE: true } as const;
+
+const RIGHTS: Record<string, Rights> = {
+  pulse_app: {},
+  // SELECT only: no secret hash, no credentials, no source config or error text, nothing on Slack.
+  pulse_user: {
+    ...each(
+      'orgs groups person_groups metrics labels metric_labels grants audit_log datapoints rollups_daily rules alerts subscriptions outbox ask_log',
+      read,
+    ),
+    persons: {
+      SELECT: 'id org_id account_id email name status is_admin invite_expires_at time_zone digest_time created_at',
+    },
+    connections: { SELECT: 'id org_id kind name status status_reason created_at' },
+    metric_sources: { SELECT: 'org_id metric_id cadence_seconds last_success_at paused_reason' },
+  },
+  // Reads and writes its own organization, except: organizations come from app.create_org, and the audit log
+  // is append-only with the time set by the database.
+  pulse_org: {
+    ...each(
+      'persons groups person_groups metrics labels metric_labels grants connections metric_sources datapoints rollups_daily rules alerts subscriptions outbox slack_workspaces slack_identities slack_events ask_log',
+      all,
+    ),
+    orgs: { SELECT: '*', UPDATE: 'name' },
+    app_settings: { SELECT: '*', UPDATE: '*' },
+    audit_log: { SELECT: '*', INSERT: 'org_id actor_person_id action target detail' },
+  },
+  // R2 and R11: the account tables, and elsewhere only what routes work.
+  pulse_platform: {
+    ...each('accounts account_tokens sessions', all),
+    orgs: { SELECT: 'id' },
+    persons: { SELECT: 'id org_id account_id email status invite_token_hash invite_expires_at time_zone digest_time' },
+    metrics: { SELECT: 'id org_id' },
+    connections: { SELECT: 'id org_id status' },
+    metric_sources: { SELECT: 'id org_id metric_id connection_id next_run_at lease_until' },
+    outbox: { SELECT: 'id org_id status not_before claimed_at attempts' },
+    slack_workspaces: { SELECT: 'id org_id team_id removed_at' },
+  },
+};
+
+const asPerson = (person: string, sql: string) => t.db.asPerson(person, (tx) => tx.query<{ id: string }>(sql));
+const ids = async (rows: Promise<{ id: string }[]>) => (await rows).map((r) => r.id).sort();
+
+describe('pinned protections', () => {
+  it('gives each role exactly these rights on every table and column', async () => {
+    const expected = Object.entries(RIGHTS).flatMap(([role, tables]) =>
+      Object.entries(tables).flatMap(([table, { DELETE, ...rights }]) => [
+        ...(DELETE ? [`${role} DELETE ${table}`] : []),
+        ...Object.entries(rights).flatMap(([right, cols]) =>
+          (cols === '*' ? COLUMNS[table]! : cols).split(' ').map((col) => `${role} ${right} ${table}.${col}`),
+        ),
+      ]),
+    );
+    const { rows } = await ownerQuery(
+      t.ownerUrl,
+      `WITH roles(role) AS (VALUES ('pulse_app'), ('pulse_user'), ('pulse_org'), ('pulse_platform')),
+       rel AS (
+         SELECT c.oid, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema')
+       )
+       SELECT format('%s %s %s.%s', role, p, relname, a.attname) AS v
+       FROM roles, rel JOIN pg_attribute a ON a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped,
+         unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) p
+       WHERE has_column_privilege(role, rel.oid, a.attnum, p)
+       UNION ALL
+       SELECT format('%s %s %s', role, p, relname) FROM roles, rel, unnest(ARRAY['DELETE','TRUNCATE','TRIGGER']) p
+       WHERE has_table_privilege(role, rel.oid, p)`,
+    );
+    expect(rows.map((r) => r.v).sort()).toEqual(expected.sort());
+  });
+
+  it('shows labels and group memberships only as far as allowed', async () => {
+    expect(await ids(asPerson(p.junior, 'SELECT id FROM labels'))).toEqual([p.teamLabel, p.companyLabel].sort());
+    expect(await ids(asPerson(p.priya, 'SELECT id FROM labels'))).toEqual(
+      [p.teamLabel, p.companyLabel, p.financeLabel].sort(),
+    );
+    expect(await asPerson(p.junior, 'SELECT person_id FROM person_groups')).toEqual([]);
+    expect(await asPerson(p.priya, 'SELECT person_id FROM person_groups')).toHaveLength(3);
+  });
+
+  it('refuses deleting a label a metric still carries (R10)', async () => {
+    const remove = () => asOrg('DELETE FROM labels WHERE id = $1', [p.financeLabel]);
+    await expect(remove()).rejects.toMatchObject({ code: '23503' });
+    await asOrg('DELETE FROM metric_labels WHERE label_id = $1', [p.financeLabel]);
+    await remove();
+  });
+
+  it('refuses moving a grant to a group or everyone on a restricted label', async () => {
+    const id = randomUUID();
+    await add('grants', { id, who_kind: 'person', person_id: p.junior, label_id: p.financeLabel, level: 1, granted_by: p.priya });
+    for (const [sql, params] of [
+      [`UPDATE grants SET who_kind = 'group', person_id = NULL, group_id = $2 WHERE id = $1`, [id, p.product]],
+      [`UPDATE grants SET who_kind = 'everyone', person_id = NULL WHERE id = $1`, [id]],
+      ['UPDATE grants SET label_id = $2 WHERE id = $1', [p.engineeringGrant, p.financeLabel]],
+    ] as const) {
+      await expect(asOrg(sql, [...params]), sql).rejects.toMatchObject({ code: '23514' });
+    }
+  });
+
+  it('refuses an audit entry that brings its own time', async () => {
+    const row = { actor_person_id: p.priya, action: 'a', target: 't' };
+    await expect(add('audit_log', { ...row, at: '2020-01-01T00:00:00Z' })).rejects.toMatchObject({ code: '42501' });
+    await add('audit_log', row);
+  });
+
+  it('lets a session act only as a person of its own account', async () => {
+    const account = (await asOrg('SELECT account_id FROM persons WHERE id = $1', [p.junior])) as { account_id: string }[];
+    const session = (person: string) =>
+      t.db.asPlatform((tx) =>
+        insert(tx, 'sessions', {
+          token_hash: randomUUID(),
+          account_id: account[0]!.account_id,
+          person_id: person,
+          expires_at: '2027-01-01T00:00:00Z',
+        }),
+      );
+    await expect(session(p.rev)).rejects.toMatchObject({ code: '23503' });
+    await session(p.junior);
+  });
+
+  it.each([NaN, Infinity, -Infinity])('refuses a datapoint of %s', async (value) => {
+    const row = { metric_id: p.latency, ts: '2026-11-01T00:00:00Z', value };
+    await expect(add('datapoints', row)).rejects.toMatchObject({ code: '23514' });
+  });
+});
+
+const update = (person: string, set: string) => asOrg(`UPDATE persons SET ${set} WHERE id = $1`, [person]);
+const activeAdmins = async () =>
+  (await ids(asOrg(`SELECT id FROM persons WHERE is_admin AND status = 'active'`) as Promise<{ id: string }[]>));
+
+describe('removing a person (R15)', () => {
+  /** Rows that belong to someone else, or to nobody in particular. */
+  const others = (person: string) =>
+    Promise.all(
+      ['grants', 'person_groups', 'subscriptions', 'rules'].map((table) =>
+        asOrg(
+          `SELECT to_jsonb(x)::text AS row FROM ${table} x WHERE person_id IS DISTINCT FROM $1 ORDER BY 1`,
+          [person],
+        ),
+      ),
+    );
+  const own = async (person: string) => {
+    const counts: Record<string, number> = {};
+    for (const table of ['grants', 'person_groups', 'subscriptions', 'rules']) {
+      counts[table] = (await asOrg(`SELECT 1 FROM ${table} WHERE person_id = $1`, [person])).length;
+    }
+    return counts;
+  };
+  const nothing = { grants: 0, person_groups: 0, subscriptions: 0, rules: 0 };
+  const levels = (person: string) =>
+    t.db.asOrg(p.org, async (tx) => {
+      const out: number[] = [];
+      for (const metric of [p.latency, p.signups, p.mrr]) {
+        out.push((await tx.query<{ v: number }>('SELECT app.effective_level($1, $2) AS v', [person, metric]))[0]!.v);
+      }
+      return out;
+    });
+
+  it('deletes what was theirs, and a re-invitation starts from nothing', async () => {
+    const rule = randomUUID();
+    await add('person_groups', { person_id: p.rev, group_id: p.engineering });
+    await add('rules', { id: rule, metric_id: p.mrr, person_id: p.rev, kind: 'threshold', op: '>', threshold: 1 });
+    await add('alerts', { rule_id: rule, state: 'firing', value: 2 });
+    await update(p.rev, `is_admin = true, invite_token_hash = 'token-${p.tag}', invite_expires_at = now()`);
+    // Given by them to someone else: it stays.
+    await add('grants', { who_kind: 'person', person_id: p.junior, metric_id: p.latency, level: 2, granted_by: p.rev });
+    expect(Object.values(await own(p.rev)).every((n) => n > 0)).toBe(true);
+    expect(await levels(p.rev)).toEqual([1, 1, 3]);
+    const before = await others(p.rev);
+
+    await update(p.rev, `status = 'removed'`);
+    expect(await own(p.rev)).toEqual(nothing);
+    expect(await asOrg('SELECT 1 FROM alerts WHERE rule_id = $1', [rule])).toEqual([]);
+    expect(await asOrg('SELECT is_admin, invite_token_hash FROM persons WHERE id = $1', [p.rev])).toEqual([
+      { is_admin: false, invite_token_hash: null },
+    ]);
+    expect(await others(p.rev)).toEqual(before);
+
+    await update(p.rev, `status = 'invited', invite_token_hash = 'again-${p.tag}'`);
+    await update(p.rev, `status = 'active'`);
+    expect(await own(p.rev)).toEqual(nothing);
+    expect(await levels(p.rev)).toEqual([0, 1, 0]);
+    expect(await activeAdmins()).toEqual([p.priya]);
+    expect(await others(p.rev)).toEqual(before);
+  });
+
+  it('also clears an invitation that was never accepted', async () => {
+    const id = randomUUID();
+    await add('persons', { id, email: `gone-${p.tag}@a.test`, status: 'invited', is_admin: true, invite_token_hash: `gone-${p.tag}` });
+    await add('person_groups', { person_id: id, group_id: p.engineering });
+    await add('grants', { who_kind: 'person', person_id: id, metric_id: p.mrr, level: 1, granted_by: p.priya });
+    await update(id, `status = 'removed'`);
+    expect(await own(id)).toEqual(nothing);
+    expect(await asOrg('SELECT is_admin, invite_token_hash FROM persons WHERE id = $1', [id])).toEqual([
+      { is_admin: false, invite_token_hash: null },
+    ]);
+  });
+});
+
+describe('the last active admin (R16)', () => {
+  /** An active admin nothing refers to, so no foreign key stands in the way of deleting them. */
+  const addAdmin = async () => {
+    const id = randomUUID();
+    const email = `admin-${id}@a.test`;
+    const account_id = await createAccount(t.db, email);
+    await add('persons', { id, account_id, email, status: 'active', is_admin: true });
+    return id;
+  };
+  const remove = (person: string) => asOrg('DELETE FROM persons WHERE id = $1', [person]);
+
+  it.each(['is_admin = false', `status = 'removed'`, `status = 'invited'`])('cannot be changed by %s', async (set) => {
+    // An invited admin does not count.
+    await add('persons', { email: `inv-${p.tag}@a.test`, status: 'invited', is_admin: true });
+    await refused(update(p.priya, set));
+    expect(await activeAdmins()).toEqual([p.priya]);
+  });
+
+  it('cannot be deleted', async () => {
+    const second = await addAdmin();
+    await update(p.priya, 'is_admin = false');
+    const error = await refused(remove(second));
+    expect(error.code, error.message).not.toBe('23503');
+    expect(await activeAdmins()).toEqual([second]);
+  });
+
+  it('leaves other admins free to be demoted, removed or deleted, and the last one free to be edited', async () => {
+    const [a, b, c] = [await addAdmin(), await addAdmin(), await addAdmin()];
+    await update(a, 'is_admin = false');
+    await update(b, `status = 'removed'`);
+    await remove(c);
+    await update(p.priya, `name = 'Priya', time_zone = 'Asia/Kolkata'`);
+    expect(await activeAdmins()).toEqual([p.priya]);
+  });
+
+  it.each(['is_admin = false', `status = 'removed'`])(
+    'survives two admins making each other %s at the same time',
+    async (set) => {
+      const second = await addAdmin();
+      let late: Promise<string> = Promise.resolve('not started');
+      await t.db.asOrg(p.org, async (tx) => {
+        await tx.query(`UPDATE persons SET ${set} WHERE id = $1`, [second]);
+        late = update(p.priya, set).then(
+          () => 'accepted',
+          () => 'refused',
+        );
+        // Long enough for the other to run while this one is still uncommitted.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      });
+      expect(await late).toBe('refused');
+      expect(await activeAdmins()).toEqual([p.priya]);
+    },
+  );
+});
+
+describe('time zones (R17)', () => {
+  const metric = (time_zone: string) => ({
+    slug: `tz-${randomUUID()}`,
+    name: 'tz',
+    unit: 'count',
+    grain: 'day',
+    rollup: 'sum',
+    time_zone,
+  });
+
+  it.each(['Mars/Base', ''])('refuses %j for a person and a metric', async (zone) => {
+    await refused(asOrg('UPDATE persons SET time_zone = $2 WHERE id = $1', [p.junior, zone]));
+    await refused(asOrg('UPDATE metrics SET time_zone = $2 WHERE id = $1', [p.latency, zone]));
+    await refused(add('persons', { email: `tz-${p.tag}@a.test`, time_zone: zone }));
+    await refused(add('metrics', metric(zone)));
+  });
+
+  it.each(['UTC', 'Asia/Kolkata', 'America/New_York'])('accepts %s', async (zone) => {
+    await asOrg('UPDATE persons SET time_zone = $2 WHERE id = $1', [p.junior, zone]);
+    await add('metrics', metric(zone));
   });
 });
