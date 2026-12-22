@@ -187,6 +187,15 @@ later ruling changed an earlier one, only the current rule is written here.
   organization. Past a limit the public routes answer as usual and send nothing; the admin route answers `rate_limited`.
   Sign-in keeps its own share of the password-hash queue, so sign-ups cannot block it. Attempt rows older than a day are
   deleted.
+- **R82 (Access).** Google sign-in is linked to an existing confirmed account only when Google is the authority for the
+  address: it ends in `@gmail.com`, or the `hd` claim is set. Otherwise the answer is `conflict`, and the person signs in
+  with the password. A password reset also removes the linked Google identity. An address that is not plain ASCII is
+  refused.
+- **R83 (Access).** Wrong passwords are limited to 10 per 15 minutes for an email and caller's address together, and 100
+  per 15 minutes for an email alone, next to the limit per address; a completed reset clears the email's counts. A port
+  in the caller's address is ignored, and an IPv6 caller counts by its /64. A sign-in that was never checked counts as nothing.
+- **R84 (Access).** A new password is refused when it is on a bundled public list of common passwords, or is a common word
+  with only digits and symbols added. The list's licence must allow a public repository and is kept next to it.
 - **R70 (all).** Migrations are edited in place until the first deployment; after that, only new files.
 - **R60 (Access, Task 17).** The caller's address is the socket's, or, with `env.proxyHops` = n above 0, the nth entry from
   the right of `X-Forwarded-For`. Azure needs it set, or everyone would share one sign-in limit.
