@@ -8,7 +8,7 @@ import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import { paths, toolsErrorLink } from '../contracts/paths.ts';
 import { log } from '../lib/log.ts';
-import { completeInstall, liveWorkspace, newState, SCOPES, SlackError, uninstall, validState } from './install.ts';
+import { completeInstall, liveWorkspace, newState, revokeIfDead, SCOPES, SlackError, validState } from './install.ts';
 import { validSignature } from './verify.ts';
 
 const COOKIE = 'pulse_slack_state';
@@ -48,9 +48,9 @@ export function routes(deps: AppDeps): Hono {
     const { orgId, personId } = c.var;
     const state = c.req.query('state') ?? '';
     const sent = getCookie(c, COOKIE) ?? '';
-    deleteCookie(c, COOKIE, cookie());
     try {
       if (!state || !validState(slack.clientSecret, state, sent, orgId, personId)) throw new ApiError('forbidden');
+      deleteCookie(c, COOKIE, cookie()); // only now: another tab's cookie must survive a stale state
       await admin(orgId, personId);
       if (c.req.query('error')) throw new ApiError('forbidden'); // declined at Slack
       const code = c.req.query('code');
@@ -112,14 +112,17 @@ export function routes(deps: AppDeps): Hono {
     if (body.type === 'event_callback' && gone) {
       const workspace = await liveWorkspace(deps, String(teamId));
       if (workspace && typeof eventId === 'string' && /^\w{1,100}$/.test(eventId)) {
-        await deps.db.asOrg(workspace.orgId, async (tx) => {
-          // Recorded with what it did, so a redelivery or a replay does nothing.
-          const fresh = await tx.query(
-            'INSERT INTO slack_events (event_id, org_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING event_id',
-            [eventId, workspace.orgId],
-          );
-          if (fresh.length) await uninstall(tx, workspace.id, event.type);
-        });
+        // A redelivery or a replay does nothing.
+        const fresh = await deps.db.asOrg(workspace.orgId, (tx) =>
+          tx.query('INSERT INTO slack_events (event_id, org_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING event_id', [
+            eventId,
+            workspace.orgId,
+          ]),
+        );
+        // Not awaited: Slack wants its answer within 3 seconds.
+        if (fresh.length) {
+          void revokeIfDead(deps, workspace, event.type).catch((error) => log.error('slack uninstall failed', { error }));
+        }
       }
     }
     return reply(c, 'POST /slack/events', {});

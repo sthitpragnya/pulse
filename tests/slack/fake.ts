@@ -21,6 +21,8 @@ export const slack = {
   /** method -> error thrown by every later call, until removed */
   failing: new Map<string, () => Error>(),
   revoked: new Map<string, string>(), // token -> Slack error code
+  /** auth.test answers only once this resolves */
+  held: null as Promise<void> | null,
   of(method: string) {
     return this.calls.filter((c) => c.method === method);
   },
@@ -91,6 +93,7 @@ export function mockWebApi(actual: typeof WebApi) {
     async apiCall(method: string, args: any = {}) {
       const token = args.token ?? this.token;
       slack.calls.push({ method, token, args, options: this.options });
+      if (method === 'auth.test') await slack.held;
       const failure = slack.failing.get(method);
       if (failure) throw failure();
       return answer(method, token, args);
@@ -106,6 +109,7 @@ export function mockWebApi(actual: typeof WebApi) {
     files = { uploadV2: this.m('files.uploadV2') };
     filesUploadV2 = this.m('files.uploadV2');
     oauth = { v2: { access: this.m('oauth.v2.access') } };
+    auth = { test: this.m('auth.test') };
   }
   return { ...actual, WebClient: FakeWebClient };
 }

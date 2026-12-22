@@ -17,17 +17,20 @@ export const slackClient = (token?: string) =>
 /** All that is kept of a failed Slack call: the library's errors can carry the request. */
 export class SlackError extends Error {
   readonly code: string;
-  constructor(code: string) {
+  /** Seconds Slack asked to wait, on a rate limit. Delivery reads it off the thrown error. */
+  readonly retryAfter: number | undefined;
+  constructor(code: string, retryAfter?: number) {
     super(`slack: ${code}`);
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 export async function attempt<T>(call: Promise<T>): Promise<T> {
   try {
     return await call;
   } catch (error) {
-    const { code, data } = error as { code?: string; data?: { error?: string } };
-    throw new SlackError(data?.error ?? code ?? 'unknown');
+    const { code, data, retryAfter } = error as { code?: string; data?: { error?: string }; retryAfter?: number };
+    throw new SlackError(data?.error ?? code ?? 'unknown', retryAfter);
   }
 }
 /** The install's token no longer works. */
@@ -70,8 +73,20 @@ export async function uninstall(tx: Tx, workspaceId: string, reason: string, enc
   await tx.query('DELETE FROM slack_identities WHERE team_id = $1', [row.team_id]);
   await audit(tx, null, 'slack.uninstall', row.team_id, { name: row.name, source: 'slack', reason });
 }
-export const revoke = (deps: AppDeps, w: Workspace) =>
-  deps.db.asOrg(w.orgId, (tx) => uninstall(tx, w.id, 'token_revoked', w.encrypted));
+export const revoke = (deps: AppDeps, w: Workspace, reason = 'token_revoked') =>
+  deps.db.asOrg(w.orgId, (tx) => uninstall(tx, w.id, reason, w.encrypted));
+
+/**
+ * An uninstall event can arrive late, after a reinstall or after the team moved to another organization, so Slack is
+ * asked about the token held now. No clear answer changes nothing: the next send would notice.
+ */
+export async function revokeIfDead(deps: AppDeps, w: Workspace, reason: string): Promise<void> {
+  try {
+    await attempt(botClient(w).auth.test());
+  } catch (error) {
+    if (isRevoked(error)) await revoke(deps, w, reason);
+  }
+}
 
 // The state is a nonce signed for one admin of one organization; a cookie ties it to the browser that started.
 const mac = (secret: string, nonce: string, orgId: string, personId: string) =>

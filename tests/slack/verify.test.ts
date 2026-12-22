@@ -96,14 +96,25 @@ describe('request signatures', () => {
   });
 });
 
+describe('body size', () => {
+  it('refuses more than 1 MiB, however well signed', async () => {
+    const body = JSON.stringify({ type: 'url_verification', challenge: 'a'.repeat(1024 * 1024) });
+    const res = await f.post(t, '/slack/events', body);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: 'invalid' });
+  });
+});
+
 describe('events', () => {
   it('acts on a replayed event id only once', async () => {
     const o = await f.newOrg(t);
     const team = await f.installed(t, o);
     const body = f.uninstallEvent(team);
+    f.killToken(team);
     expect((await f.post(t, '/slack/events', body)).status).toBe(200);
     await vi.waitFor(async () => expect((await f.workspaces(t, o))[0]!.removed_at).not.toBeNull());
 
+    f.newToken(team);
     f.expectSuccess(await f.install(t, o, team));
     // Slack redelivers with the same event id; so does somebody replaying a captured request.
     expect((await f.post(t, '/slack/events', body)).status).toBe(200);

@@ -120,6 +120,31 @@ describe('sendDm', () => {
     expect(f.slack.sent()).toEqual([]);
   });
 
+  it('carries Slack’s Retry-After on the thrown error, in seconds', async () => {
+    const { person, messenger } = await setup();
+    f.slack.failing.set('chat.postMessage', f.rateLimited);
+    await expect(messenger.sendDm(person.id, msg)).rejects.toMatchObject({ retryAfter: 30 });
+  });
+
+  it.each(['team_access_not_granted', 'invalid_auth', 'org_login_required'])(
+    'reaches the person through another workspace when one answers %s',
+    async (code) => {
+      const { o, person, team, messenger } = await setup();
+      const second = await f.installed(t, o);
+      f.addUser(second, person.email);
+      f.slack.revoked.set(f.tokenOf(team), code);
+      expect(await messenger.sendDm(person.id, msg)).toHaveProperty('ts');
+      expect(posts().at(-1)!.token).toBe(f.tokenOf(second));
+    },
+  );
+
+  it('throws when the only workspace that could reach them is broken', async () => {
+    const { o, person, team, messenger } = await setup();
+    await f.installed(t, o); // nobody there
+    f.slack.revoked.set(f.tokenOf(team), 'team_access_not_granted');
+    await expect(messenger.sendDm(person.id, msg)).rejects.toThrow('team_access_not_granted');
+  });
+
   it('attaches the chart to the DM', async () => {
     const { person, team, user, messenger } = await setup();
     const data = Buffer.from('png-bytes');
@@ -202,6 +227,11 @@ describe('toBlocks', () => {
     if (markup) expect(markup).toContain('&lt;!channel&gt; &lt;@U1&gt;');
     else expect(all).toContain('<!channel> <@U1>');
     expect(markup).not.toContain('a&b');
+  });
+
+  it('keeps Slack from linking URLs and channel names in text', () => {
+    const blocks = toBlocks({ text: 'see https://evil.test', lines: ['#general'], buttons: [] }) as any[];
+    expect(blocks.map((b) => b.text.verbatim)).toEqual(blocks.map(() => true));
   });
 
   it('turns buttons into Slack buttons', () => {

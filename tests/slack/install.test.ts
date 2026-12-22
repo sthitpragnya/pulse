@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolvePerson } from '../../src/slack/identity.ts';
+import { liveWorkspace, revoke } from '../../src/slack/install.ts';
 import { createMessenger } from '../../src/slack/messenger.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
 import { testApp } from '../helpers/app.ts';
@@ -189,6 +190,7 @@ describe('one workspace, one organization (R47, R54)', () => {
     const deps = f.appFor(t).deps;
     expect(await resolvePerson(deps, team, user)).toEqual({ orgId: first.org, personId: one.id });
 
+    f.killToken(team);
     expect((await f.post(t, '/slack/events', f.uninstallEvent(team))).status).toBe(200);
     await vi.waitFor(async () => {
       expect((await f.workspaces(t, first))[0]!.removed_at).not.toBeNull();
@@ -199,6 +201,7 @@ describe('one workspace, one organization (R47, R54)', () => {
     expect(await createMessenger(deps).sendDm(one.id, msg)).toHaveProperty('undeliverable');
     expect(f.slack.calls).toEqual([]);
 
+    f.newToken(team);
     f.expectSuccess(await f.install(t, second, team));
     f.slack.teams.get(team)!.users.get(user)!.profile.email = two.email;
     expect(await resolvePerson(deps, team, user)).toEqual({ orgId: second.org, personId: two.id });
@@ -207,8 +210,10 @@ describe('one workspace, one organization (R47, R54)', () => {
   it('can be installed again after an uninstall in the same organization', async () => {
     const o = await f.newOrg(t);
     const team = await f.installed(t, o);
+    f.killToken(team);
     await f.post(t, '/slack/events', f.uninstallEvent(team));
     await vi.waitFor(async () => expect((await f.workspaces(t, o))[0]!.removed_at).not.toBeNull());
+    f.newToken(team);
     f.expectSuccess(await f.install(t, o, team));
     const rows = await f.workspaces(t, o);
     expect(rows).toEqual([expect.objectContaining({ removed_at: null })]);
@@ -266,8 +271,9 @@ describe('removal noticed by Slack (R58)', () => {
   it('audits an uninstall with no actor', async () => {
     const o = await f.newOrg(t);
     const team = await f.installed(t, o);
+    f.killToken(team);
     await f.post(t, '/slack/events', f.uninstallEvent(team));
-    expect((await audits(o)).at(-1)).toEqual(entry('app_uninstalled'));
+    await vi.waitFor(async () => expect((await audits(o)).at(-1)).toEqual(entry('app_uninstalled')));
   });
 
   it('removes the install when our bot token is revoked, not for a user token', async () => {
@@ -275,12 +281,16 @@ describe('removal noticed by Slack (R58)', () => {
     const person = await f.addPerson(t, o);
     const team = await f.installed(t, o);
     await resolvePerson(f.appFor(t).deps, team, f.addUser(team, person.email));
+    f.slack.calls.length = 0;
+    f.killToken(team);
     await f.post(t, '/slack/events', revoked(team, { oauth: ['U1'] }));
+    await settle();
+    expect(f.slack.of('auth.test')).toEqual([]);
     expect((await f.workspaces(t, o))[0]!.removed_at).toBeNull();
     await f.post(t, '/slack/events', revoked(team, { bot: ['UBOT'] }));
+    await vi.waitFor(async () => expect((await audits(o)).at(-1)).toEqual(entry('tokens_revoked')));
     expect((await f.workspaces(t, o))[0]!.removed_at).not.toBeNull();
     expect(await f.identities(t, o)).toEqual([]);
-    expect((await audits(o)).at(-1)).toEqual(entry('tokens_revoked'));
   });
 
   it('audits a token found revoked while sending with no actor', async () => {
@@ -290,6 +300,93 @@ describe('removal noticed by Slack (R58)', () => {
     f.slack.revoked.set(f.tokenOf(team), 'token_revoked');
     await createMessenger(f.appFor(t).deps).sendDm(person.id, msg);
     expect((await audits(o)).at(-1)).toEqual(entry('token_revoked'));
+  });
+});
+
+const settle = () => new Promise((r) => setTimeout(r, 200));
+
+describe('an uninstall event is confirmed with Slack', () => {
+  const events = (teamId: string) => [
+    f.uninstallEvent(teamId),
+    JSON.stringify({ type: 'event_callback', team_id: teamId, event_id: `Ev2${teamId}`,
+      event: { type: 'tokens_revoked', tokens: { bot: ['UBOT'] } } }),
+  ];
+  const deliverLate = async (team: string) => {
+    f.slack.calls.length = 0;
+    for (const body of events(team)) expect((await f.post(t, '/slack/events', body)).status).toBe(200);
+    await settle();
+  };
+
+  it('leaves a reinstall in the same organization alone', async () => {
+    const o = await f.newOrg(t);
+    const team = await f.installed(t, o);
+    f.newToken(team);
+    f.expectSuccess(await f.install(t, o, team));
+    await deliverLate(team);
+    expect(f.slack.of('auth.test').map((c) => c.token)).toContain(f.tokenOf(team));
+    expect((await f.workspaces(t, o))[0]!.removed_at).toBeNull();
+  });
+
+  it('leaves a workspace that moved to another organization alone', async () => {
+    const first = await f.newOrg(t);
+    const second = await f.newOrg(t);
+    const team = await f.installed(t, first);
+    f.killToken(team);
+    await createMessenger(f.appFor(t).deps).sendDm((await f.addPerson(t, first)).id, msg); // notices it
+    f.newToken(team);
+    f.expectSuccess(await f.install(t, second, team));
+    await deliverLate(team);
+    expect((await f.workspaces(t, second))[0]!.removed_at).toBeNull();
+  });
+
+  it.each([
+    ['cannot be reached', f.requestError],
+    ['gives another error', () => f.platformError('internal_error')],
+  ])('changes nothing when Slack %s', async (_name, failure) => {
+    const o = await f.newOrg(t);
+    const team = await f.installed(t, o);
+    f.slack.failing.set('auth.test', failure);
+    await deliverLate(team);
+    expect((await f.workspaces(t, o))[0]!.removed_at).toBeNull();
+  });
+
+  it('answers Slack before asking', async () => {
+    const o = await f.newOrg(t);
+    const team = await f.installed(t, o);
+    f.killToken(team);
+    let release = () => {};
+    f.slack.held = new Promise((resolve) => (release = resolve));
+    expect((await f.post(t, '/slack/events', f.uninstallEvent(team))).status).toBe(200);
+    expect((await f.workspaces(t, o))[0]!.removed_at).toBeNull();
+    release();
+    await vi.waitFor(async () => expect((await f.workspaces(t, o))[0]!.removed_at).not.toBeNull());
+  });
+
+  it('never lets a failure with an old token remove a newer install', async () => {
+    const o = await f.newOrg(t);
+    const team = await f.installed(t, o);
+    const deps = f.appFor(t).deps;
+    const old = (await liveWorkspace(deps, team))!;
+    f.newToken(team);
+    f.expectSuccess(await f.install(t, o, team));
+    await revoke(deps, old);
+    expect((await f.workspaces(t, o))[0]!.removed_at).toBeNull();
+  });
+});
+
+describe('two install tabs', () => {
+  it('finishing the older one does not spoil the newer one', async () => {
+    const o = await f.newOrg(t);
+    const older = await f.startInstall(t, o);
+    const newer = await f.startInstall(t, o);
+    const team = f.addTeam();
+    // One browser: the newer cookie replaced the older.
+    const res = await f.callback(t, f.session(o), { code: f.codeFor(team), state: older.state }, newer.cookie);
+    expect(f.errorCode(res)).toBe('forbidden');
+    expect(res.headers.getSetCookie()).toEqual([]);
+    const done = await f.callback(t, f.session(o), { code: f.codeFor(team), state: newer.state }, newer.cookie);
+    f.expectSuccess(done);
+    expect(done.headers.getSetCookie().join()).toMatch(/pulse_slack_state=;/);
   });
 });
 

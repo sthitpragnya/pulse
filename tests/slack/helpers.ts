@@ -29,6 +29,7 @@ export function resetSlack() {
   slack.calls.length = 0;
   slack.failing.clear();
   slack.revoked.clear();
+  slack.held = null;
   // Nothing may reach the real Slack by another road.
   vi.stubGlobal('fetch', async () => {
     throw new Error('a real network call');
@@ -42,6 +43,11 @@ export function addTeam(teamId = `T${rand()}`) {
   return teamId;
 }
 export const tokenOf = (teamId: string) => slack.teams.get(teamId)!.token;
+
+/** What Slack does to the token when the app is removed there. */
+export const killToken = (teamId: string) => slack.revoked.set(tokenOf(teamId), 'account_inactive');
+/** A reinstall after that gets a new one. */
+export const newToken = (teamId: string) => void (slack.teams.get(teamId)!.token = `xoxb-test-${teamId}-${rand()}`);
 
 export function addUser(teamId: string, email: string | undefined, over: Partial<SlackUser> = {}): string {
   const id = over.id ?? `U${rand()}`;

@@ -34,6 +34,7 @@ export function createMessenger(deps: AppDeps): Messenger {
 
       // Every workspace where they can be reached, the one holding the thread first.
       const reachable: { workspace: Workspace; channel: string }[] = [];
+      let broken: { error: unknown } | undefined; // thrown only if no other workspace reaches them
       for (const workspace of await orgWorkspaces(deps, person.org_id)) {
         try {
           const channel = await dmChannel(workspace, person.email);
@@ -41,10 +42,11 @@ export function createMessenger(deps: AppDeps): Messenger {
           if (channel === opts?.thread?.channel) reachable.unshift({ workspace, channel });
           else reachable.push({ workspace, channel });
         } catch (error) {
-          if (!isRevoked(error)) throw error;
-          await revoke(deps, workspace);
+          if (isRevoked(error)) await revoke(deps, workspace);
+          else broken ??= { error };
         }
       }
+      if (broken && !reachable.length) throw broken.error;
 
       for (const { workspace, channel } of reachable) {
         const client = botClient(workspace);

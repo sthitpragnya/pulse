@@ -27,5 +27,5 @@ export function toBlocks(msg: OutboundMessage): object[] {
   }
   const room = 50 - actions.length; // Slack's limit of blocks
   if (texts.length > room) texts.splice(room - 1, texts.length, 'There is more in Pulse.');
-  return [...texts.map((text) => ({ type: 'section', text: { type: 'mrkdwn', text } })), ...actions];
+  return [...texts.map((text) => ({ type: 'section', text: { type: 'mrkdwn', text, verbatim: true } })), ...actions];
 }
