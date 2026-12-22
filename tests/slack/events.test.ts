@@ -608,6 +608,66 @@ describe('failure', () => {
   });
 });
 
+describe('the question', () => {
+  const clarify = (id: () => string) => async (i: Parameters<Ask>[0]): Promise<AskReply> =>
+    i.metricId ? answer() : { kind: 'clarify', text: 'Which one?', options: [{ metricId: id(), label: 'Signups' }] };
+  const offered = (w: World) => eventually(() => {
+    const [button] = buttons(shown().map((s) => s.args));
+    expect(button).toBeDefined();
+    return button;
+  });
+
+  it('comes back whole after a choice, though the button holds only its start', async () => {
+    let id = '';
+    const w = await world(clarify(() => id));
+    id = (await metric(w, w.person.id)).id;
+    const long = `signups ${'and more '.repeat(40)}`.trim();
+    const logged = (question: string, personId: string) =>
+      t.db.asOrg(w.o.org, (tx) =>
+        insert(tx, 'ask_log', { org_id: w.o.org, person_id: personId, surface: 'slack_dm', question }),
+      );
+    await w.deliver(w.envelope(w.dmEvent(long)));
+    const button = await offered(w);
+    expect(button.block_id).toBe(long.slice(0, 250));
+    await logged(long, w.person.id);
+    await logged(`${long} somebody else's`, (await f.addPerson(t, w.o)).id);
+    await w.click(button);
+    await eventually(() => expect(w.ask).toHaveBeenCalledTimes(2));
+    expect(w.ask.mock.calls[1]![0].question).toBe(long);
+  });
+
+  it('is the kept start when no log row has it', async () => {
+    let id = '';
+    const w = await world(clarify(() => id));
+    id = (await metric(w, w.person.id)).id;
+    await w.deliver(w.envelope(w.dmEvent('x'.repeat(400))));
+    await w.click(await offered(w));
+    await eventually(() => expect(w.ask).toHaveBeenCalledTimes(2));
+    expect(w.ask.mock.calls[1]![0].question).toBe('x'.repeat(250));
+  });
+
+  it('is decoded from Slack’s escaping', async () => {
+    const w = await world();
+    await w.deliver(w.envelope(w.dmEvent('p95 &lt; 200 &amp;&amp; errors &gt; 1, not &amp;lt;')));
+    await eventually(() => expect(w.ask).toHaveBeenCalled());
+    expect(w.ask.mock.calls[0]![0].question).toBe('p95 < 200 && errors > 1, not &lt;');
+  });
+
+  it.each([
+    ['a DM', (w: World) => w.deliver(w.envelope(w.dmEvent('  ')))],
+    ['a mention', (w: World) => w.deliver(w.envelope(w.mention('')))],
+    ['/metrics', (w: World) => w.slash('')],
+  ])('when empty in %s, gets a hint and is not asked', async (_name, request) => {
+    const w = await world();
+    await request(w);
+    await eventually(() => expect(times('Ask me about a metric')).toBe(1));
+    await settle();
+    expect(w.ask).not.toHaveBeenCalled();
+    expect(shown()).toHaveLength(1);
+    expect(publicly()).toEqual([]);
+  });
+});
+
 describe('what is ignored', () => {
   it('ignores bots, its own messages, edits, deletions and channel chatter', async () => {
     const w = await world();

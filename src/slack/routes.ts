@@ -8,6 +8,7 @@ import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import { paths, toolsErrorLink } from '../contracts/paths.ts';
 import { log } from '../lib/log.ts';
+import { claim, onClick, onCommand, onEvent } from './events.ts';
 import { completeInstall, liveWorkspace, newState, revokeIfDead, SCOPES, SlackError, validState } from './install.ts';
 import { validSignature } from './verify.ts';
 
@@ -99,9 +100,21 @@ export function routes(deps: AppDeps): Hono {
   });
 
   app.post('/slack/events', limit, signed, (c) => events(c));
-  // Questions and buttons come with Task 11; until then they are only acknowledged.
-  app.post('/slack/commands', limit, signed, (c) => reply(c, 'POST /slack/commands', {}));
-  app.post('/slack/interactions', limit, signed, (c) => reply(c, 'POST /slack/interactions', {}));
+  const form = async (c: Context) => new URLSearchParams(await c.req.text());
+  app.post('/slack/commands', limit, signed, async (c) => {
+    await onCommand(deps, await form(c));
+    return c.body(null, 200); // an empty answer shows nothing; the rest goes to response_url
+  });
+  app.post('/slack/interactions', limit, signed, async (c) => {
+    let payload: Record<string, any>;
+    try {
+      payload = JSON.parse((await form(c)).get('payload') ?? '') ?? {};
+    } catch {
+      throw new ApiError('invalid'); // the parser's message would quote the payload
+    }
+    await onClick(deps, payload);
+    return reply(c, 'POST /slack/interactions', {});
+  });
 
   async function events(c: Context) {
     const body = (await parseBody(c, api['POST /slack/events'].request)) as Record<string, any>;
@@ -112,19 +125,12 @@ export function routes(deps: AppDeps): Hono {
     if (body.type === 'event_callback' && gone) {
       const workspace = await liveWorkspace(deps, String(teamId));
       if (workspace && typeof eventId === 'string' && /^\w{1,100}$/.test(eventId)) {
-        // A redelivery or a replay does nothing.
-        const fresh = await deps.db.asOrg(workspace.orgId, (tx) =>
-          tx.query('INSERT INTO slack_events (event_id, org_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING event_id', [
-            eventId,
-            workspace.orgId,
-          ]),
-        );
-        // Not awaited: Slack wants its answer within 3 seconds.
-        if (fresh.length) {
+        // A redelivery or a replay does nothing. Not awaited: Slack wants its answer within 3 seconds.
+        if (await claim(deps, workspace.orgId, eventId)) {
           void revokeIfDead(deps, workspace, event.type).catch((error) => log.error('slack uninstall failed', { error }));
         }
       }
-    }
+    } else if (body.type === 'event_callback') await onEvent(deps, body);
     return reply(c, 'POST /slack/events', {});
   }
 
