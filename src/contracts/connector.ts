@@ -38,5 +38,17 @@ export interface Connector<C = any, M = any> {
   fetch(ctx: ConnectorCtx, creds: C, config: M, window: { from: Date; to: Date }): Promise<Point[]>;
 }
 
-/** Connectors implements, Pipeline calls. */
+/**
+ * A failure whose `reason` is safe to store and show to a metric's owners: our own words or a short status such as
+ * `permission denied`, never a secret, a response body or a parser message.
+ */
+export class SourceError extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(reason);
+    this.reason = reason.slice(0, 200);
+  }
+}
+
+/** Connectors implements, Pipeline calls. Throws SourceError when the reason may be shown. */
 export type FetchSource = (orgId: string, sourceId: string, window: { from: Date; to: Date }) => Promise<Point[]>;

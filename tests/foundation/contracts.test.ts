@@ -1,3 +1,4 @@
+import { SourceError } from '../../src/contracts/connector.ts';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
@@ -393,4 +394,9 @@ it('takes no invitation token on the Google sign-in address (R42)', () => {
   const { request } = api['GET /auth/google'];
   expect(request.parse({})).toEqual({});
   expect(request.safeParse({ invite: 'abc' }).success).toBe(false);
+});
+
+it('caps the reason a connector may show (R57)', () => {
+  expect(new SourceError('permission denied').reason).toBe('permission denied');
+  expect(new SourceError('x'.repeat(5000)).reason).toHaveLength(200);
 });

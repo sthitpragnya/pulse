@@ -171,6 +171,9 @@ later ruling changed an earlier one, only the current rule is written here.
 
 - **R54 (Slack).** Reinstalling in the same organization updates the existing install. Only a workspace that is installed
   for another organization is reported as linked elsewhere.
+- **R57 (Connectors, Pipeline).** `FetchSource` throws `SourceError` (`src/contracts/connector.ts`) when the reason may be
+  shown. Pipeline stores that `reason` in `last_error`; for any other error it stores `Fetch failed` and logs the error.
+  The route that creates or edits a rule refuses `for_minutes` on day and week metrics.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
 - **R56 (Task 17).** `docker-compose.yml` runs Postgres with `fsync=off`, for local development only. Production never uses
   that file for its database.
