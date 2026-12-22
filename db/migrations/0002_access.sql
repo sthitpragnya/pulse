@@ -52,7 +52,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, public, pg_temp AS $
     AND p.status = 'active'
     -- In asPerson, only admins may ask about someone else.
     AND (current_setting('role') = 'pulse_org' OR p.id = app.current_person() OR app.is_admin(app.current_person()))
-    AND m.id IS NOT NULL -- a label no metric carries
+    -- Archived metrics are gone for everyone (R39). This also drops a label no metric carries.
+    AND EXISTS (SELECT FROM public.metrics am WHERE am.id = m.id AND am.archived_at IS NULL)
     -- One restricted label limits the metric to grants to named people, whichever way the grant got here.
     AND (g.who_kind = 'person' OR NOT EXISTS (
       SELECT FROM public.metric_labels rml JOIN public.labels rl ON rl.id = rml.label_id
@@ -267,6 +268,7 @@ GRANT SELECT ON groups, person_groups, grants, audit_log, metrics, metric_labels
 
 -- pulse_platform (R2, R11): all organizations' rows, but only the columns that route work.
 GRANT SELECT, INSERT, UPDATE, DELETE ON accounts, account_tokens, sessions TO pulse_platform;
+GRANT SELECT, INSERT, DELETE ON auth_attempts TO pulse_platform; -- counted and pruned, never edited
 CREATE POLICY routing ON orgs FOR SELECT TO pulse_platform USING (true);
 CREATE POLICY routing ON persons FOR SELECT TO pulse_platform USING (true);
 CREATE POLICY routing ON metrics FOR SELECT TO pulse_platform USING (true);

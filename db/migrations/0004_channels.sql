@@ -1,7 +1,7 @@
 CREATE TABLE slack_workspaces (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   org_id uuid NOT NULL,
-  team_id text NOT NULL UNIQUE,
+  team_id text NOT NULL,
   bot_token_encrypted bytea, -- null once wiped from a removed workspace
   installed_by uuid NOT NULL,
   removed_at timestamptz,
@@ -10,6 +10,9 @@ CREATE TABLE slack_workspaces (
   CHECK (bot_token_encrypted IS NOT NULL OR removed_at IS NOT NULL),
   FOREIGN KEY (org_id, installed_by) REFERENCES persons (org_id, id)
 );
+
+-- One live install per workspace; a removed one does not keep another organization out (R47).
+CREATE UNIQUE INDEX ON slack_workspaces (team_id) WHERE removed_at IS NULL;
 
 CREATE TABLE slack_identities (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

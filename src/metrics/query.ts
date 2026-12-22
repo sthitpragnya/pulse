@@ -106,6 +106,7 @@ export async function summarize(
   return row!;
 }
 
+/** deltaPct is a percent, (a - b) / |b| * 100, while formatValue(x, 'percent') takes a fraction. */
 export async function compare(
   tx: Tx,
   metricId: string,

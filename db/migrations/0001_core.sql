@@ -27,6 +27,14 @@ CREATE TABLE account_tokens (
 );
 CREATE INDEX ON account_tokens (account_id);
 
+-- Sign-in and similar attempts, counted for rate limits. No org_id: they happen before anyone is signed in.
+CREATE TABLE auth_attempts (
+  kind text NOT NULL,
+  key_hash text NOT NULL, -- never the plain email or address
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ON auth_attempts (kind, key_hash, created_at);
+
 CREATE TABLE orgs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name text NOT NULL CHECK (btrim(name) <> ''),

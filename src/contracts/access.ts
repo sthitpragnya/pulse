@@ -1,6 +1,8 @@
+import type { Context } from 'hono';
 import type { z } from 'zod';
 import type { Tx } from '../lib/db.ts';
-import type { apiError } from './api.ts';
+import { log } from '../lib/log.ts';
+import { api, type apiError } from './api.ts';
 
 export type Level = 0 | 1 | 2 | 3;
 
@@ -28,15 +30,35 @@ export class Forbidden extends ApiError {
   }
 }
 
-/**
- * Validates a request body or query, answering `invalid` otherwise. For a body pass
- * `await c.req.json().catch(() => undefined)`, so that broken JSON is `invalid` too.
- */
+/** Validates a request query (for a body use parseBody), answering `invalid` otherwise. */
 export function parseRequest<T>(schema: z.ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);
   // Zod's issues can name keys the caller sent, so none of them are passed on.
   if (!result.success) throw new ApiError('invalid');
   return result.data;
+}
+
+/**
+ * The validated JSON body. Use this, not c.req.json(): the parser's error quotes the body, password and all, and
+ * would be logged. A route that takes nothing still needs `{}`.
+ */
+export async function parseBody<T>(c: Context<any>, schema: z.ZodType<T>): Promise<T> {
+  return parseRequest(schema, await c.req.json().catch(() => undefined));
+}
+
+/**
+ * Every JSON route answers through this: nothing outside the route's response contract leaves the server.
+ * Dates become ISO strings first.
+ */
+export function reply(c: Context<any>, route: keyof typeof api, data: unknown): Response {
+  const result = api[route].response.safeParse(JSON.parse(JSON.stringify(data)));
+  if (result.success) return c.json(result.data as object);
+  // Field names only: the issues' messages and inputs can hold values.
+  const fields = result.error.issues.flatMap((i) =>
+    (i.code === 'unrecognized_keys' ? i.keys.map((k) => [...i.path, k]) : [i.path]).map((p) => p.join('.')),
+  );
+  log.error('response does not match its contract', { route, fields });
+  throw new ApiError('internal');
 }
 
 export async function requireLevel(tx: Tx, personId: string, metricId: string, min: Level): Promise<void> {

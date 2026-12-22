@@ -9,6 +9,13 @@ export interface Db {
   close(): Promise<void>;
 }
 
+// numeric (1700) as a number. date (1082) as its text, YYYY-MM-DD: a Date would shift it by the local time zone.
+pg.types.setTypeParser(1700, Number);
+pg.types.setTypeParser(1082, (text) => text);
+
+/** A `time` column as the contracts write it: the database gives seconds, too. */
+export const hhmm = (time: string): string => time.slice(0, 5);
+
 type Role = 'pulse_user' | 'pulse_org' | 'pulse_platform';
 
 export function createDb(url: string): Db {

@@ -27,6 +27,7 @@ export function createApp(deps: AppDeps): Hono {
   // Hono's default prints the raw error, which can carry row values or request headers.
   app.onError((error, c) => {
     if (error instanceof ApiError) {
+      if (error.code === 'internal') log.error('request failed', { error });
       return c.json({ error: error.code, ...(error.shown && { message: error.shown }) }, STATUS[error.code]);
     }
     if (error instanceof HTTPException) {

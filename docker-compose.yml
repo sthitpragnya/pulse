@@ -7,6 +7,10 @@ services:
       POSTGRES_USER: pulse_owner
       POSTGRES_PASSWORD: pulse_owner
       POSTGRES_DB: pulse
+    # No waiting for the disk: parallel test suites queue for checkpoints otherwise. A crash can corrupt the data,
+    # which is acceptable only because this is throwaway development data. Never for a deployed database.
+    # Six suites at once need far more than the default 100 connections.
+    command: postgres -c fsync=off -c max_connections=500
     ports: ['127.0.0.1:5440:5432']
     configs:
       - source: app_login

@@ -26,7 +26,7 @@ function settings<K extends string>(source: NodeJS.ProcessEnv, names: Record<K, 
 
 /** The public origin, for links in mails and messages. */
 function baseUrl(value: string | undefined, production: boolean): string {
-  if (!value && !production) return 'http://localhost:3100';
+  if (!value && !production) return 'http://localhost:5180'; // Vite, where the pages are
   const url = value && URL.canParse(value) ? new URL(value) : null;
   const protocols = production ? ['https:'] : ['https:', 'http:'];
   if (!url || !protocols.includes(url.protocol) || url.href !== `${url.origin}/`) {

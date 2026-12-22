@@ -103,7 +103,8 @@ const rule = z.discriminatedUnion('kind', [
 
 // A link is shown to every viewer, so a pasted API address must not carry its key along (R34). Whole names only,
 // so that dashboard links keep working.
-const KEY_IN_LINK = /^(api[-_]?key|access[-_]?token|auth[-_]?token|token|client[-_]?secret|secret|password|pwd|sig|signature)$/i;
+const KEY_IN_LINK =
+  /^(api[-_]?key|application[-_]?key|access[-_]?token|auth[-_]?token|auth|token|client[-_]?secret|secret|password|pwd|sig|signature|x-amz-signature)$/i;
 function plainLink(text: string) {
   if (text.includes('\0') || !URL.canParse(text)) return false;
   const u = new URL(text);
@@ -163,7 +164,7 @@ const listedMetric = obj({
 const current = {
   periodLabel: text, // what value and deltaPct cover
   value: z.number().nullable(),
-  deltaPct: z.number().nullable(),
+  deltaPct: z.number().nullable(), // a percent: 50 means 50%. formatValue(x, 'percent') takes 0.5, so divide by 100
   lastSuccessAt: time.nullable(),
   pausedReason: text.nullable(),
 };
@@ -202,7 +203,8 @@ export const api = {
   'POST /auth/reset': route(obj({ token, password }), empty),
   'POST /auth/accept-invite': route(obj({ token, name: name.optional(), password: password.optional() }), empty),
   'POST /auth/switch-org': route(obj({ orgId: id }), empty),
-  'GET /auth/google': route(obj({ invite: token.optional() }), empty), // redirects
+  // No invitation token here: it would reach logs. Web keeps it and accepts the invite after sign-in (R42).
+  'GET /auth/google': route(empty, empty), // redirects
   'GET /auth/google/callback': route(thirdParty, empty), // redirects
   'POST /api/orgs': route(obj({ name, timeZone: timeZone.optional() }), obj({ orgId: id })),
   'GET /api/me': route(
@@ -304,6 +306,7 @@ export const api = {
     obj({ ...metricInput.partial().shape, rules: z.array(ruleChange).optional() }),
     obj({ metric: adminMetric }),
   ),
+  // Archives: sets archived_at and the source's next_run_at to null. Data stays; access ends for everyone (R39).
   'DELETE /api/admin/metrics/:id': route(empty, empty),
 
   // Pipeline
