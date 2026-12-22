@@ -34,3 +34,18 @@ BEGIN
   END LOOP;
 END
 $$;
+
+-- A role that already existed may carry rights that bypass the policies.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT FROM pg_roles
+    WHERE rolname IN ('pulse_app', 'pulse_user', 'pulse_org', 'pulse_platform') AND (rolsuper OR rolbypassrls)
+  ) OR EXISTS (
+    SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
+    WHERE r.rolname IN ('pulse_user', 'pulse_org', 'pulse_platform')
+  ) THEN
+    RAISE EXCEPTION 'unsafe role: a pulse_* role is superuser, has BYPASSRLS or is a member of another role';
+  END IF;
+END
+$$;

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Db } from '../../src/lib/db.ts';
@@ -47,6 +48,13 @@ describe('wrappers', () => {
     expect(rows).toEqual([{ v: "a'b" }]);
   });
 
+  it('refuses several statements in one call', async () => {
+    await expect(
+      t.db.asPlatform((tx) => tx.query(`COMMIT; SET pulse.org_id = 'x'`)),
+    ).rejects.toMatchObject({ code: '42601' });
+    expect((await t.db.asPlatform(context)).org ?? '').toBe('');
+  });
+
   it('leaves no setting behind on the same pooled connection', async () => {
     for (const first of [
       () => t.db.asPerson(randomUUID(), context),
@@ -93,6 +101,27 @@ describe('roles and migrations', () => {
     expect(rows.map((r) => r.rolname)).toEqual(['pulse_app', 'pulse_org', 'pulse_platform', 'pulse_user']);
     expect(rows.every((r) => !r.rolsuper && !r.rolbypassrls)).toBe(true);
     expect(rows[0]).toMatchObject({ rolcanlogin: true, rolinherit: false });
+  });
+
+  // Rolled back, so the cluster-wide roles never change for anyone else.
+  it.each([
+    'ALTER ROLE pulse_app SUPERUSER',
+    'ALTER ROLE pulse_user BYPASSRLS',
+    'GRANT pg_monitor TO pulse_user',
+    'GRANT pg_monitor TO pulse_org',
+    'GRANT pg_monitor TO pulse_platform',
+  ])('0000_roles.sql refuses to run after %s', async (change) => {
+    const sql = await readFile(new URL('../../db/migrations/0000_roles.sql', import.meta.url), 'utf8');
+    const client = new pg.Client({ connectionString: t.ownerUrl });
+    await client.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(change);
+      await expect(client.query(sql)).rejects.toThrow(/unsafe role/);
+    } finally {
+      await client.query('ROLLBACK');
+      await client.end();
+    }
   });
 
   it('tracks each migration once in schema_migrations', async () => {

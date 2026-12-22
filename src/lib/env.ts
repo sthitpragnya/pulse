@@ -1,5 +1,8 @@
 export type Env = ReturnType<typeof loadEnv>;
 
+/** Unset or misspelt counts as production, so dev-only behaviour fails closed. */
+export const isDev = (nodeEnv: string | undefined) => nodeEnv === 'development' || nodeEnv === 'test';
+
 export function masterKey(source: NodeJS.ProcessEnv = process.env): Buffer {
   const encoded = source.PULSE_MASTER_KEY;
   if (!encoded) throw new Error('PULSE_MASTER_KEY is not set');
@@ -9,7 +12,7 @@ export function masterKey(source: NodeJS.ProcessEnv = process.env): Buffer {
 }
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env) {
-  const production = source.NODE_ENV === 'production';
+  const production = !isDev(source.NODE_ENV);
   const databaseUrl = source.DATABASE_URL;
   if (!databaseUrl) throw new Error('DATABASE_URL is not set');
   masterKey(source);

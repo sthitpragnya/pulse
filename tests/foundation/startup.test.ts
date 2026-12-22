@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { loadEnv } from '../../src/lib/env.ts';
 import { migrate } from '../../src/lib/migrate.ts';
@@ -18,12 +20,17 @@ describe('loadEnv', () => {
 describe('migrate', () => {
   it('runs a file once when two migrators start together', async () => {
     const t = await createTestDb();
+    const name = `pulse_test_${randomBytes(8).toString('hex')}`;
+    const url = new URL(t.ownerUrl);
+    url.pathname = `/${name}`;
     try {
-      await ownerQuery(t.ownerUrl, 'DELETE FROM schema_migrations');
-      await Promise.all([migrate(t.ownerUrl), migrate(t.ownerUrl)]);
-      const { rows } = await ownerQuery(t.ownerUrl, 'SELECT name FROM schema_migrations');
-      expect(rows).toEqual([{ name: '0000_roles.sql' }]);
+      await ownerQuery(t.ownerUrl, `CREATE DATABASE ${name}`);
+      await Promise.all([migrate(url.href), migrate(url.href)]);
+      const { rows } = await ownerQuery(url.href, 'SELECT name FROM schema_migrations ORDER BY name');
+      const files = await readdir(new URL('../../db/migrations/', import.meta.url));
+      expect(rows.map((r) => r.name)).toEqual(files.filter((f) => f.endsWith('.sql')).sort());
     } finally {
+      await ownerQuery(t.ownerUrl, `DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
       await t.drop();
     }
   });

@@ -1,4 +1,4 @@
-const sensitive = /secret|token|key|password|authorization|credential/i;
+const sensitive = /secret|token|key|password|authorization|credential|cookie/i;
 
 function clean(key: string, value: unknown): unknown {
   if (sensitive.test(key)) return '[redacted]';
@@ -10,8 +10,11 @@ function clean(key: string, value: unknown): unknown {
   return value;
 }
 
-const line = (level: string, msg: string, fields?: object) =>
-  JSON.stringify({ ...fields, time: new Date().toISOString(), level, msg }, clean);
+function line(level: string, msg: string, fields?: object) {
+  // Spreading an Error would drop message and stack and keep pg's detail.
+  if (fields instanceof Error) fields = { error: fields };
+  return JSON.stringify({ ...fields, time: new Date().toISOString(), level, msg }, clean);
+}
 
 export const log = {
   info: (msg: string, fields?: object) => console.log(line('info', msg, fields)),

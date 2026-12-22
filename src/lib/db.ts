@@ -12,7 +12,7 @@ export interface Db {
 type Role = 'pulse_user' | 'pulse_org' | 'pulse_platform';
 
 export function createDb(url: string): Db {
-  const pool = new pg.Pool({ connectionString: url });
+  const pool = new pg.Pool({ connectionString: url, connectionTimeoutMillis: 10_000 });
   // Without a listener a dropped connection ends the process.
   pool.on('error', (error) => log.error('idle database connection failed', { error }));
   const ignore = () => {}; // the next query on the connection reports the failure
@@ -26,7 +26,8 @@ export function createDb(url: string): Db {
       async query<R>(sql: string, params?: unknown[]) {
         // A tx kept past its transaction would run on someone else's.
         if (!open) throw new Error('transaction has ended');
-        return (await client.query(sql, params)).rows as R[];
+        // The extended protocol takes one statement per call, so no 'COMMIT; SET ...' can slip through.
+        return (await client.query({ text: sql, values: params, queryMode: 'extended' } as pg.QueryConfig)).rows as R[];
       },
     };
     try {

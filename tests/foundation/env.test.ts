@@ -21,6 +21,18 @@ describe('loadEnv', () => {
     expect(() => loadEnv({ ...base, NODE_ENV: 'production', PULSE_DEV_LOGIN: '1' })).toThrow(/PULSE_DEV_LOGIN/);
   });
 
+  it.each([undefined, '', 'prod', 'Development'])('treats NODE_ENV=%j as production', (NODE_ENV) => {
+    const env = { ...base, NODE_ENV };
+    expect(loadEnv(env).production).toBe(true);
+    expect(() => loadEnv({ ...env, PULSE_DEV_LOGIN: '1' })).toThrow(/PULSE_DEV_LOGIN/);
+    expect(() => loadEnv({ ...env, PULSE_ALLOW_PRIVATE_HOSTS: 'localhost' })).toThrow(/PULSE_ALLOW_PRIVATE_HOSTS/);
+  });
+
+  it('allows dev-only settings when NODE_ENV=test', () => {
+    const env = loadEnv({ ...base, NODE_ENV: 'test', PULSE_DEV_LOGIN: '1', PULSE_ALLOW_PRIVATE_HOSTS: 'localhost' });
+    expect(env).toMatchObject({ production: false, devLogin: true, allowPrivateHosts: ['localhost'] });
+  });
+
   it('names PULSE_MASTER_KEY when it is missing', () => {
     const { PULSE_MASTER_KEY: _, ...rest } = base;
     expect(() => loadEnv(rest)).toThrow(/PULSE_MASTER_KEY/);
