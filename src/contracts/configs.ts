@@ -6,8 +6,17 @@ const obj = z.strictObject;
 
 const SECRET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const SECRET_REF = /\{\{secret:[A-Za-z0-9_-]{1,64}\}\}/;
-/** A header, query parameter or JSON key called this must take its value from a secret. */
-const SENSITIVE = /auth|cookie|key|token|secret|password/i;
+// A header, query parameter or JSON key called this must take its value from a secret.
+// `auth`, but not the word author: authorization and authorize carry on with an i.
+const SENSITIVE = /auth(?!or(?!i))|cookie|key|token|secret|credential|passw|pwd/i;
+/** Too common inside other words, so only as the whole name. */
+const SENSITIVE_NAME = /^(x[-_])?(sig|signature|code)$/i;
+const sensitive = (name: string) => SENSITIVE.test(name) || SENSITIVE_NAME.test(name);
+
+/** Nothing but a secret reference, after an optional scheme: nothing pasted beside it. */
+const onlyReference = (value: string) =>
+  SECRET_REF.test(value) &&
+  value.trim().replace(/^(bearer|basic|token)\s+/i, '').replace(new RegExp(SECRET_REF, 'g'), '').trim() === '';
 
 const parse = (text: string): unknown => {
   try {
@@ -37,40 +46,52 @@ export const genericCredentials = z.record(z.string().regex(SECRET_NAME), z.stri
 // shortcut: secrets are recognised by the name they are filed under, so one pasted into a URL path or under an
 // innocent name gets through. Scan values too if that happens.
 const url = z.string().max(4000).refine((text) => {
-  if (!/^https?:\/\//i.test(text) || text.includes('#') || !URL.canParse(text)) return false;
+  if (text.includes('\0') || !/^https?:\/\//i.test(text) || text.includes('#') || !URL.canParse(text)) return false;
   const u = new URL(text);
-  return !u.username && !u.password && [...u.searchParams].every(([k, v]) => !SENSITIVE.test(k) || SECRET_REF.test(v));
+  return !u.username && !u.password && [...u.searchParams].every(([k, v]) => !sensitive(k) || onlyReference(v));
 }, 'An http or https address without a user, password or #; secrets as {{secret:name}}');
 
 const header = obj({
   name: z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/),
   value: z.string().max(4000).regex(/^[^\r\n\0]*$/),
-}).refine((h) => !SENSITIVE.test(h.name) || SECRET_REF.test(h.value), {
+}).refine((h) => !(sensitive(h.name) || /^\s*(bearer|basic)\s/i.test(h.value)) || onlyReference(h.value), {
   message: 'Save the key as a secret and write {{secret:name}} here',
   path: ['value'],
 });
 
-function exposesSecret(value: unknown, sensitive: boolean): boolean {
-  if (typeof value === 'string' || typeof value === 'number') return sensitive && !SECRET_REF.test(String(value));
-  if (value === null || typeof value !== 'object') return false;
-  return Object.entries(value).some(([k, v]) => exposesSecret(v, sensitive || (!Array.isArray(value) && SENSITIVE.test(k))));
+const MAX_DEPTH = 64;
+
+/** False for a pasted secret, a number that would not survive re-serialising, or absurd nesting. */
+function storable(value: unknown, secret: boolean, depth: number): boolean {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) return false;
+    return !secret;
+  }
+  if (typeof value === 'string') return !secret || onlyReference(value);
+  if (value === null || typeof value !== 'object') return true;
+  if (depth >= MAX_DEPTH) return false;
+  return Object.entries(value).every(([k, v]) =>
+    storable(v, secret || (!Array.isArray(value) && sensitive(k)), depth + 1),
+  );
 }
+
+const storableJson = (text: string) => {
+  const json = parse(text);
+  return json !== undefined && storable(json, false, 0) ? json : undefined;
+};
 
 // Rewritten from the parsed form: a repeated key would otherwise keep its first value in the stored text.
 const body = z
   .string()
   .max(20_000)
   .overwrite((text) => {
-    const json = parse(text);
+    const json = storableJson(text);
     return json === undefined ? text : JSON.stringify(json);
   })
-  .refine((text) => {
-    const json = parse(text);
-    return json !== undefined && !exposesSecret(json, false);
-  }, 'Must be JSON, with secrets as {{secret:name}}');
+  .refine((text) => storableJson(text) !== undefined, 'Must be JSON, with secrets as {{secret:name}}');
 
 /** A path into the response: a.b, a[0], a[*].b */
-const path = z.string().max(500).regex(/^([^.[\]]+|\[(\d+|\*)\])(\.[^.[\]]+|\[(\d+|\*)\])*$/);
+const path = z.string().max(500).regex(/^([^.[\]\0]+|\[(\d+|\*)\])(\.[^.[\]\0]+|\[(\d+|\*)\])*$/);
 
 export const genericConfig = obj({
   method: z.enum(['GET', 'POST']),

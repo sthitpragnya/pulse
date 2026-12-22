@@ -10,23 +10,33 @@ import { metricConfig, templateConfig } from './configs.ts';
 const obj = z.strictObject;
 const empty = obj({});
 const id = z.uuid();
+/** For an id in a path: check it before it reaches the database. */
+export const pathId = id;
+/** Text from a request. Postgres refuses NUL. */
+const str = z.string().refine((s) => !s.includes('\0'), 'Unsupported character');
 const time = z.iso.datetime();
 const text = z.string();
-const name = z.string().trim().min(1).max(200);
-const email = z.string().trim().toLowerCase().pipe(z.email().max(254));
+const name = str.trim().min(1).max(200);
+const email = str.trim().toLowerCase().pipe(z.email().max(254));
 const password = z.string().min(12).max(200); // where one is set (R23)
-const token = z.string().min(1).max(200);
-const timeZone = z.string().min(1).max(100);
+const token = str.min(1).max(200);
+const timeZone = str.min(1).max(100);
 const digestTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 const level = z.literal([1, 2, 3]);
 const grain = z.enum(['instant', 'day', 'week']);
 const rollup = z.enum(['avg', 'sum', 'last', 'max']);
 const unit = z.string().regex(/^(count|percent|ms|seconds|days|currency:[A-Z]{3})$/);
-const synonyms = z.array(z.string().trim().min(1).max(100)).max(50);
-const description = z.string().max(2000);
+const synonyms = z.array(str.trim().min(1).max(100)).max(50);
+const description = str.max(2000);
 const credentials = z.record(z.string(), z.string().max(20_000)); // requests only
 const page = obj({ before: time.optional(), limit: z.coerce.number().int().min(1).max(200).optional() });
-const thirdParty = z.looseObject({ code: text.optional(), state: text.optional(), error: text.optional() });
+const thirdParty = z.looseObject({ code: str.optional(), state: str.optional(), error: str.optional() });
+
+/** The body of every error response. */
+export const apiError = obj({
+  error: z.enum(['invalid', 'unauthenticated', 'forbidden', 'not_found', 'conflict', 'last_admin', 'rate_limited', 'internal']),
+  message: text.optional(), // safe to show
+});
 
 export const periodName = z.enum([
   'last-24h', 'today', 'yesterday', 'last-7d', 'last-30d', 'this-week', 'last-week', 'month-to-date', 'last-month',
@@ -105,6 +115,7 @@ const adminMetric = obj({
   lastSuccessAt: time.nullable(),
   lastError: text.nullable(),
   pausedReason: text.nullable(),
+  ownerIds: z.array(id),
   config: metricConfig.nullable(), // null without a source
 });
 const metricInput = obj({
@@ -116,11 +127,18 @@ const metricInput = obj({
   timeZone: timeZone.optional(),
   settleMinutes: z.number().int().min(0).optional(),
   synonyms: synonyms.optional(),
-  sourceUrl: z.url({ protocol: /^https?$/ }).nullable().optional(),
+  // Shown to every viewer, so no user or password in it.
+  sourceUrl: z
+    .url({ protocol: /^https?$/ })
+    .refine((s) => !s.includes('\0') && (!URL.canParse(s) || (!new URL(s).username && !new URL(s).password)))
+    .nullable()
+    .optional(),
   labelIds: z.array(id).optional(),
   connectionId: id,
   config: metricConfig,
   cadenceSeconds: z.number().int().min(60),
+  ownerIds: z.array(id).optional(), // become Own grants
+  rules: z.array(ruleInput).optional(), // the metric's default rules
 });
 
 const listedMetric = obj({
@@ -131,6 +149,7 @@ const listedMetric = obj({
   labels: z.array(obj({ id, name: text })),
 });
 const current = {
+  periodLabel: text, // what value and deltaPct cover
   value: z.number().nullable(),
   deltaPct: z.number().nullable(),
   lastSuccessAt: time.nullable(),
@@ -181,6 +200,7 @@ export const api = {
       name: text,
       person: obj({ id, orgId: id, isAdmin: z.boolean(), timeZone, digestTime }).nullable(),
       orgs: z.array(obj({ id, name: text })),
+      slackLinked: z.boolean(),
     }),
   ),
   'PATCH /api/me/settings': route(
@@ -190,6 +210,7 @@ export const api = {
   'GET /api/me/access': route(empty, access),
   'GET /api/admin/people/:id/access': route(empty, access),
   'GET /api/admin/people': route(empty, obj({ people: z.array(person) })),
+  // An invited email gets a new invitation and the old link stops working; an active person is a conflict.
   'POST /api/admin/people': route(obj({ email, isAdmin: z.boolean().optional() }), obj({ person })),
   'PATCH /api/admin/people/:id': route(obj({ isAdmin: z.boolean() }), obj({ person })),
   'DELETE /api/admin/people/:id': route(empty, empty),
@@ -204,8 +225,9 @@ export const api = {
   'POST /api/admin/labels': route(obj({ name, restricted: z.boolean() }), obj({ label })),
   'PATCH /api/admin/labels/:id': route(obj({ name: name.optional(), restricted: z.boolean().optional() }), obj({ label })),
   'DELETE /api/admin/labels/:id': route(empty, empty),
+  // Older than (before, beforeId); entries of one transaction share their time.
   'GET /api/admin/audit': route(
-    page,
+    obj({ ...page.shape, beforeId: id.optional(), action: str.max(100).optional() }),
     obj({
       // detail is the stored JSON as text.
       entries: z.array(obj({ id, actorId: id, actorName: text.nullable(), action: text, target: text, detail: text, at: time })),
@@ -259,11 +281,7 @@ export const api = {
     ]),
   ),
   'GET /api/admin/metrics': route(empty, obj({ metrics: z.array(adminMetric) })),
-  // Owners become Own grants; rules are the metric's default rules.
-  'POST /api/admin/metrics': route(
-    obj({ ...metricInput.shape, ownerIds: z.array(id).optional(), rules: z.array(ruleInput).optional() }),
-    obj({ metric: adminMetric }),
-  ),
+  'POST /api/admin/metrics': route(metricInput, obj({ metric: adminMetric })),
   'PATCH /api/admin/metrics/:id': route(metricInput.partial(), obj({ metric: adminMetric })),
   'DELETE /api/admin/metrics/:id': route(empty, empty),
 
@@ -275,7 +293,7 @@ export const api = {
       metrics: z.array(obj({ ...listedMetric.shape, ...current, spark: z.array(z.number()) })),
     }),
   ),
-  'GET /api/metrics': route(obj({ q: z.string().max(200).optional(), labelId: id.optional() }), obj({ metrics: z.array(listedMetric) })),
+  'GET /api/metrics': route(obj({ q: str.max(200).optional(), labelId: id.optional() }), obj({ metrics: z.array(listedMetric) })),
   'GET /api/metrics/:id': route(
     empty,
     obj({
@@ -308,7 +326,7 @@ export const api = {
   'GET /slack/oauth': route(thirdParty, empty),
   'POST /slack/events': route(z.looseObject({ type: text }), obj({ challenge: text.optional() })),
   'POST /slack/commands': route(
-    z.looseObject({ team_id: text, user_id: text, text }),
+    z.looseObject({ team_id: str, user_id: str, text: str }),
     obj({ response_type: z.literal('ephemeral').optional(), text: text.optional() }),
   ),
   'POST /slack/interactions': route(z.looseObject({ payload: text }), empty),
@@ -320,7 +338,7 @@ export const api = {
   ),
 
   // Ask
-  'POST /api/ask': route(obj({ question: z.string().trim().min(1).max(500), metricId: id.optional() }), askReply),
+  'POST /api/ask': route(obj({ question: str.trim().min(1).max(500), metricId: id.optional() }), askReply),
   'GET /api/admin/ask-log': route(
     page,
     obj({

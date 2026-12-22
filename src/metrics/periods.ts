@@ -82,6 +82,12 @@ export function comparisonPeriod(
   }
   const from = wall(p.from.getTime(), timeZone);
   const to = wall(p.to.getTime(), timeZone);
+  // An end at midnight belongs to the day before it, so this shifts the last millisecond inside the period.
+  const endMonthBack = () => {
+    const last = to - 1;
+    const shifted = monthBack(last, 'month-end');
+    return new Date(shifted).getUTCDate() === new Date(last).getUTCDate() ? shifted + 1 : shifted;
+  };
   let a: number;
   let b: number;
   if (mode === 'previous' && !byMonth) {
@@ -90,12 +96,13 @@ export function comparisonPeriod(
   } else if (byMonth) {
     a = monthBack(from, 'month-end');
     b = monthBack(to, 'month-end');
+  } else if ((DAYS_BACK[name] ?? 1) > 1) {
+    // Several days: clamping both ends on their own would shrink the period, so only the end moves by a month.
+    b = endMonthBack();
+    a = b - (to - from);
   } else {
     a = monthBack(from, 'last-day');
-    // An end at midnight belongs to the day before it, so shift the last millisecond inside the period.
-    const last = to - 1;
-    const shifted = monthBack(last, 'month-end');
-    b = new Date(shifted).getUTCDate() === new Date(last).getUTCDate() ? shifted + 1 : shifted;
+    b = endMonthBack();
   }
   const start = instant(a, timeZone);
   return { from: new Date(start), to: new Date(Math.max(start, instant(b, timeZone))), label };

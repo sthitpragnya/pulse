@@ -8,7 +8,7 @@ export function formatValue(value: number, unit: string): string {
   if (unit === 'ms') return `${number(value, { maximumFractionDigits: 0 })} ms`;
   const n = number(value, { maximumFractionDigits: 2 });
   if (unit === 'seconds') return `${n} s`;
-  if (unit === 'days') return `${n} ${Math.abs(value) === 1 ? 'day' : 'days'}`;
+  if (unit === 'days') return `${n} ${n === '1' || n === '-1' ? 'day' : 'days'}`;
   return n;
 }
 

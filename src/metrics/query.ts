@@ -1,12 +1,13 @@
 // Every function takes a Tx from asPerson: row security hides what the person has no grant for, so a hidden
-// metric, another organization's and an unknown id all look the same here.
+// metric, another organization's, an unknown id and a malformed one all look the same here. Row security does not
+// check grants in asOrg, so there the metric lookup finds nothing.
 import type { z } from 'zod';
-import type { metricSummary } from '../contracts/api.ts';
-import type { Point, Rollup } from '../contracts/connector.ts';
+import { type metricSummary, pathId } from '../contracts/api.ts';
+import type { Point } from '../contracts/connector.ts';
 import type { Tx } from '../lib/db.ts';
 import type { Period } from './periods.ts';
 
-export type MetricSummary = z.infer<typeof metricSummary>;
+export type MetricSummary = z.infer<typeof metricSummary> & { description: string; synonyms: string[] };
 
 /**
  * Days raw datapoints are kept. The retention job deletes only `ts < now() - make_interval(days => this)`, rolls a
@@ -16,22 +17,24 @@ export const RAW_RETENTION_DAYS = 90;
 
 const HISTOGRAM_BUCKETS = 10;
 
-export function findMetrics(tx: Tx, text: string): Promise<MetricSummary[]> {
+const SUMMARY = `SELECT id, slug, name, description, synonyms, unit, grain, rollup, time_zone AS "timeZone" FROM metrics
+  WHERE app.current_person() IS NOT NULL`;
+
+export async function findMetrics(tx: Tx, text: string): Promise<MetricSummary[]> {
+  if (text.includes('\0')) return []; // Postgres refuses it, and nothing stored holds it
   // strpos, not LIKE: %, _ and \ are ordinary text.
   return tx.query<MetricSummary>(
-    `SELECT id, slug, name, unit, grain, rollup, time_zone AS "timeZone" FROM metrics
-     WHERE archived_at IS NULL AND EXISTS (
+    `${SUMMARY} AND archived_at IS NULL AND EXISTS (
        SELECT FROM unnest(ARRAY[name, slug, description] || synonyms) AS t(s) WHERE strpos(lower(t.s), lower($1)) > 0)
      ORDER BY name, id`,
     [text],
   );
 }
 
-async function visible(tx: Tx, metricId: string) {
-  const [metric] = await tx.query<{ rollup: Rollup; timeZone: string }>(
-    'SELECT rollup, time_zone AS "timeZone" FROM metrics WHERE id = $1',
-    [metricId],
-  );
+export async function getMetric(tx: Tx, metricId: string): Promise<MetricSummary | null> {
+  // Checked first: a bad id would be an error that aborts the whole transaction.
+  if (!pathId.safeParse(metricId).success) return null;
+  const [metric] = await tx.query<MetricSummary>(`${SUMMARY} AND id = $1`, [metricId]);
   return metric ?? null;
 }
 
@@ -65,7 +68,7 @@ export async function getSeries(
   p: Period,
   granularity: 'raw' | 'hour' | 'day',
 ): Promise<Point[] | null> {
-  const metric = await visible(tx, metricId);
+  const metric = await getMetric(tx, metricId);
   if (!metric) return null;
   const range = [metricId, p.from, p.to];
   if (granularity === 'raw') {
@@ -94,7 +97,7 @@ export async function summarize(
   metricId: string,
   p: Period,
 ): Promise<{ value: number | null; count: number } | null> {
-  const metric = await visible(tx, metricId);
+  const metric = await getMetric(tx, metricId);
   if (!metric) return null;
   const [row] = await tx.query<{ value: number | null; count: number }>(
     `${PARTS} SELECT ${COMBINED} AS value, coalesce(sum(count), 0)::int AS count FROM parts`,
@@ -123,6 +126,7 @@ export async function stats(
   metricId: string,
   p: Period,
 ): Promise<{ min: number; max: number; avg: number; buckets: { from: number; to: number; count: number }[] } | null> {
+  if (!(await getMetric(tx, metricId))) return null;
   const rows = await tx.query<{ min: number; max: number; avg: number; bucket: number; count: number }>(
     `WITH points AS (SELECT value FROM datapoints WHERE metric_id = $1 AND ts >= $2 AND ts < $3),
        s AS (SELECT min(value) AS min, max(value) AS max, avg(value) AS avg FROM points)
