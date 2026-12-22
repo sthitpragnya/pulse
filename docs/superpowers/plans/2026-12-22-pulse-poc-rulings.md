@@ -188,6 +188,14 @@ later ruling changed an earlier one, only the current rule is written here.
 - **R57 (Connectors, Pipeline).** `FetchSource` throws `SourceError` (`src/contracts/connector.ts`) when the reason may be
   shown. Pipeline stores that `reason` in `last_error`; for any other error it stores `Fetch failed` and logs the error.
   The route that creates or edits a rule refuses `for_minutes` on day and week metrics.
+- **R66 (Pipeline).** A day or week value is judged only when it was read after its period had ended and settled.
+  `datapoints.created_at` holds when the value was last read, and is set again on every write. A personal rule fires, and
+  opens an alert, only while its person has level 2 or more.
+- **R67 (Connectors).** A generic metric with day or week grain needs a `timestampPath`; without one the edit, create and
+  preview answer `invalid`. A number that is just the current state, such as MRR, is an `instant` metric read once a day.
+- **R68 (Pipeline, Task 16).** The worker starts the fetch tick without waiting for it, so a hanging tool never delays
+  alerts, digests or other fetches; on shutdown it waits for running fetches to end. A failing source waits longer after
+  each failure, counted from when the fetch ended.
 - **R64 (Ask).** The number guard exempts no metric name. A name that holds a digit, a number word or a percent sign, such
   as `p95 latency`, reaches a reply only through a reference that the server fills in. This replaces the plan's rule that
   visible names are removed before the check.
