@@ -215,6 +215,13 @@ later ruling changed an earlier one, only the current rule is written here.
   the settle time and one day, whichever is earlier, so the last settled period is always read again. This may pass the
   7-day cap. A `for_minutes` run ends at a silence longer than 3 times the cadence or 3 times the usual spacing of the
   metric's recent points, whichever is longer.
+- **R87 (Pipeline).** A rate limit is not a failed attempt: the message keeps its attempts, and everything that waits for
+  the same organization waits until `retryAfter`. Alerts and "resolved" messages go before digests; `pulse_platform` may
+  read `outbox.kind` for that. A digest more than 6 hours old is skipped. Finished outbox rows are deleted after 90 days,
+  except those of a firing alert.
+- **R88 (Pipeline).** Days on Home, in digests and on the metric page are days in the metric's zone, and a value that has not
+  settled is marked `early figure` everywhere. Changing a metric's zone rebuilds its daily totals from the raw values
+  that are kept.
 - **R74 (Connectors).** A connector is told the metric's zone: `window.timeZone`, for `fetch` and for the preview, whose
   request takes an optional `timeZone`. A date or time without an offset is read in that zone. A whole number is read as
   Unix time, in seconds or milliseconds. A day or week metric on a connector that cannot tell its own zone needs a
