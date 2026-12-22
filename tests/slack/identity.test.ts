@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolvePerson } from '../../src/slack/identity.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
+import { createAccount } from '../helpers/seed.ts';
 import * as f from './helpers.ts';
 
 vi.mock('@slack/web-api', async (original) => (await import('./fake.ts')).mockWebApi(await original()));
@@ -139,6 +140,28 @@ describe('resolvePerson', () => {
     f.slack.teams.get(team)!.users.get(user)!.profile.email = next.email;
     await age(o);
     expect(await resolvePerson(deps, team, user)).toEqual({ orgId: o.org, personId: next.id });
+  });
+
+  it('lets a refused user in within minutes of accepting an invitation, without a second note', async () => {
+    const { o, team, deps } = await setup();
+    const invited = await f.addPerson(t, o, { status: 'invited' });
+    const user = f.addUser(team, invited.email);
+    const wait = (minutes: number) =>
+      t.db.asOrg(o.org, (tx) =>
+        tx.query('UPDATE slack_identities SET checked_at = checked_at - make_interval(mins => $1)', [minutes]),
+      );
+    await resolvePerson(deps, team, user);
+    await wait(6);
+    expect(await resolvePerson(deps, team, user)).toHaveProperty('refused');
+    expect(f.slack.of('users.info')).toHaveLength(2);
+    const account = await createAccount(t.db, invited.email);
+    await t.db.asOrg(o.org, (tx) =>
+      tx.query("UPDATE persons SET status = 'active', account_id = $2 WHERE id = $1", [invited.id, account]),
+    );
+    expect(await resolvePerson(deps, team, user)).toHaveProperty('refused'); // still within the 5 minutes
+    await wait(6);
+    expect(await resolvePerson(deps, team, user)).toEqual({ orgId: o.org, personId: invited.id });
+    expect(f.slack.of('chat.postMessage')).toHaveLength(1);
   });
 
   it('keeps one Slack user id in two workspaces separate', async () => {

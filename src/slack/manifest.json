@@ -31,7 +31,7 @@
   "settings": {
     "event_subscriptions": {
       "request_url": "https://pulse.example.com/slack/events",
-      "bot_events": ["app_mention", "app_uninstalled", "message.im"]
+      "bot_events": ["app_mention", "app_uninstalled", "message.im", "tokens_revoked"]
     },
     "interactivity": { "is_enabled": true, "request_url": "https://pulse.example.com/slack/interactions" },
     "org_deploy_enabled": false,

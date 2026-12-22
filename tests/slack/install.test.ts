@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { resolvePerson } from '../../src/slack/identity.ts';
 import { createMessenger } from '../../src/slack/messenger.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
+import { testApp } from '../helpers/app.ts';
 import * as f from './helpers.ts';
 
 vi.mock('@slack/web-api', async (original) => (await import('./fake.ts')).mockWebApi(await original()));
@@ -227,6 +228,68 @@ describe('GET /api/admin/slack', () => {
     expect(body).not.toContain('xoxb');
     expect(JSON.parse(body).workspaces).toEqual([expect.objectContaining({ teamId: team, removedAt: null })]);
     expect((await f.appFor(t, f.session(o, person.id)).app.request('/api/admin/slack')).status).toBe(403);
+  });
+});
+
+const audits = (o: f.Org) =>
+  t.db.asOrg(o.org, (tx) =>
+    tx.query<{ actor_person_id: string | null; action: string; detail: object }>(
+      "SELECT actor_person_id, action, detail FROM audit_log WHERE action LIKE 'slack.%' ORDER BY at",
+    ),
+  );
+
+describe('workspace name (R61)', () => {
+  it('stores it, updates it on reinstall and lists it with whether an app is set up', async () => {
+    const o = await f.newOrg(t);
+    const team = await f.installed(t, o);
+    const list = async (app = f.appFor(t, f.session(o)).app) => (await app.request('/api/admin/slack')).json();
+    expect(await list()).toMatchObject({ configured: true, workspaces: [{ name: 'Invented Co' }] });
+    f.slack.teams.get(team)!.name = 'Renamed Co';
+    f.expectSuccess(await f.install(t, o, team));
+    expect(await list()).toMatchObject({ workspaces: [{ name: 'Renamed Co' }] });
+    expect((await audits(o)).at(-1)).toMatchObject({ detail: { name: 'Renamed Co' } });
+    const bare = testApp({ db: t.db, as: f.session(o) }).app;
+    expect(await list(bare)).toMatchObject({ configured: false, workspaces: [{ name: 'Renamed Co' }] });
+  });
+});
+
+describe('removal noticed by Slack (R58)', () => {
+  const revoked = (teamId: string, tokens: object) =>
+    JSON.stringify({ type: 'event_callback', team_id: teamId, event_id: `Ev${teamId}${Object.keys(tokens)}`,
+      event: { type: 'tokens_revoked', tokens } });
+  const entry = (reason: string) => ({
+    actor_person_id: null,
+    action: 'slack.uninstall',
+    detail: { name: 'Invented Co', source: 'slack', reason },
+  });
+
+  it('audits an uninstall with no actor', async () => {
+    const o = await f.newOrg(t);
+    const team = await f.installed(t, o);
+    await f.post(t, '/slack/events', f.uninstallEvent(team));
+    expect((await audits(o)).at(-1)).toEqual(entry('app_uninstalled'));
+  });
+
+  it('removes the install when our bot token is revoked, not for a user token', async () => {
+    const o = await f.newOrg(t);
+    const person = await f.addPerson(t, o);
+    const team = await f.installed(t, o);
+    await resolvePerson(f.appFor(t).deps, team, f.addUser(team, person.email));
+    await f.post(t, '/slack/events', revoked(team, { oauth: ['U1'] }));
+    expect((await f.workspaces(t, o))[0]!.removed_at).toBeNull();
+    await f.post(t, '/slack/events', revoked(team, { bot: ['UBOT'] }));
+    expect((await f.workspaces(t, o))[0]!.removed_at).not.toBeNull();
+    expect(await f.identities(t, o)).toEqual([]);
+    expect((await audits(o)).at(-1)).toEqual(entry('tokens_revoked'));
+  });
+
+  it('audits a token found revoked while sending with no actor', async () => {
+    const o = await f.newOrg(t);
+    const person = await f.addPerson(t, o);
+    const team = await f.installed(t, o);
+    f.slack.revoked.set(f.tokenOf(team), 'token_revoked');
+    await createMessenger(f.appFor(t).deps).sendDm(person.id, msg);
+    expect((await audits(o)).at(-1)).toEqual(entry('token_revoked'));
   });
 });
 

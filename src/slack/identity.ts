@@ -28,7 +28,10 @@ export function refusal(user: SlackUser, teamId: string): string | null {
 
 type Result = { orgId: string; personId: string } | { refused: string };
 
-/** Who a Slack user is in the organization that owns the workspace. Slack is re-read after an hour; status always. */
+/**
+ * Who a Slack user is in the organization that owns the workspace. Status is read always; Slack again after an hour,
+ * or after 5 minutes when the answer was a refusal, so that accepting an invitation soon lets them in.
+ */
 export async function resolvePerson(deps: AppDeps, teamId: string, slackUserId: string): Promise<Result> {
   const workspace = await liveWorkspace(deps, teamId);
   if (!workspace || !/^\w{1,64}$/.test(slackUserId)) return { refused: 'no_install' };
@@ -38,7 +41,8 @@ export async function resolvePerson(deps: AppDeps, teamId: string, slackUserId: 
     tx.query<{ personId: string | null; active: boolean }>(
       `SELECT i.person_id AS "personId", coalesce(p.status = 'active', false) AS active
        FROM slack_identities i LEFT JOIN persons p ON p.id = i.person_id
-       WHERE i.team_id = $1 AND i.slack_user_id = $2 AND i.checked_at > now() - interval '1 hour'`,
+       WHERE i.team_id = $1 AND i.slack_user_id = $2
+         AND i.checked_at > now() - CASE WHEN p.status = 'active' THEN interval '1 hour' ELSE interval '5 minutes' END`,
       [teamId, slackUserId],
     ),
   );

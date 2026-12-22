@@ -15,7 +15,7 @@ export type SlackUser = {
 export type Call = { method: string; token: string | undefined; args: any; options: any };
 
 export const slack = {
-  teams: new Map<string, { token: string; users: Map<string, SlackUser> }>(),
+  teams: new Map<string, { token: string; users: Map<string, SlackUser>; name?: string }>(),
   codes: new Map<string, string>(), // OAuth code -> team id
   calls: [] as Call[],
   /** method -> error thrown by every later call, until removed */
@@ -46,7 +46,7 @@ function answer(method: string, token: string | undefined, args: any): any {
       access_token: slack.teams.get(teamId)!.token,
       token_type: 'bot',
       bot_user_id: 'UBOT',
-      team: { id: teamId, name: 'Invented Co' },
+      team: { id: teamId, name: slack.teams.get(teamId)!.name ?? 'Invented Co' },
     };
   }
   if (token && slack.revoked.has(token)) throw platformError(slack.revoked.get(token)!);

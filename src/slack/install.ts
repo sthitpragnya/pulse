@@ -55,20 +55,20 @@ export async function liveWorkspace(deps: AppDeps, teamId: string): Promise<Work
 }
 
 /**
- * In asOrg. Removes the install, its token and its identities (R47). Nobody is signed in when Slack reports this, so
- * the audit entry names whoever installed it and says that Slack was the source. With `encrypted`, only if the
- * install still has that token: a failure with an old one must not undo a reinstall.
+ * In asOrg. Removes the install, its token and its identities (R47). Slack reports this, so the audit entry has no
+ * actor (R58). With `encrypted`, only if the install still has that token: a failure with an old one must not undo a
+ * reinstall.
  */
 export async function uninstall(tx: Tx, workspaceId: string, reason: string, encrypted?: Buffer): Promise<void> {
-  const [row] = await tx.query<{ team_id: string; installed_by: string }>(
+  const [row] = await tx.query<{ team_id: string; name: string | null }>(
     `UPDATE slack_workspaces SET removed_at = now(), bot_token_encrypted = NULL
      WHERE id = $1 AND removed_at IS NULL AND ($2::bytea IS NULL OR bot_token_encrypted = $2)
-     RETURNING team_id, installed_by`,
+     RETURNING team_id, name`,
     [workspaceId, encrypted ?? null],
   );
   if (!row) return;
   await tx.query('DELETE FROM slack_identities WHERE team_id = $1', [row.team_id]);
-  await audit(tx, row.installed_by, 'slack.uninstall', row.team_id, { source: 'slack', reason });
+  await audit(tx, null, 'slack.uninstall', row.team_id, { name: row.name, source: 'slack', reason });
 }
 export const revoke = (deps: AppDeps, w: Workspace) =>
   deps.db.asOrg(w.orgId, (tx) => uninstall(tx, w.id, 'token_revoked', w.encrypted));
@@ -101,16 +101,17 @@ export async function completeInstall(deps: AppDeps, orgId: string, personId: st
     }),
   );
   const teamId = result.team?.id;
+  const name = result.team?.name ?? null;
   const token = result.access_token;
   if (!teamId || !token) throw new SlackError('no_team'); // an org-wide install has no team
   await deps.db.asOrg(orgId, async (tx) => {
     await requireAdmin(tx, personId);
     await tx.query(
-      `INSERT INTO slack_workspaces (org_id, team_id, bot_token_encrypted, installed_by) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (org_id, team_id) DO UPDATE
-       SET bot_token_encrypted = EXCLUDED.bot_token_encrypted, installed_by = EXCLUDED.installed_by, removed_at = NULL`,
-      [orgId, teamId, encryptJson(token, aad(orgId, teamId)), personId],
+      `INSERT INTO slack_workspaces (org_id, team_id, name, bot_token_encrypted, installed_by) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (org_id, team_id) DO UPDATE SET name = EXCLUDED.name,
+         bot_token_encrypted = EXCLUDED.bot_token_encrypted, installed_by = EXCLUDED.installed_by, removed_at = NULL`,
+      [orgId, teamId, name, encryptJson(token, aad(orgId, teamId)), personId],
     );
-    await audit(tx, personId, 'slack.install', teamId);
+    await audit(tx, personId, 'slack.install', teamId, { name });
   });
 }

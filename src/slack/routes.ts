@@ -74,11 +74,11 @@ export function routes(deps: AppDeps): Hono {
     const workspaces = await deps.db.asOrg(orgId, async (tx) => {
       await requireAdmin(tx, personId);
       return tx.query(
-        `SELECT id, team_id AS "teamId", installed_by AS "installedBy", created_at AS "createdAt",
+        `SELECT id, team_id AS "teamId", name, installed_by AS "installedBy", created_at AS "createdAt",
            removed_at AS "removedAt" FROM slack_workspaces ORDER BY created_at`,
       );
     });
-    return reply(c, 'GET /api/admin/slack', { workspaces });
+    return reply(c, 'GET /api/admin/slack', { configured: !!deps.env.slack, workspaces });
   });
 
   // Nothing of a request from Slack is read before its signature holds.
@@ -107,7 +107,9 @@ export function routes(deps: AppDeps): Hono {
     const body = (await parseBody(c, api['POST /slack/events'].request)) as Record<string, any>;
     if (body.type === 'url_verification') return reply(c, 'POST /slack/events', { challenge: body.challenge });
     const { team_id: teamId, event_id: eventId, event } = body;
-    if (body.type === 'event_callback' && event?.type === 'app_uninstalled') {
+    // Slack only reports our own app's tokens, so any revoked bot token is ours.
+    const gone = event?.type === 'app_uninstalled' || (event?.type === 'tokens_revoked' && event.tokens?.bot?.length > 0);
+    if (body.type === 'event_callback' && gone) {
       const workspace = await liveWorkspace(deps, String(teamId));
       if (workspace && typeof eventId === 'string' && /^\w{1,100}$/.test(eventId)) {
         await deps.db.asOrg(workspace.orgId, async (tx) => {
@@ -116,7 +118,7 @@ export function routes(deps: AppDeps): Hono {
             'INSERT INTO slack_events (event_id, org_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING event_id',
             [eventId, workspace.orgId],
           );
-          if (fresh.length) await uninstall(tx, workspace.id, 'app_uninstalled');
+          if (fresh.length) await uninstall(tx, workspace.id, event.type);
         });
       }
     }
