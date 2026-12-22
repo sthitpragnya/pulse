@@ -26,6 +26,9 @@ describe('formatValue', () => {
     [3.5, 'days', '3.5 days'],
     [0, 'days', '0 days'],
     [-2, 'days', '-2 days'],
+    [0.999, 'days', '1 day'], // says what it prints
+    [1.001, 'days', '1 day'],
+    [-0.999, 'days', '-1 day'],
     [1234.5, 'currency:USD', '$1,234.50'],
     [0, 'currency:USD', '$0.00'],
     [-1234.5, 'currency:USD', '-$1,234.50'],

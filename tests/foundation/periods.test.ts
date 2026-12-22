@@ -159,6 +159,33 @@ describe('same-day-last-month at a month boundary', () => {
   });
 });
 
+describe('same-day-last-month keeps the length of a multi-day period (R26)', () => {
+  it.each<[Name, string, string, string]>([
+    ['last-7d', '2026-04-03T12:00Z', '2026-02-24T00:00Z', '2026-03-03T00:00Z'],
+    ['last-7d', '2026-03-31T12:00Z', '2026-02-22T00:00Z', '2026-03-01T00:00Z'],
+    ['last-30d', '2026-03-31T12:00Z', '2026-01-30T00:00Z', '2026-03-01T00:00Z'],
+    ['this-week', '2026-04-01T12:00Z', '2026-02-27T00:00Z', '2026-03-01T12:00Z'],
+    ['last-week', '2026-04-06T12:00Z', '2026-02-27T00:00Z', '2026-03-06T00:00Z'],
+    ['last-7d', NOW, '2026-11-15T00:00Z', '2026-11-22T00:00Z'],
+  ])('%s resolved at %s', (name, now, from, to) => {
+    expect(compared(name, 'same-day-last-month', 'UTC', now)).toEqual(span(from, to));
+  });
+
+  it('keeps the length when the end of this week falls on a day the month lacks', () => {
+    const current = resolve('this-week', 'UTC', '2026-03-31T12:00Z');
+    const before = comparisonPeriod(current, 'this-week', 'same-day-last-month', 'UTC');
+    expect(hours(before)).toBe(hours(current));
+    expect(before.to.getTime()).toBeGreaterThanOrEqual(Date.parse('2026-02-28T12:00Z'));
+    expect(before.to.getTime()).toBeLessThanOrEqual(Date.parse('2026-03-01T00:00Z'));
+  });
+
+  it('keeps wall-clock days across a clock change', () => {
+    expect(compared('last-7d', 'same-day-last-month', 'America/New_York', '2026-04-09T12:00Z')).toEqual(
+      span('2026-03-02T05:00Z', '2026-03-09T04:00Z'),
+    );
+  });
+});
+
 describe('canonicalTimeZone (R19)', () => {
   // Every name in this Node's list that Postgres 17 here refuses.
   const RENAMED: Record<string, string> = {

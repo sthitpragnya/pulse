@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { audit, Forbidden, NotFound, requireAdmin, requireLevel } from '../../src/contracts/access.ts';
-import { api } from '../../src/contracts/api.ts';
+import { api, pathId } from '../../src/contracts/api.ts';
 import type { AppDeps } from '../../src/contracts/deps.ts';
 import { createApp } from '../../src/server/app.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
@@ -272,5 +272,89 @@ describe('no response can carry a credential value', () => {
     // The connector catalogue describes which fields to ask for; neither of these is a value.
     const described = route === 'GET /api/admin/connectors' ? ['credentialFields', 'secret'] : [];
     expect(names.filter((n) => /credential|secret|token|password|api_?key/i.test(n) && !described.includes(n))).toEqual([]);
+  });
+});
+
+describe('admin metrics carry owners and rules (R31)', () => {
+  const patch = api['PATCH /api/admin/metrics/:id'].request;
+
+  it('takes optional owners and default rules in the PATCH', () => {
+    const change = {
+      ownerIds: [randomUUID()],
+      rules: [
+        { kind: 'threshold', op: '>', threshold: 5, forMinutes: 0 },
+        { kind: 'stale', staleMinutes: 60 },
+      ],
+    };
+    expect(patch.parse(change)).toEqual(change);
+    expect(patch.parse({ ownerIds: [], rules: [] })).toEqual({ ownerIds: [], rules: [] });
+    expect(patch.parse({})).toEqual({});
+    expect(patch.safeParse({ ownerIds: ['nope'] }).success).toBe(false);
+  });
+
+  it.each(['GET /api/admin/metrics', 'POST /api/admin/metrics', 'PATCH /api/admin/metrics/:id'] as const)(
+    '%s returns ownerIds',
+    (route) => {
+      const { properties } = JSON.parse(JSON.stringify(z.toJSONSchema(api[route].response, { io: 'output' })));
+      const metric = route.startsWith('GET') ? properties.metrics.items : properties.metric;
+      expect(metric.required).toContain('ownerIds');
+    },
+  );
+});
+
+it('says on /api/me whether Slack is linked (R31)', () => {
+  const { response } = api['GET /api/me'];
+  const me = { email: 'a@b.test', name: 'A', person: null, orgs: [] };
+  expect(response.safeParse({ ...me, slackLinked: false }).success).toBe(true);
+  expect(response.safeParse({ ...me, slackLinked: true }).success).toBe(true);
+  expect(response.safeParse(me).success).toBe(false);
+});
+
+describe('value and change say their period (R33)', () => {
+  const schema = (route: 'GET /api/home' | 'GET /api/metrics/:id') =>
+    JSON.parse(JSON.stringify(z.toJSONSchema(api[route].response, { io: 'output' }))).properties;
+
+  it('on Home and on the metric page', () => {
+    expect(schema('GET /api/home').metrics.items.required).toContain('periodLabel');
+    expect(schema('GET /api/metrics/:id').metric.required).toContain('periodLabel');
+  });
+});
+
+describe('audit page (R33)', () => {
+  const { request } = api['GET /api/admin/audit'];
+
+  it('takes a cursor of time and id, and an action filter', () => {
+    const query = { before: '2026-12-22T00:00:00.000Z', beforeId: randomUUID(), action: 'grant.create' };
+    expect(request.parse({ ...query, limit: '50' })).toEqual({ ...query, limit: 50 });
+    expect(request.parse({})).toEqual({});
+    expect(request.safeParse({ ...query, beforeId: 'nope' }).success).toBe(false);
+  });
+});
+
+describe('text that the database would refuse (R33)', () => {
+  const nul = 'a\0b';
+  const uuid = randomUUID();
+
+  it.each<[keyof typeof api, (s: string) => object]>([
+    ['POST /auth/signup', (s) => ({ email: 'a@b.test', name: s, password: 'x'.repeat(12) })],
+    ['POST /api/orgs', (s) => ({ name: s })],
+    ['POST /api/admin/groups', (s) => ({ name: s })],
+    ['POST /api/admin/labels', (s) => ({ name: s, restricted: false })],
+    ['PATCH /api/metrics/:id', (s) => ({ description: s })],
+    ['PATCH /api/metrics/:id', (s) => ({ synonyms: [s] })],
+    ['GET /api/metrics', (s) => ({ q: s })],
+    ['GET /api/admin/audit', (s) => ({ action: s })],
+    ['POST /api/admin/connections', (s) => ({ kind: 'generic', name: s, credentials: {} })],
+    ['PATCH /api/admin/metrics/:id', (s) => ({ name: s })],
+    ['POST /api/ask', (s) => ({ question: s, metricId: uuid })],
+  ])('%s refuses a NUL character', (route, request) => {
+    expect(api[route].request.safeParse(request('ab')).success).toBe(true);
+    expect(api[route].request.safeParse(request(nul)).success).toBe(false);
+  });
+
+  it('exports the schema for an id in a path', () => {
+    const id = randomUUID();
+    expect(pathId.parse(id)).toBe(id);
+    for (const bad of ['', 'nope', `${id}x`, undefined]) expect(pathId.safeParse(bad).success).toBe(false);
   });
 });

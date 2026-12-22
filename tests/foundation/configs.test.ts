@@ -157,6 +157,7 @@ describe('admin metric routes', () => {
     lastError: null,
     pausedReason: null,
     config: good,
+    ownerIds: [randomUUID()],
   };
   const pasted = [
     { ...good, headers: [{ name: 'Authorization', value: KEY }] },
@@ -189,5 +190,105 @@ describe('admin metric routes', () => {
       expect(api['PATCH /api/admin/metrics/:id'].request.safeParse({ config }).success).toBe(false);
       expect(preview.safeParse({ connectionId: randomUUID(), config, grain: 'day', rollup: 'sum' }).success).toBe(false);
     }
+  });
+});
+
+describe('bypasses closed (R32)', () => {
+  const header = (name: string, value: string) => ok({ headers: [{ name, value }] });
+  const query = (text: string) => ok({ url: `https://example.com/x?${text}` });
+  const bodyOf = (value: object) => ok({ body: JSON.stringify(value) });
+
+  it.each([
+    `Bearer ${KEY} {{secret:a}}`,
+    `${KEY}{{secret:a}}`,
+    `{{secret:a}}${KEY}`,
+    `Token ${KEY} {{secret:a}}`,
+  ])('refuses %j under a sensitive name: a reference does not cover what is pasted beside it', (value) => {
+    expect(header('Authorization', value)).toBe(false);
+    expect(query(`api_key=${encodeURIComponent(value)}`)).toBe(false);
+    expect(bodyOf({ token: value })).toBe(false);
+  });
+
+  it.each(['{{secret:a}}', 'Bearer {{secret:a}}', 'Basic {{secret:a}}', 'Token {{secret:a}}'])(
+    'accepts %j under a sensitive name',
+    (value) => {
+      expect(header('Authorization', value)).toBe(true);
+      expect(query(`api_key=${encodeURIComponent(value)}`)).toBe(true);
+      expect(bodyOf({ token: value })).toBe(true);
+    },
+  );
+
+  it.each(['X-Credential', 'Passwd', 'X-Pwd', 'X-Signature', 'Signature', 'Sig', 'Code'])(
+    'refuses a pasted value in the %s header',
+    (name) => {
+      expect(header(name, KEY)).toBe(false);
+      expect(header(name, '{{secret:a}}')).toBe(true);
+    },
+  );
+
+  it.each(['sig', 'SIG', 'signature', 'pwd', 'passwd', 'code', 'credential'])('refuses a pasted ?%s=', (name) => {
+    expect(query(`a=1&${name}=${KEY}`)).toBe(false);
+    expect(query(`a=1&${name}={{secret:a}}`)).toBe(true);
+  });
+
+  it.each(['credential', 'credentials', 'passwd', 'db_pwd'])('refuses a pasted %s in the body', (name) => {
+    expect(bodyOf({ [name]: KEY })).toBe(false);
+    expect(bodyOf({ outer: { [name]: '{{secret:a}}' } })).toBe(true);
+  });
+
+  it.each(['Bearer', 'Basic', 'bearer'])('refuses any header value starting "%s " without a reference', (scheme) => {
+    expect(header('X-Foo', `${scheme} ${KEY}`)).toBe(false);
+    expect(header('X-Foo', `${scheme} {{secret:a}}`)).toBe(true);
+  });
+
+  it('still takes ordinary values under similar names', () => {
+    for (const name of ['X-Request-Code-Version', 'Accept-Encoding', 'X-Design', 'X-Author']) {
+      expect(header(name, 'x'), name).toBe(true);
+    }
+    for (const value of ['Basic', 'Bearerless', 'a basic plan']) expect(header('X-Plan', value), value).toBe(true);
+    for (const name of ['codec', 'zipcode', 'country_code', 'design', 'signal', 'author']) {
+      expect(query(`${name}=x`), name).toBe(true);
+      expect(bodyOf({ [name]: 'x' }), name).toBe(true);
+    }
+  });
+
+  it('keeps refusing names that hold auth', () => {
+    for (const name of ['auth', 'Authorization', 'x-auth-user', 'oauth', 'Proxy-Authorization']) {
+      expect(header(name, KEY), name).toBe(false);
+    }
+  });
+
+  it.each([`https://admin:${KEY}@grafana.example/d/1`, `https://${KEY}@grafana.example/d/1`])(
+    'refuses the source URL %s',
+    (sourceUrl) => {
+      const create = api['POST /api/admin/metrics'].request.shape.sourceUrl;
+      expect(create.safeParse(sourceUrl).success).toBe(false);
+      expect(api['PATCH /api/admin/metrics/:id'].request.safeParse({ sourceUrl }).success).toBe(false);
+    },
+  );
+
+  it('still takes an ordinary source URL, or none', () => {
+    const patch = api['PATCH /api/admin/metrics/:id'].request;
+    for (const sourceUrl of ['https://grafana.example/d/1?orgId=2', 'http://grafana.example/', null]) {
+      expect(patch.safeParse({ sourceUrl }).success).toBe(true);
+    }
+  });
+});
+
+describe('generic body edge cases (R33)', () => {
+  it.each(['{"id":12345678901234567890}', '[-12345678901234567890]', '{"a":{"b":9007199254740993}}'])(
+    'refuses %s rather than change the number',
+    (body) => expect(ok({ body })).toBe(false),
+  );
+
+  it('keeps the largest exact integer as it is', () => {
+    const body = '{"id":9007199254740991}';
+    expect(genericConfig.parse({ ...good, body }).body).toBe(body);
+  });
+
+  it('refuses a very deeply nested body without throwing', () => {
+    const body = '['.repeat(10_000) + ']'.repeat(10_000);
+    expect(ok({ body })).toBe(false);
+    expect(ok({ body: '{"a":'.repeat(3000) + '1' + '}'.repeat(3000) })).toEqual(expect.any(Boolean));
   });
 });

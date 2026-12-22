@@ -26,19 +26,19 @@ describe('web app', () => {
     });
     const res = await app.request('/boom');
     expect(res.status).toBe(500);
-    expect(await res.text()).toBe('Internal Server Error');
+    expect(await res.json()).toEqual({ error: 'internal' }); // R30
     expect(JSON.parse(out)).toMatchObject({ msg: 'request failed', error: { message: 'insert failed' } });
     expect(out).not.toContain('a@b.test');
   });
 
-  it('passes an HTTPException through', async () => {
+  it('keeps the status of an HTTPException in the common body (R30)', async () => {
     const app = createApp({} as AppDeps);
     app.get('/no', () => {
       throw new HTTPException(403, { message: 'not yours' });
     });
     const res = await app.request('/no');
     expect(res.status).toBe(403);
-    expect(await res.text()).toBe('not yours');
+    expect(await res.json()).toMatchObject({ error: 'forbidden' });
   });
 });
 

@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { compare, findMetrics, getSeries, stats, summarize } from '../../src/metrics/query.ts';
+import { comparisonPeriod, resolvePeriod, type PeriodName } from '../../src/metrics/periods.ts';
+import { compare, findMetrics, getMetric, getSeries, stats, summarize } from '../../src/metrics/query.ts';
 import type { Tx } from '../../src/lib/db.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
 import { insert, seedPersonas, type Personas } from '../helpers/seed.ts';
@@ -323,16 +324,17 @@ describe('findMetrics', () => {
 
 describe('hidden metrics', () => {
   const range = period(new Date('2026-12-01T00:00Z'), new Date('2026-12-04T00:00Z'));
-  const everything = (tx: Tx, id: string) =>
-    Promise.all([
-      getSeries(tx, id, range, 'raw'),
-      getSeries(tx, id, range, 'hour'),
-      getSeries(tx, id, range, 'day'),
-      summarize(tx, id, range),
-      compare(tx, id, range, range),
-      stats(tx, id, range),
-    ]);
-  const nothing = Array(6).fill(null);
+  // One after the other: a transaction has one connection.
+  const everything = async (tx: Tx, id: string) => [
+    await getSeries(tx, id, range, 'raw'),
+    await getSeries(tx, id, range, 'hour'),
+    await getSeries(tx, id, range, 'day'),
+    await summarize(tx, id, range),
+    await compare(tx, id, range, range),
+    await stats(tx, id, range),
+    await getMetric(tx, id),
+  ];
+  const nothing = Array(7).fill(null);
 
   it.each([
     ['junior', 'mrr'],
@@ -363,5 +365,79 @@ describe('hidden metrics', () => {
   it('shows the same metrics to those who have a grant', async () => {
     expect(await search(p.rev, `mrr name ${p.tag}`)).toEqual([p.mrr]);
     expect((await as(p.rev, (tx) => summarize(tx, p.mrr, range)))!.count).toBeGreaterThan(0);
+  });
+
+  it('gives nulls and no results in asOrg, where row security does not check grants', async () => {
+    await t.db.asOrg(p.org, async (tx) => {
+      expect(await everything(tx, p.mrr)).toEqual(nothing);
+      expect(await everything(tx, p.signups)).toEqual(nothing);
+      expect(await findMetrics(tx, '')).toEqual([]);
+      expect(await findMetrics(tx, 'mrr')).toEqual([]);
+    });
+  });
+
+  it.each(['', 'nope', "1' OR '1'='1", '00000000-0000-0000-0000-00000000000g', 'a\0b'])(
+    'gives nulls for the id %j and leaves the transaction usable',
+    async (id) => {
+      await junior(async (tx) => {
+        expect(await everything(tx, id)).toEqual(nothing);
+        expect(await tx.query('SELECT 1 AS one')).toEqual([{ one: 1 }]);
+      });
+    },
+  );
+
+  it('finds nothing for text with a NUL, without failing', async () => {
+    await junior(async (tx) => {
+      expect(await findMetrics(tx, 'mrr\0')).toEqual([]);
+      expect(await findMetrics(tx, '\0')).toEqual([]);
+      expect(await tx.query('SELECT 1 AS one')).toEqual([{ one: 1 }]);
+    });
+  });
+});
+
+describe('getMetric and MetricSummary (R31)', () => {
+  it('give the description and synonyms along with the rest', async () => {
+    const id = await metric({
+      slug: 'summary-probe',
+      name: 'Summary Probe',
+      description: 'What it means',
+      synonyms: ['probe', 'summary'],
+      grain: 'day',
+      time_zone: 'Asia/Kolkata',
+    });
+    const summary = {
+      id,
+      slug: 'summary-probe',
+      name: 'Summary Probe',
+      description: 'What it means',
+      synonyms: ['probe', 'summary'],
+      unit: 'count',
+      grain: 'day',
+      rollup: 'sum',
+      timeZone: 'Asia/Kolkata',
+    };
+    expect(await junior((tx) => getMetric(tx, id))).toEqual(summary);
+    expect(await junior((tx) => findMetrics(tx, 'summary-probe'))).toEqual([summary]);
+    expect(await as(p.priya, (tx) => getMetric(tx, id))).toBeNull();
+  });
+});
+
+describe('a month earlier over flat data (R26)', () => {
+  let flat: string;
+  beforeAll(async () => {
+    const start = Date.parse('2026-01-01T06:00Z');
+    flat = await metric({}, Array.from({ length: 110 }, (_, i) => [new Date(start + i * DAY), 100] as [Date, number]));
+  });
+
+  it.each<[PeriodName, string, number]>([
+    ['last-7d', '2026-04-03T12:00Z', 700],
+    ['last-7d', '2026-03-31T12:00Z', 700],
+    ['last-30d', '2026-03-31T12:00Z', 3000],
+    ['this-week', '2026-04-01T12:00Z', 300],
+    ['last-week', '2026-04-06T12:00Z', 700],
+  ])('%s at %s shows no change', async (name, now, total) => {
+    const current = resolvePeriod(name, 'UTC', new Date(now));
+    const before = comparisonPeriod(current, name, 'same-day-last-month', 'UTC');
+    expect(await junior((tx) => compare(tx, flat, current, before))).toEqual({ a: total, b: total, deltaPct: 0 });
   });
 });

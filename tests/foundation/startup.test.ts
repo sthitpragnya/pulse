@@ -9,6 +9,7 @@ const prod = {
   NODE_ENV: 'production',
   DATABASE_URL: 'postgres://x',
   PULSE_MASTER_KEY: Buffer.alloc(32, 1).toString('base64'),
+  PULSE_BASE_URL: 'https://pulse.example.com',
 };
 
 describe('loadEnv', () => {
