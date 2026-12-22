@@ -223,28 +223,25 @@ later ruling changed an earlier one, only the current rule is written here.
   read `outbox.kind` for that. A digest more than 6 hours old is skipped. Finished outbox rows are deleted after 90 days,
   except those of a firing alert.
 - **R88 (Pipeline).** Days on Home, in digests and on the metric page are days in the metric's zone, and a value that has not
-  settled is marked `early figure` everywhere. When a metric's zone changes and its points
-  stay where they are (R94), its daily totals are rebuilt from the raw values, except for the two oldest days with raw
-  values, which keep their totals. When the points move, the totals are already right and nothing is rebuilt.
+  settled is marked `early figure` everywhere.
 - **R90 (Pipeline).** An alert keeps the condition it fired on (`op`, `threshold`, `stale_minutes`, copied to `alerts`), and
   its messages, Home and the metric page say it: `MRR is $600, below $1,000`.
-- **R95 (Task 16).** `rebuildRollups` moves to `src/metrics`, and Connectors' metric PATCH calls it when the zone changed and
-  the points stayed (R88).
+- **R95 (Task 16).** `rebuildRollups` has no use after R94 and is removed when the branches are merged.
 - **R91 (all).** `src/metrics/query.ts` has `summarizeMany`, one query for many metrics and periods, with exactly the values
   of `summarize`. Pipeline adds it.
 - **R74 (Connectors).** A connector is told the metric's zone: `window.timeZone`, for `fetch` and for the preview, whose
   request takes an optional `timeZone`. A date or time without an offset is read in that zone. A whole number is read as
   Unix time, in seconds or milliseconds. A day or week metric on a connector that cannot tell its own zone needs a
   `timeZone`; without one the answer is `invalid`, never a silent UTC.
-- **R92 (Connectors).** A connector that knows its own zone decides the metric's zone; a different `timeZone` in a request is
-  `invalid`. When a fetch finds that the source's zone is no longer the metric's, it stores nothing and fails with a
-  reason that says to save the metric again. Saving, or moving the metric to another connection, takes the new zone.
-- **R94 (Connectors).** When the zone of a day or week metric changes, for any connector and any reason, and every stored
-  point stands at the start of a local day in the old zone, the points move to the start of the same date in the new one,
-  in the same transaction. Otherwise they are real moments and stay. The points of the last 7 days, or
-  of the R73 window when that is longer, are deleted together with their daily totals, moved or not, and the next fetch
-  reads that whole window again. A save that changes the configuration, connection, grain or zone first ends
-  the running fetch's lease, before it locks anything else, so that a late result is dropped.
+- **R92 (Connectors).** A connector that knows its own zone decides the metric's zone. When a fetch finds that the source's
+  zone is no longer the metric's, it stores nothing and fails with a reason that names both zones and says that the
+  metric's zone must be changed.
+- **R94 (Connectors).** A changed zone starts a day or week metric's history again: in one transaction its points, daily
+  totals and open alerts go, and the next fetch reads the last days in the new zone. It happens only when the request
+  names the new `timeZone`; a save that would need it without naming it (another connection, a changed property) answers
+  `invalid` and says so, and a rename never does it. Web asks for confirmation first. Moving old points was tried and
+  dropped: four review rounds each found days doubled or lost. A save that changes the configuration, connection, grain or
+  zone first ends the running fetch's lease, before it locks anything else, so that a late result is dropped.
 - **R93 (Connectors).** A connector may list the grains it supports; others are `invalid`. Google Analytics supports `day` only.
 - **R75 (Connectors).** `createFetchSource` moves the window's start back to the start of its local week, day or, for an
   instant metric, hour, so that a tool that groups by period never replaces a full count with part of one. The preview
