@@ -32,7 +32,7 @@ later ruling changed an earlier one, only the current rule is written here.
 
 ## People, organizations and access
 
-- **R3.** `app.create_org(name, account)` returns the new person's id. It is callable by `pulse_platform` only, and in one
+- **R3.** `app.create_org(name, account, time zone)` returns the new person's id. It is callable by `pulse_platform` only, and in one
   transaction creates the organization, its settings row, the active admin and an audit row. It refuses an account whose
   email is not verified.
 - **R4.** `app.access` and the functions built on it return rows only when the person belongs to the current organization.
