@@ -94,20 +94,47 @@ export function periodStart(t: Date, grain: Grain, timeZone: string): Date {
   return new Date(instant(reading - (reading % 3_600_000), timeZone));
 }
 
+const DAY_MS = 86_400_000;
+
+/** How far back a day or week metric is read again after its points were deleted: 7 days, or the R73 window. */
+export function readBack(to: Date, grain: Grain, settleMinutes: number): Date {
+  const periods = grain === 'week' ? 15 : 3; // two periods and a day
+  return new Date(to.getTime() - Math.max(7 * DAY_MS, periods * DAY_MS + settleMinutes * 60_000));
+}
+
 export function createFetchSource(deps: AppDeps): FetchSource {
   return async (orgId, sourceId, window) => {
     const [source] = await deps.db.asOrg(orgId, (tx) =>
-      tx.query<{ id: string; kind: string; credentials: Buffer | null; config: unknown; grain: Grain; timeZone: string }>(
-        `SELECT c.id, c.kind, c.credentials_encrypted AS credentials, s.config, m.grain, m.time_zone AS "timeZone"
+      tx.query<{
+        id: string;
+        kind: string;
+        credentials: Buffer | null;
+        config: unknown;
+        grain: Grain;
+        timeZone: string;
+        settle: number;
+        lastSuccessAt: Date | null;
+        latest: Date | null;
+      }>(
+        `SELECT c.id, c.kind, c.credentials_encrypted AS credentials, s.config, m.grain, m.time_zone AS "timeZone",
+           m.settle_minutes AS settle, s.last_success_at AS "lastSuccessAt",
+           (SELECT max(ts) FROM datapoints d WHERE d.metric_id = m.id) AS latest
          FROM metric_sources s JOIN connections c ON c.id = s.connection_id JOIN metrics m ON m.id = s.metric_id
          WHERE s.id = $1 AND c.status <> 'removed' AND m.archived_at IS NULL`,
         [sourceId],
       ),
     );
     if (!source?.credentials) throw new SourceError('The metric or its connection was removed');
-    const { grain, timeZone } = source;
+    const { grain, timeZone, latest } = source;
+    let { from } = window;
+    // No stored value as new as the window, as after a change of zone (R94): read from the newest one, within reach.
+    // Without a last success the caller reads far back already.
+    if (grain !== 'instant' && source.lastSuccessAt && (!latest || latest < from)) {
+      const floor = readBack(window.to, grain, source.settle);
+      from = new Date(Math.min(from.getTime(), Math.max(floor.getTime(), latest?.getTime() ?? 0)));
+    }
     return fetchPoints(deps.env, orgId, { ...source, credentials: source.credentials }, source.config, {
-      from: periodStart(window.from, grain, timeZone),
+      from: periodStart(from, grain, timeZone),
       to: window.to,
       timeZone,
     });

@@ -5,7 +5,7 @@ import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
 import { ApiError, audit, NotFound, parseBody, reply, requireAdmin } from '../contracts/access.ts';
 import { api, pathId } from '../contracts/api.ts';
-import { SourceError, type Connector } from '../contracts/connector.ts';
+import { SourceError, type Connector, type Grain } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import type { Tx } from '../lib/db.ts';
@@ -17,6 +17,7 @@ import {
   fetchPoints,
   openCredentials,
   periodStart,
+  readBack,
   sealCredentials,
   secretKeys,
   testConnection,
@@ -208,6 +209,7 @@ async function ownZone(deps: AppDeps, orgId: string, c: StoredConnection): Promi
       reject(new SourceError('The tool took too long to answer')),
     ),
   );
+  late.catch(() => {}); // nobody may be waiting when it fails
   let secrets: string[] = [];
   try {
     const creds = openCredentials(orgId, c);
@@ -255,36 +257,38 @@ const DAY_MS = 86_400_000;
 
 /**
  * What a change of zone does to a day or week metric's points (R94). If every one stands at the start of a local day,
- * each goes to the start of the same date in the new zone; otherwise they are real moments and stay. Those read
- * before their day or week had settled are deleted, for the next fetch to read again. Daily totals keep their dates.
+ * each goes to the start of the same date in the new zone; otherwise they are real moments and stay. Then those of the
+ * last days, moved or not, are deleted with their daily totals, for the next fetch to read again.
  */
-async function rezone(tx: Tx, metricId: string, from: string, to: string, grain: string, settleMinutes: number) {
+async function rezone(tx: Tx, metricId: string, from: string, to: string, grain: Grain, settleMinutes: number) {
   const rows = await tx.query<{ ts: Date; value: number; read: Date }>(
     'SELECT ts, value, created_at AS read FROM datapoints WHERE metric_id = $1 ORDER BY ts',
     [metricId],
   );
   // The local date, and `instant()` as the connectors use it, so a day that has no midnight comes out the same.
-  const dateOf = (ts: Date) => Math.floor(wall(ts.getTime(), from) / DAY_MS) * DAY_MS;
-  const dayStarts = rows.every((r) => r.ts.getTime() === instant(dateOf(r.ts), from));
-  const settledAt = (date: number) => {
-    const first = grain === 'week' ? date - ((new Date(date).getUTCDay() + 6) % 7) * DAY_MS : date;
-    const next = first + (grain === 'week' ? 7 : 1) * DAY_MS;
-    // In both zones, so nothing part-counted is left looking finished.
-    return Math.max(instant(next, from), instant(next, to)) + settleMinutes * 60_000;
-  };
-  const kept = rows.filter((r) => r.read.getTime() >= settledAt(dateOf(r.ts)));
+  const dateOf = (ts: Date, zone: string) => Math.floor(wall(ts.getTime(), zone) / DAY_MS) * DAY_MS;
+  const dayStarts = rows.every((r) => r.ts.getTime() === instant(dateOf(r.ts, from), from));
+  const since = periodStart(readBack(new Date(), grain, settleMinutes), grain, to);
+  const kept: { ts: Date; value: number; read: Date }[] = [];
+  const gone = new Set<string>();
+  for (const r of rows) {
+    const ts = dayStarts ? new Date(instant(dateOf(r.ts, from), to)) : r.ts;
+    // Either time: a midnight that was a real moment comes back from the tool where it was, not where it moved.
+    if (ts >= since || r.ts >= since) gone.add(new Date(dateOf(r.ts, from)).toISOString().slice(0, 10));
+    else kept.push({ ...r, ts });
+  }
   await tx.query('DELETE FROM datapoints WHERE metric_id = $1', [metricId]);
   await tx.query(
     `INSERT INTO datapoints (org_id, metric_id, ts, value, created_at)
      SELECT DISTINCT ON (t.ts) app.current_org(), $1::uuid, t.ts, t.value, t.read
      FROM unnest($2::timestamptz[], $3::float8[], $4::timestamptz[]) WITH ORDINALITY AS t(ts, value, read, n)
      ORDER BY t.ts, t.n DESC`,
-    [
-      metricId,
-      kept.map((r) => (dayStarts ? new Date(instant(dateOf(r.ts), to)) : r.ts)),
-      kept.map((r) => r.value),
-      kept.map((r) => r.read),
-    ],
+    [metricId, kept.map((r) => r.ts), kept.map((r) => r.value), kept.map((r) => r.read)],
+  );
+  await tx.query(
+    `DELETE FROM rollups_daily WHERE metric_id = $1
+       AND (day >= ($2::timestamptz AT TIME ZONE $3)::date OR day = ANY($4::date[]))`,
+    [metricId, since, to, [...gone]],
   );
 }
 
@@ -667,7 +671,7 @@ export function routes(deps: AppDeps): Hono {
         );
       // Shown with the metric until a fetch succeeds, so that nobody takes the save for a check of the zone.
       if (unchecked)
-        await tx.query('UPDATE metric_sources SET last_error = $2 WHERE metric_id = $1', [
+        await tx.query('UPDATE metric_sources SET last_error = coalesce(last_error, $2) WHERE metric_id = $1', [
           id,
           `The time zone was not checked when this was saved: ${unchecked}`.slice(0, 200),
         ]);
