@@ -477,14 +477,14 @@ describe('what a person can read and write', () => {
 describe('app.create_org (R3)', () => {
   it('creates the organization, its settings, the admin and an audit row', async () => {
     const email = `founder-${p.tag}@c.test`;
-    const { org, admin } = await createOrg(t.db, 'Fresh', email);
+    const { org, admin } = await createOrg(t.db, 'Fresh', email, 'Asha Founder');
     await t.db.asOrg(org, async (tx) => {
       expect(await tx.query('SELECT name FROM orgs')).toEqual([{ name: 'Fresh' }]);
       expect(await tx.query('SELECT ai_enabled, ai_monthly_cap_usd::float8 AS cap FROM app_settings')).toEqual([
         { ai_enabled: true, cap: 20 },
       ]);
-      expect(await tx.query('SELECT id, email, status, is_admin FROM persons')).toEqual([
-        { id: admin, email, status: 'active', is_admin: true },
+      expect(await tx.query('SELECT id, email, name, status, is_admin FROM persons')).toEqual([
+        { id: admin, email, name: 'Asha Founder', status: 'active', is_admin: true },
       ]);
       expect((await tx.query('SELECT action FROM audit_log')).length).toBeGreaterThan(0);
     });
@@ -519,12 +519,14 @@ describe('app.create_org (R3)', () => {
   });
 });
 
-describe('pulse_platform (R2)', () => {
+describe('pulse_platform (R2, R11)', () => {
   it.each([
     ['metrics', 'name'],
     ['metrics', 'description'],
     ['datapoints', 'value'],
     ['rollups_daily', 'avg'],
+    ['persons', 'name'],
+    ['outbox', 'payload'],
     ['connections', 'credentials_encrypted'],
     ['slack_workspaces', 'bot_token_encrypted'],
     ['ask_log', 'question'],
@@ -538,8 +540,8 @@ describe('pulse_platform (R2)', () => {
     ['metrics', 'id, org_id'],
     ['connections', 'id, org_id, status'],
     ['metric_sources', 'org_id, metric_id, connection_id, next_run_at, lease_until'],
-    ['persons', 'id, org_id, account_id, email, status, invite_token_hash, invite_expires_at'],
-    ['outbox', 'id, org_id, status, not_before'],
+    ['persons', 'id, org_id, account_id, email, status, invite_token_hash, invite_expires_at, time_zone, digest_time'],
+    ['outbox', 'id, org_id, status, not_before, claimed_at, attempts'],
     ['slack_workspaces', 'org_id, team_id'],
   ])('can read the routing columns of %s', async (table, cols) => {
     const key = table === 'orgs' ? 'id' : 'org_id';

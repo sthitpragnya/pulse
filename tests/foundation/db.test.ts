@@ -153,11 +153,16 @@ describe('roles and migrations', () => {
     'GRANT pg_monitor TO pulse_platform',
   ])('0000_roles.sql refuses to run after %s', async (change) => {
     const sql = await readFile(new URL('../../db/migrations/0000_roles.sql', import.meta.url), 'utf8');
-    const client = new pg.Client({ connectionString: t.ownerUrl });
+    // Only a superuser can make these changes. Set DATABASE_SUPERUSER_URL when the owner is not one (R13).
+    const owner = new URL(t.ownerUrl);
+    const url = new URL(process.env.DATABASE_SUPERUSER_URL ?? t.ownerUrl);
+    url.pathname = owner.pathname;
+    const client = new pg.Client({ connectionString: url.href });
     await client.connect();
     try {
       await client.query('BEGIN');
       await client.query(change);
+      await client.query(`SET LOCAL ROLE ${owner.username}`);
       await expect(client.query(sql)).rejects.toThrow(/unsafe role/);
     } finally {
       await client.query('ROLLBACK');

@@ -10,16 +10,21 @@ export async function insert(tx: Tx, table: string, row: Record<string, unknown>
   );
 }
 
-export async function createAccount(db: Db, email: string, verified = true): Promise<string> {
+export async function createAccount(db: Db, email: string, verified = true, name = email): Promise<string> {
   const id = randomUUID();
   await db.asPlatform((tx) =>
-    insert(tx, 'accounts', { id, email, name: email, email_verified_at: verified ? new Date() : null }),
+    insert(tx, 'accounts', { id, email, name, email_verified_at: verified ? new Date() : null }),
   );
   return id;
 }
 
-export async function createOrg(db: Db, name: string, email: string): Promise<{ org: string; admin: string }> {
-  const account = await createAccount(db, email);
+export async function createOrg(
+  db: Db,
+  name: string,
+  email: string,
+  founder = email,
+): Promise<{ org: string; admin: string }> {
+  const account = await createAccount(db, email, true, founder);
   const admin = (
     await db.asPlatform((tx) => tx.query<{ id: string }>('SELECT app.create_org($1, $2) AS id', [name, account]))
   )[0]!.id;

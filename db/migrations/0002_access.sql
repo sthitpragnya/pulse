@@ -92,15 +92,17 @@ CREATE FUNCTION app.create_org(p_name text, p_account uuid) RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = app, public, pg_temp AS $$
 DECLARE
   v_email text;
+  v_name text;
   v_org uuid;
   v_person uuid;
 BEGIN
-  SELECT a.email INTO v_email FROM public.accounts a WHERE a.id = p_account AND a.email_verified_at IS NOT NULL;
+  SELECT a.email, a.name INTO v_email, v_name FROM public.accounts a
+    WHERE a.id = p_account AND a.email_verified_at IS NOT NULL;
   IF NOT FOUND THEN RAISE EXCEPTION 'account is unknown or its email is not verified'; END IF;
   INSERT INTO public.orgs (name) VALUES (p_name) RETURNING id INTO v_org;
   INSERT INTO public.app_settings (org_id) VALUES (v_org);
-  INSERT INTO public.persons (org_id, account_id, email, status, is_admin)
-    VALUES (v_org, p_account, v_email, 'active', true) RETURNING id INTO v_person;
+  INSERT INTO public.persons (org_id, account_id, email, name, status, is_admin)
+    VALUES (v_org, p_account, v_email, v_name, 'active', true) RETURNING id INTO v_person;
   INSERT INTO public.audit_log (org_id, actor_person_id, action, target)
     VALUES (v_org, v_person, 'org.create', v_org::text);
   RETURN v_person;
@@ -195,8 +197,8 @@ CREATE POLICY self_or_admin ON persons FOR SELECT TO pulse_user USING (
   AND (id = (SELECT app.current_person()) OR (SELECT app.is_admin(app.current_person())))
 );
 -- All but invite_token_hash.
-GRANT SELECT (id, org_id, account_id, email, status, is_admin, invite_expires_at, time_zone, digest_time, created_at)
-  ON persons TO pulse_user;
+GRANT SELECT (id, org_id, account_id, email, name, status, is_admin, invite_expires_at, time_zone, digest_time,
+  created_at) ON persons TO pulse_user;
 
 CREATE POLICY admin ON groups FOR SELECT TO pulse_user
   USING (org_id = (SELECT app.current_org()) AND (SELECT app.is_admin(app.current_person())));
@@ -218,11 +220,12 @@ CREATE POLICY granted_or_admin ON labels FOR SELECT TO pulse_user USING (
 );
 GRANT SELECT ON groups, person_groups, grants, audit_log, metrics, metric_labels, labels TO pulse_user;
 
--- pulse_platform (R2): all organizations' rows, but only the columns that route work.
+-- pulse_platform (R2, R11): all organizations' rows, but only the columns that route work.
 GRANT SELECT, INSERT, UPDATE, DELETE ON accounts, account_tokens, sessions TO pulse_platform;
 CREATE POLICY routing ON orgs FOR SELECT TO pulse_platform USING (true);
 CREATE POLICY routing ON persons FOR SELECT TO pulse_platform USING (true);
 CREATE POLICY routing ON metrics FOR SELECT TO pulse_platform USING (true);
 GRANT SELECT (id) ON orgs TO pulse_platform;
-GRANT SELECT (id, org_id, account_id, email, status, invite_token_hash, invite_expires_at) ON persons TO pulse_platform;
+GRANT SELECT (id, org_id, account_id, email, status, invite_token_hash, invite_expires_at, time_zone, digest_time)
+  ON persons TO pulse_platform;
 GRANT SELECT (id, org_id) ON metrics TO pulse_platform;

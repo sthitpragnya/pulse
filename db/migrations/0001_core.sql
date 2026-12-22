@@ -39,6 +39,7 @@ CREATE TABLE persons (
   org_id uuid NOT NULL REFERENCES orgs,
   account_id uuid REFERENCES accounts,
   email text NOT NULL CHECK (email = lower(email)),
+  name text, -- from the account; null until an invitation is accepted
   status text NOT NULL DEFAULT 'invited' CHECK (status IN ('invited', 'active', 'removed')),
   is_admin boolean NOT NULL DEFAULT false,
   invite_token_hash text UNIQUE,
