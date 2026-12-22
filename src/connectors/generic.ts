@@ -6,7 +6,13 @@ import { readPath } from './jsonPath.ts';
 /** `text` with every secret replaced, also as it reads in a URL or in JSON. */
 export function mask(text: string, secrets: string[]): string {
   return secrets
-    .flatMap((s) => [s, encodeURIComponent(s.toWellFormed()), JSON.stringify(s).slice(1, -1)])
+    .flatMap((s) => {
+      const url = encodeURIComponent(s.toWellFormed());
+      const json = JSON.stringify(s).slice(1, -1);
+      // Also as tools echo them: `'` encoded by a URL parser, a form's `+` for a space, and JSON's optional `\/`.
+      const form = new URLSearchParams({ s }).toString().slice(2);
+      return [s, url, url.replaceAll("'", '%27'), form, json, json.replaceAll('/', '\\/')];
+    })
     .filter(Boolean)
     .sort((a, b) => b.length - a.length)
     .reduce((out, form) => out.replaceAll(form, '•••'), text);

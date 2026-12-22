@@ -65,6 +65,12 @@ beforeAll(async () => {
     if (path === '/n') return void res.end(JSON.stringify({ data: { total: VALUE }, note: BODY }));
     if (path === '/fail') return void res.writeHead(500).end(`${BODY} ${hit.headers.authorization}`);
     if (path === '/text') return void res.end(`${BODY} ${hit.headers.authorization}`);
+    // the secret again and again, in three spellings, across the 4,000th character
+    if (path === '/edge') {
+      const secret = hit.headers.authorization!.slice('Bearer '.length);
+      const spellings = [secret, encodeURIComponent(secret), JSON.stringify(secret).slice(1, -1)];
+      return void res.end('x'.repeat(3990) + spellings.join(' ').repeat(3));
+    }
     if (path === '/inside') return void res.writeHead(302, { location: 'http://10.0.0.5/' }).end();
     res.end(JSON.stringify({ echo: hit.headers.authorization }));
   });
@@ -110,6 +116,8 @@ const input = (connectionId: string, over: object = {}) => ({
   cadenceSeconds: 300,
   ...over,
 });
+/** A day or week metric takes the tool's own time for its number (R67). */
+const forGrain = (grain: string) => ({ grain, config: config('/n', { timestampPath: 'data.at' }) });
 const createMetric = async (connectionId: string, over: object = {}) =>
   (await ok('POST', '/api/admin/metrics', input(connectionId, over))).metric;
 const listed = async (metricId: string) =>
@@ -353,7 +361,7 @@ describe('preview', () => {
     const audited = (await auditRows()).length;
     const res = await preview(connection.id);
     expect(res.json).toMatchObject({ ok: true, points: [{ value: VALUE }] });
-    expect(res.text).not.toContain(BODY);
+    expect(JSON.stringify({ ...res.json, sample: null })).not.toContain(BODY);
     expect(tool.hits[0]!.headers.authorization).toBe(`Bearer ${TOKEN}`);
     expect(await count()).toBe(points);
     const audit = await auditRows();
@@ -366,7 +374,7 @@ describe('preview', () => {
   it('says why it failed, never quoting the response or a secret', async () => {
     const connection = await connect();
     const missing = await preview(connection.id, config('/n', { valuePath: 'data.absent' }));
-    expect(missing.json).toEqual({ ok: false, reason: expect.stringContaining('No number at "data.absent"') });
+    expect(missing.json).toMatchObject({ ok: false, reason: expect.stringContaining('No number at "data.absent"') });
     for (const path of ['/fail', '/text', '/echo', '/inside']) {
       const res = await preview(connection.id, config(path));
       expect(res.status).toBe(200);
@@ -374,6 +382,38 @@ describe('preview', () => {
       expect(res.json.reason).not.toContain(BODY.slice(0, 6));
       expect(res.json.reason).not.toContain(TOKEN);
       expect(res.json.reason).not.toMatch(/Unexpected|is not valid JSON/);
+    }
+  });
+
+  it('returns the start of the reply, masked before it is cut, and keeps it nowhere (R63)', async () => {
+    const odd = 'edge secret/"quoted"+\\91ac';
+    const connection = await connect({ token: odd });
+    for (let shift = 0; shift < 2; shift++) {
+      const { json } = await preview(connection.id, config('/edge'));
+      expect(json.ok).toBe(false);
+      expect(json.sample).toHaveLength(4000);
+      expect(json.sample.slice(3990)).toContain('•••');
+      expect(json.sample).not.toContain('edge');
+    }
+    const good = await preview((await connect()).id);
+    expect(good.json).toMatchObject({ ok: true, sample: expect.stringContaining(BODY) });
+    // no reply came
+    const none = await preview(connection.id, config('/n', { url: 'http://10.0.0.5/n' }));
+    expect(none.json.sample).toBeNull();
+    const kept = JSON.stringify([await auditRows(), await rows('SELECT * FROM connections')]) + logged;
+    expect(kept).not.toContain(BODY);
+    expect(kept).not.toContain('xxxxxxxx');
+  });
+
+  it('gives no sample for another connector (R63)', async () => {
+    const fake = fakeConnector();
+    try {
+      const credentials = { account: 'invented', apiKey: TOKEN };
+      const { connection } = await ok('POST', '/api/admin/connections', { kind: 'fake', name: 'Fake', credentials });
+      expect((await preview(connection.id)).json).toMatchObject({ ok: false, sample: null });
+      await ok('DELETE', `/api/admin/connections/${connection.id}`);
+    } finally {
+      fake.remove();
     }
   });
 
@@ -547,11 +587,11 @@ describe('metrics', () => {
     const waiting = { ...above(5), forMinutes: 10 };
     const count = async () => (await rows('SELECT count(*)::int AS n FROM metrics'))[0].n;
     const before = await count();
-    const made = await call(admin, 'POST', '/api/admin/metrics', input(connection.id, { grain, rules: [waiting] }));
+    const made = await call(admin, 'POST', '/api/admin/metrics', input(connection.id, { ...forGrain(grain), rules: [waiting] }));
     expect(made).toMatchObject({ status: 400, json: { error: 'invalid' } });
     expect(await count()).toBe(before);
 
-    const metric = await createMetric(connection.id, { grain, rules: [above(5)] });
+    const metric = await createMetric(connection.id, { ...forGrain(grain), rules: [above(5)] });
     const rules = await defaultRules(metric.id);
     for (const change of [[waiting], [{ id: metric.rules[0].id, ...waiting }]]) {
       const res = await call(admin, 'PATCH', `/api/admin/metrics/${metric.id}`, { name: 'Not saved', rules: change });
@@ -561,7 +601,7 @@ describe('metrics', () => {
     expect((await listed(metric.id)).name).toBe(metric.name);
 
     // also when the same request is what makes it a day or week metric
-    const instant = await createMetric(connection.id);
+    const instant = await createMetric(connection.id, { config: forGrain(grain).config });
     const res = await call(admin, 'PATCH', `/api/admin/metrics/${instant.id}`, { grain, rules: [waiting] });
     expect(res).toMatchObject({ status: 400, json: { error: 'invalid' } });
     expect(await defaultRules(instant.id)).toEqual([]);
@@ -573,14 +613,14 @@ describe('metrics', () => {
     const refused = { status: 400, json: { error: 'invalid' } };
     const patch = (id: string, body: object) => call(admin, 'PATCH', `/api/admin/metrics/${id}`, body);
 
-    const metric = await createMetric(connection.id, { rules: [waiting] });
+    const metric = await createMetric(connection.id, { config: forGrain(grain).config, rules: [waiting] });
     expect(await patch(metric.id, { grain })).toMatchObject(refused);
     expect((await listed(metric.id)).grain).toBe('instant');
     // replacing the default rules in the same request removes the obstacle
     expect((await patch(metric.id, { grain, rules: [above(5)] })).status).toBe(200);
 
     // somebody's personal rule, which this request cannot replace
-    const personal = await createMetric(connection.id);
+    const personal = await createMetric(connection.id, { config: forGrain(grain).config });
     await rows(`INSERT INTO rules (org_id, metric_id, person_id, kind, op, threshold, for_minutes)
       VALUES ('${ids.org}', '${personal.id}', '${ids.rev}', 'threshold', '>', 1, 5)`);
     expect(await patch(personal.id, { grain, rules: [] })).toMatchObject(refused);
@@ -617,6 +657,51 @@ describe('metrics', () => {
     // its name is still free to ask for: a new metric, or a readable conflict
     const again = await call(admin, 'POST', '/api/admin/metrics', input(connection.id, { name: metric.name }));
     expect([200, 409]).toContain(again.status);
+  });
+});
+
+describe('day and week metrics need a timestamp path (R67)', () => {
+  const refused = { status: 400, json: { error: 'invalid', message: expect.stringContaining('moment-by-moment') } };
+
+  it.each(['day', 'week'])('on create, preview and edit of a %s metric', async (grain) => {
+    const connection = await connect();
+    expect(await call(admin, 'POST', '/api/admin/metrics', input(connection.id, { grain }))).toMatchObject(refused);
+    const body = { connectionId: connection.id, config: config(), grain, rollup: 'last' };
+    expect(await call(admin, 'POST', '/api/admin/preview', body)).toMatchObject(refused);
+    expect(tool.hits).toEqual([]);
+
+    const instant = await createMetric(connection.id);
+    const onlyGrain = await call(admin, 'PATCH', `/api/admin/metrics/${instant.id}`, { grain });
+    expect(onlyGrain).toMatchObject(refused);
+    const metric = await createMetric(connection.id, forGrain(grain));
+    const onlyConfig = await call(admin, 'PATCH', `/api/admin/metrics/${metric.id}`, { config: config() });
+    expect(onlyConfig).toMatchObject(refused);
+    expect(await listed(instant.id)).toEqual(instant);
+    expect(await listed(metric.id)).toEqual(metric);
+  });
+});
+
+describe('audit (R58)', () => {
+  it('uses the listed actions, each with the name at the time', async () => {
+    const connection = await connect();
+    await ok('PATCH', `/api/admin/connections/${connection.id}`, { credentials: { token: TOKEN } });
+    await preview(connection.id);
+    const metric = await createMetric(connection.id);
+    await ok('PATCH', `/api/admin/metrics/${metric.id}`, { name: 'Audited' });
+    await ok('DELETE', `/api/admin/metrics/${metric.id}`);
+    await ok('DELETE', `/api/admin/connections/${connection.id}`);
+    const entries = (await auditRows()).filter((a) => a.target === connection.id || a.target === metric.id);
+    expect(entries.map((a) => [a.action, JSON.parse(a.detail).name]).sort()).toEqual(
+      [
+        ['connection.create', 'Invented tool'],
+        ['connection.update', 'Invented tool'],
+        ['metric.preview', 'Invented tool'],
+        ['metric.create', metric.name],
+        ['metric.update', 'Audited'],
+        ['metric.archive', 'Audited'],
+        ['connection.remove', 'Invented tool'],
+      ].sort(),
+    );
   });
 });
 
@@ -713,6 +798,8 @@ it('never logged or returned a secret or a response body', () => {
   for (const text of [logged, answered]) {
     expect(text).not.toContain(TOKEN);
     expect(text).not.toContain(NEXT_TOKEN);
-    expect(text).not.toContain(BODY);
   }
+  // A preview's sample is meant to show the reply (R63); nothing else may.
+  expect(logged).not.toContain(BODY);
+  expect(answered.replace(/"sample":"(\\.|[^"\\])*"/g, '')).not.toContain(BODY);
 });

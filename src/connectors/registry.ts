@@ -56,6 +56,8 @@ export async function fetchPoints(
   c: StoredConnection,
   config: unknown,
   window: { from: Date; to: Date },
+  /** Told the start of the generic connector's reply, secrets masked: for a preview only, never to keep (R63). */
+  onSample?: (sample: string) => void,
 ): Promise<Point[]> {
   const connector = connectors.get(c.kind);
   if (!connector) throw new Error('unknown connector kind');
@@ -63,7 +65,16 @@ export async function fetchPoints(
   try {
     const creds = openCredentials(orgId, c);
     secrets = secretValues(connector, creds);
-    return await connector.fetch(connectorCtx(env), creds, connector.configSchema.parse(config), window);
+    const ctx = connectorCtx(env);
+    if (onSample && connector === generic) {
+      const send = ctx.fetch;
+      ctx.fetch = async (url, init) => {
+        const res = await send(url, init);
+        onSample(mask(res.text, secrets).slice(0, 4000)); // masked first: a cut could leave part of a secret
+        return res;
+      };
+    }
+    return await connector.fetch(ctx, creds, connector.configSchema.parse(config), window);
   } catch (error) {
     if (error instanceof SourceError) throw masked(error, secrets);
     // Pipeline logs this one, so it names the kind of failure and nothing it was said about.

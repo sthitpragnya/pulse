@@ -167,6 +167,14 @@ function refuseWaiting(grain: string, rules: { kind: string; forMinutes?: number
     throw invalid('A day or week metric cannot have a rule that waits for minutes');
 }
 
+/** A generic day or week number needs the tool's own time for it; the current state is an instant metric (R67). */
+function requireTimePath(grain: string, kind: string, config: unknown) {
+  if (grain !== 'instant' && kind === 'generic' && !(config as { timestampPath?: string }).timestampPath)
+    throw invalid(
+      'A day or week metric needs a timestamp path. For a number that is only the current state, use a moment-by-moment metric.',
+    );
+}
+
 /** The zone of the source's days: what was asked for, else what the tool says, else undefined. */
 async function sourceTimeZone(deps: AppDeps, orgId: string, c: StoredConnection, asked?: string) {
   let zone = asked;
@@ -214,12 +222,13 @@ export function routes(deps: AppDeps): Hono {
     const result = await testConnection(deps.env, c.var.orgId, connection);
     await asAdmin(c, async (tx) => {
       const status = result.ok ? 'connected' : 'failing';
-      const changed = await tx.query(
-        `UPDATE connections SET status = $2, status_reason = $3
-         WHERE id = $1 AND credentials_encrypted = $4 RETURNING id`,
-        [connection.id, status, result.ok ? null : result.reason, connection.credentials],
-      );
-      if (changed.length) await audit(tx, c.var.personId, 'connection.test', connection.id, { status });
+      // Not audited: a test changes nothing anyone set, and the audit list has no action for it (R58).
+      await tx.query('UPDATE connections SET status = $2, status_reason = $3 WHERE id = $1 AND credentials_encrypted = $4', [
+        connection.id,
+        status,
+        result.ok ? null : result.reason,
+        connection.credentials,
+      ]);
     });
     return result;
   }
@@ -272,7 +281,7 @@ export function routes(deps: AppDeps): Hono {
       }
       if (input.name) await tx.query('UPDATE connections SET name = $2 WHERE id = $1', [before.id, input.name]);
       await audit(tx, c.var.personId, 'connection.update', before.id, {
-        ...(input.name && { name: input.name }),
+        name: input.name ?? before.name,
         replacedCredentials: !!next,
       });
       return next && { id: before.id, kind: before.kind, credentials: next };
@@ -284,7 +293,7 @@ export function routes(deps: AppDeps): Hono {
 
   app.delete('/api/admin/connections/:id', requirePerson, adminOnly, async (c) => {
     await asAdmin(c, async (tx) => {
-      const { id } = live(await findConnection(tx, c.req.param('id'), true));
+      const { id, name } = live(await findConnection(tx, c.req.param('id'), true));
       await tx.query(
         `UPDATE connections SET status = 'removed', status_reason = NULL, credentials_encrypted = NULL WHERE id = $1`,
         [id],
@@ -294,7 +303,7 @@ export function routes(deps: AppDeps): Hono {
          WHERE connection_id = $1`,
         [id],
       );
-      await audit(tx, c.var.personId, 'connection.remove', id);
+      await audit(tx, c.var.personId, 'connection.remove', id, { name });
     });
     return reply(c, 'DELETE /api/admin/connections/:id', {});
   });
@@ -311,19 +320,21 @@ export function routes(deps: AppDeps): Hono {
       const connection = live(await findConnection(tx, input.connectionId));
       const schema = connectorOf(connection.kind).configSchema;
       const config = parsed(schema, input.config, 'These settings are for another connector');
+      requireTimePath(input.grain, connection.kind, config);
       // It reads live values, so it is on record before it runs. A config holds no secret and no value.
-      await audit(tx, c.var.personId, 'metric.preview', connection.id, { config });
+      await audit(tx, c.var.personId, 'metric.preview', connection.id, { name: connection.name, config });
       return { connection, config };
     });
     const to = new Date();
     const days = input.grain === 'week' ? 7 : 1;
     const window = { from: new Date(to.getTime() - days * 86_400_000), to };
+    let sample: string | null = null;
     try {
-      const points = await fetchPoints(deps.env, c.var.orgId, connection, config, window);
-      return reply(c, 'POST /api/admin/preview', { ok: true, points });
+      const points = await fetchPoints(deps.env, c.var.orgId, connection, config, window, (s) => (sample = s));
+      return reply(c, 'POST /api/admin/preview', { ok: true, points, sample });
     } catch (error) {
       const reason = error instanceof SourceError ? error.reason : 'Fetch failed';
-      return reply(c, 'POST /api/admin/preview', { ok: false, reason });
+      return reply(c, 'POST /api/admin/preview', { ok: false, reason, sample });
     }
   });
 
@@ -341,6 +352,7 @@ export function routes(deps: AppDeps): Hono {
       const { kind } = live(await findConnection(tx, input.connectionId, true));
       const config = parsed(connectorOf(kind).configSchema, input.config, 'These settings are for another connector');
       refuseWaiting(input.grain, input.rules ?? []);
+      requireTimePath(input.grain, kind, config);
 
       const base = input.name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'metric';
       const taken = await tx.query<{ slug: string }>(
@@ -466,15 +478,27 @@ export function routes(deps: AppDeps): Hono {
         );
       }
 
+      // Checked on what would be saved, so that a change of only the grain or only the settings is caught too.
+      if (input.grain || input.config || input.connectionId) {
+        const [saved] = await tx.query<{ grain: string; kind: string; config: unknown }>(
+          `SELECT m.grain, c.kind, s.config FROM metrics m JOIN metric_sources s ON s.metric_id = m.id
+           JOIN connections c ON c.id = s.connection_id WHERE m.id = $1`,
+          [id],
+        );
+        if (saved) requireTimePath(saved.grain, saved.kind, saved.config);
+      }
+
       const owners = input.ownerIds && (await setOwners(tx, c.var.orgId, c.var.personId, id, input.ownerIds));
       if (input.rules) await setRules(tx, c.var.orgId, id, input.rules);
+      const after = await adminMetric(tx, id);
       await audit(tx, c.var.personId, 'metric.update', id, {
+        name: (after as { name: string }).name,
         fields: Object.keys(input),
         ...(input.labelIds && { labelIds: input.labelIds }),
         ...(input.connectionId && { connectionId: input.connectionId }),
         ...owners,
       });
-      return adminMetric(tx, id);
+      return after;
     });
     return reply(c, 'PATCH /api/admin/metrics/:id', { metric });
   });
@@ -483,13 +507,13 @@ export function routes(deps: AppDeps): Hono {
     const id = c.req.param('id');
     await asAdmin(c, async (tx) => {
       if (!pathId.safeParse(id).success) throw new NotFound();
-      const archived = await tx.query(
-        'UPDATE metrics SET archived_at = coalesce(archived_at, now()) WHERE id = $1 RETURNING id',
+      const archived = await tx.query<{ name: string }>(
+        'UPDATE metrics SET archived_at = coalesce(archived_at, now()) WHERE id = $1 RETURNING name',
         [id],
       );
       if (!archived.length) throw new NotFound();
       await tx.query('UPDATE metric_sources SET next_run_at = NULL WHERE metric_id = $1', [id]);
-      await audit(tx, c.var.personId, 'metric.archive', id);
+      await audit(tx, c.var.personId, 'metric.archive', id, { name: archived[0]!.name });
     });
     return reply(c, 'DELETE /api/admin/metrics/:id', {});
   });
