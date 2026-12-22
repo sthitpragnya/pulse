@@ -23,6 +23,11 @@ beforeAll(async () => {
     t.ownerUrl,
     `CREATE TABLE public.probe (v text); GRANT SELECT, INSERT ON public.probe TO pulse_platform`,
   );
+  await ownerQuery(
+    t.ownerUrl,
+    `CREATE TABLE public.deferred (v int UNIQUE DEFERRABLE INITIALLY DEFERRED);
+     GRANT INSERT ON public.deferred TO pulse_user, pulse_org, pulse_platform`,
+  );
 });
 afterAll(async () => {
   await t?.drop();
@@ -63,6 +68,42 @@ describe('wrappers', () => {
       const before = await first();
       const after = await t.db.asPlatform(context);
       expect(after.pid).toBe(before.pid);
+      expect(after.person ?? '').toBe('');
+      expect(after.org ?? '').toBe('');
+    }
+  });
+
+  const failures: [string, (tx: Tx) => Promise<unknown>, object][] = [
+    [
+      'the callback throws',
+      async () => {
+        throw new Error('boom');
+      },
+      { message: 'boom' },
+    ],
+    // Both inserts succeed; only the COMMIT fails.
+    [
+      'COMMIT fails on a deferred constraint',
+      (tx) => tx.query('INSERT INTO public.deferred VALUES (1), (1)'),
+      { code: '23505' },
+    ],
+  ];
+
+  it.each(failures)('leaves a clean pooled connection after %s', async (_name, fail, error) => {
+    for (const [wrap, role] of [
+      [(fn: (tx: Tx) => Promise<unknown>) => t.db.asPerson(randomUUID(), fn), 'pulse_user'],
+      [(fn: (tx: Tx) => Promise<unknown>) => t.db.asOrg(randomUUID(), fn), 'pulse_org'],
+    ] as const) {
+      let pid = 0;
+      await expect(
+        wrap(async (tx) => {
+          pid = (await context(tx)).pid;
+          await fail(tx);
+        }),
+        role,
+      ).rejects.toMatchObject(error);
+      const after = await t.db.asPlatform(context);
+      expect(after).toMatchObject({ pid, role: 'pulse_platform' });
       expect(after.person ?? '').toBe('');
       expect(after.org ?? '').toBe('');
     }
