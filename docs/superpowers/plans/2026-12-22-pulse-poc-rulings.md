@@ -185,7 +185,8 @@ later ruling changed an earlier one, only the current rule is written here.
 - **R69 (Access).** Mails that anyone can trigger are limited to 5 an hour per email for sign-up and 5 for a forgotten
   password, counted apart, and 20 an hour per caller's address for both together; tries with a link's token (confirm, reset,
   accept) to 30 per 15 minutes per caller's address, checked before any hashing; invitations to 5 a day per invited email and organization, and 200 a day per
-  organization. Past a limit the public routes answer as usual and send nothing; the admin route answers `rate_limited`.
+  organization. Past a mail limit the public routes answer as usual and send nothing; past the limit on tries they
+  answer `rate_limited`; the admin route answers `rate_limited`.
   Sign-in keeps its own share of the password-hash queue, so sign-ups cannot block it. Attempt rows older than a day are
   deleted.
 - **R82 (Access).** Google sign-in is linked to an existing confirmed account only when Google is the authority for the
