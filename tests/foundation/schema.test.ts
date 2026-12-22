@@ -350,9 +350,23 @@ describe('pinned protections', () => {
     await session(p.junior);
   });
 
-  it.each([NaN, Infinity, -Infinity])('refuses a datapoint of %s', async (value) => {
+  it.each([NaN, Infinity, -Infinity])('refuses a datapoint, rollup or threshold of %s', async (value) => {
     const row = { metric_id: p.latency, ts: '2026-11-01T00:00:00Z', value };
     await expect(add('datapoints', row)).rejects.toMatchObject({ code: '23514' });
+    const rollup = { metric_id: p.latency, day: '2026-11-01', avg: 1, sum: 1, last: 1, min: 1, max: 1, count: 1 };
+    for (const col of ['avg', 'sum', 'last', 'min', 'max']) {
+      await expect(add('rollups_daily', { ...rollup, [col]: value }), col).rejects.toMatchObject({ code: '23514' });
+    }
+    const rule = { metric_id: p.latency, kind: 'threshold', op: '>', threshold: value };
+    await expect(add('rules', rule)).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('refuses the same grant twice, but not another level', async () => {
+    const grant = (level: number) =>
+      add('grants', { who_kind: 'everyone', metric_id: p.latency, level, granted_by: p.priya });
+    await grant(1);
+    await expect(grant(1)).rejects.toMatchObject({ code: '23505' });
+    await grant(2);
   });
 });
 
@@ -416,6 +430,28 @@ describe('removing a person (R15)', () => {
     expect(await others(p.rev)).toEqual(before);
   });
 
+  it('skips their unsent messages, and nobody else\'s', async () => {
+    const other = await asOrg('SELECT status FROM outbox WHERE person_id = $1', [p.junior]);
+    for (const status of ['sending', 'sent']) {
+      await add('outbox', { kind: 'alert', person_id: p.rev, payload: {}, dedupe_key: status, status });
+    }
+    await update(p.rev, `status = 'removed'`);
+    expect(await asOrg('SELECT status FROM outbox WHERE person_id = $1 ORDER BY status', [p.rev])).toEqual([
+      { status: 'sent' }, // stays as history
+      { status: 'skipped' },
+      { status: 'skipped' },
+    ]);
+    expect(await asOrg('SELECT status FROM outbox WHERE person_id = $1', [p.junior])).toEqual(other);
+  });
+
+  it('does not bring back what was given to them while removed', async () => {
+    await update(p.rev, `status = 'removed'`);
+    await add('grants', { who_kind: 'person', person_id: p.rev, metric_id: p.mrr, level: 3, granted_by: p.priya });
+    await refused(update(p.rev, 'is_admin = true'));
+    await update(p.rev, `status = 'active'`);
+    expect(await levels(p.rev)).toEqual([0, 1, 0]);
+  });
+
   it('also clears an invitation that was never accepted', async () => {
     const id = randomUUID();
     await add('persons', { id, email: `gone-${p.tag}@a.test`, status: 'invited', is_admin: true, invite_token_hash: `gone-${p.tag}` });
@@ -464,6 +500,23 @@ describe('the last active admin (R16)', () => {
     expect(await activeAdmins()).toEqual([p.priya]);
   });
 
+  it('can hand the role over in one statement', async () => {
+    await asOrg('UPDATE persons SET is_admin = (id = $1) WHERE id IN ($1, $2)', [p.eng, p.priya]);
+    expect(await activeAdmins()).toEqual([p.eng]);
+  });
+
+  it('does not deadlock when two transactions change the same two people in opposite order', async () => {
+    const [a, b] = [await addAdmin(), await addAdmin()];
+    const both = (first: string, second: string) =>
+      t.db.asOrg(p.org, async (tx) => {
+        await tx.query('UPDATE persons SET is_admin = false WHERE id = $1', [first]);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await tx.query('UPDATE persons SET is_admin = false WHERE id = $1', [second]);
+      });
+    await Promise.all([both(a, b), both(b, a)]);
+    expect(await activeAdmins()).toEqual([p.priya]);
+  });
+
   it.each(['is_admin = false', `status = 'removed'`])(
     'survives two admins making each other %s at the same time',
     async (set) => {
@@ -494,7 +547,8 @@ describe('time zones (R17)', () => {
     time_zone,
   });
 
-  it.each(['Mars/Base', ''])('refuses %j for a person and a metric', async (zone) => {
+  // Postgres itself takes Mars5 as a POSIX zone five hours west of UTC.
+  it.each(['Mars/Base', 'Mars5', ''])('refuses %j for a person and a metric', async (zone) => {
     await refused(asOrg('UPDATE persons SET time_zone = $2 WHERE id = $1', [p.junior, zone]));
     await refused(asOrg('UPDATE metrics SET time_zone = $2 WHERE id = $1', [p.latency, zone]));
     await refused(add('persons', { email: `tz-${p.tag}@a.test`, time_zone: zone }));

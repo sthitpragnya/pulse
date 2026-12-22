@@ -159,6 +159,51 @@ CREATE TRIGGER no_shared_grants BEFORE UPDATE ON labels
   FOR EACH ROW WHEN (NEW.restricted AND NOT OLD.restricted)
   EXECUTE FUNCTION app.refuse_restricting_shared_label();
 
+-- The last active admin (R16). The organization is locked before any person row, so two transactions that each
+-- change several people wait for one another instead of deadlocking.
+CREATE FUNCTION app.lock_org() RETURNS trigger
+LANGUAGE plpgsql SET search_path = app, public, pg_temp AS $$
+BEGIN
+  -- NO KEY: foreign key checks on orgs need not wait for this.
+  PERFORM FROM public.orgs o WHERE o.id = app.current_org() FOR NO KEY UPDATE;
+  RETURN NULL;
+END
+$$;
+CREATE TRIGGER lock_org BEFORE UPDATE OR DELETE ON persons
+  FOR EACH STATEMENT EXECUTE FUNCTION app.lock_org();
+
+-- AFTER, so one statement may hand the role from one person to another.
+CREATE FUNCTION app.refuse_losing_last_admin() RETURNS trigger
+LANGUAGE plpgsql SET search_path = app, public, pg_temp AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM public.persons p WHERE p.org_id = OLD.org_id AND p.status = 'active' AND p.is_admin
+  ) THEN
+    RAISE EXCEPTION 'an organization needs at least one active admin' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NULL;
+END
+$$;
+CREATE TRIGGER keep_an_admin AFTER UPDATE OR DELETE ON persons
+  FOR EACH ROW WHEN (OLD.status = 'active' AND OLD.is_admin)
+  EXECUTE FUNCTION app.refuse_losing_last_admin();
+
+-- Time zones (R17). Not a CHECK on timezone(): that also accepts made-up POSIX zones such as 'Mars5'.
+CREATE FUNCTION app.refuse_unknown_time_zone() RETURNS trigger
+LANGUAGE plpgsql SET search_path = app, public, pg_temp AS $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_timezone_names z WHERE z.name = NEW.time_zone) THEN
+    RAISE EXCEPTION 'unknown time zone' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+-- Reading the list takes a while, so the default skips it.
+CREATE TRIGGER known_time_zone BEFORE INSERT OR UPDATE OF time_zone ON persons
+  FOR EACH ROW WHEN (NEW.time_zone <> 'UTC') EXECUTE FUNCTION app.refuse_unknown_time_zone();
+CREATE TRIGGER known_time_zone BEFORE INSERT OR UPDATE OF time_zone ON metrics
+  FOR EACH ROW WHEN (NEW.time_zone <> 'UTC') EXECUTE FUNCTION app.refuse_unknown_time_zone();
+
 -- Row security
 
 -- For migrations: every table with org_id goes through this.

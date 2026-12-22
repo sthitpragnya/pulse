@@ -51,7 +51,8 @@ CREATE TABLE persons (
   UNIQUE (org_id, email),
   UNIQUE (account_id, org_id),
   UNIQUE (id, account_id),
-  CHECK (status <> 'active' OR account_id IS NOT NULL)
+  CHECK (status <> 'active' OR account_id IS NOT NULL),
+  CHECK (status <> 'removed' OR NOT is_admin AND invite_token_hash IS NULL)
 );
 
 CREATE TABLE sessions (
@@ -147,9 +148,10 @@ CREATE TABLE grants (
   FOREIGN KEY (org_id, group_id) REFERENCES groups (org_id, id) ON DELETE CASCADE,
   FOREIGN KEY (org_id, metric_id) REFERENCES metrics (org_id, id) ON DELETE CASCADE,
   FOREIGN KEY (org_id, label_id) REFERENCES labels (org_id, id) ON DELETE CASCADE,
-  FOREIGN KEY (org_id, granted_by) REFERENCES persons (org_id, id)
+  FOREIGN KEY (org_id, granted_by) REFERENCES persons (org_id, id),
+  -- The same grant twice would survive removing one of them.
+  UNIQUE NULLS NOT DISTINCT (org_id, person_id, group_id, metric_id, label_id, level)
 );
-CREATE INDEX ON grants (org_id, person_id);
 CREATE INDEX ON grants (group_id);
 CREATE INDEX ON grants (metric_id);
 CREATE INDEX ON grants (label_id);

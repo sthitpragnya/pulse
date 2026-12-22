@@ -54,6 +54,7 @@ CREATE TABLE rollups_daily (
   count int NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (metric_id, day),
+  CHECK (least(avg, sum, last, min, max) > '-infinity' AND greatest(avg, sum, last, min, max) < 'infinity'),
   FOREIGN KEY (org_id, metric_id) REFERENCES metrics (org_id, id) ON DELETE CASCADE
 );
 
@@ -64,7 +65,7 @@ CREATE TABLE rules (
   person_id uuid, -- null: the metric's default rule
   kind text NOT NULL CHECK (kind IN ('threshold', 'stale')),
   op text CHECK (op IN ('>', '<', '>=', '<=')),
-  threshold double precision,
+  threshold double precision CHECK (threshold > '-infinity' AND threshold < 'infinity'),
   for_minutes int NOT NULL DEFAULT 0 CHECK (for_minutes >= 0),
   stale_minutes int CHECK (stale_minutes > 0),
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -119,6 +120,28 @@ CREATE TABLE outbox (
   FOREIGN KEY (org_id, person_id) REFERENCES persons (org_id, id)
 );
 CREATE INDEX ON outbox (not_before) WHERE status = 'pending';
+
+-- Removing a person (R15). Runs again when they come back, for anything given to them while removed.
+CREATE FUNCTION app.clear_removed_person() RETURNS trigger
+LANGUAGE plpgsql SET search_path = app, public, pg_temp AS $$
+BEGIN
+  IF NEW.status = 'removed' THEN
+    NEW.is_admin := false;
+    NEW.invite_token_hash := NULL;
+    NEW.invite_expires_at := NULL;
+  END IF;
+  DELETE FROM public.grants g WHERE g.person_id = NEW.id;
+  DELETE FROM public.person_groups pg WHERE pg.person_id = NEW.id;
+  DELETE FROM public.subscriptions s WHERE s.person_id = NEW.id;
+  DELETE FROM public.rules r WHERE r.person_id = NEW.id; -- and, by cascade, their alerts
+  -- 'sending' too, so that a claim left by a crashed worker is not picked up again.
+  UPDATE public.outbox o SET status = 'skipped' WHERE o.person_id = NEW.id AND o.status IN ('pending', 'sending');
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER clear_removed_person BEFORE UPDATE ON persons
+  FOR EACH ROW WHEN (OLD.status <> NEW.status AND 'removed' IN (OLD.status, NEW.status))
+  EXECUTE FUNCTION app.clear_removed_person();
 
 CALL app.protect('connections', 'metric_sources', 'datapoints', 'rollups_daily', 'rules', 'alerts',
   'subscriptions', 'outbox');
