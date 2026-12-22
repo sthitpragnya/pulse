@@ -25,24 +25,28 @@ type Verdict = { breach: boolean; lasted: boolean; value: number | null } | null
 
 /** Instant: the latest point, and whether the unbroken breaching run ending in it has lasted for_minutes. */
 async function instant(tx: Tx, rule: StoredRule, source: Source | undefined): Promise<Verdict> {
-  // A silence longer than a few cadences ends a run: nobody knows what the value did meanwhile.
-  const gap = (source?.cadence ?? 60) * 3;
+  // A silence longer than 3 cadences, or 3 times the usual spacing of recent points if that is longer, ends a run:
+  // nobody knows what the value did meanwhile (R73). One spacing alone is not a usual one.
   // Only the stretch that can decide is read: for_minutes back from the latest point, and one gap more.
   const [row] = await tx.query<{ value: number; breach: boolean; lasted: boolean }>(
-    `WITH latest AS (SELECT ts FROM datapoints WHERE metric_id = $1 ORDER BY ts DESC LIMIT 1),
-     p AS (
+    `WITH recent AS (SELECT ts FROM datapoints WHERE metric_id = $1 ORDER BY ts DESC LIMIT 11),
+     latest AS (
+       SELECT max(ts) AS ts, 3 * greatest(make_interval(secs => $5), CASE WHEN count(spacing) > 1
+           THEN percentile_disc(0.5) WITHIN GROUP (ORDER BY spacing) END) AS gap
+       FROM (SELECT ts, ts - lag(ts) OVER (ORDER BY ts) AS spacing FROM recent) r
+     ), p AS (
        SELECT d.ts, d.value, CASE $2 WHEN '>' THEN d.value > $3 WHEN '<' THEN d.value < $3
            WHEN '>=' THEN d.value >= $3 ELSE d.value <= $3 END AS breach,
-         lead(d.ts) OVER (ORDER BY d.ts) - d.ts AS silence
+         lead(d.ts) OVER (ORDER BY d.ts) - d.ts > latest.gap AS silent_after
        FROM datapoints d, latest
-       WHERE d.metric_id = $1 AND d.ts >= latest.ts - make_interval(mins => $4) - make_interval(secs => $5)
+       WHERE d.metric_id = $1 AND d.ts >= latest.ts - make_interval(mins => $4) - latest.gap
      )
      SELECT value, breach, ts - (
        SELECT min(ts) FROM p WHERE ts > coalesce(
-         (SELECT max(ts) FROM p WHERE NOT breach OR silence > make_interval(secs => $5)), '-infinity')
+         (SELECT max(ts) FROM p WHERE NOT breach OR silent_after), '-infinity')
      ) >= make_interval(mins => $4) AS lasted
      FROM p ORDER BY ts DESC LIMIT 1`,
-    [rule.metricId, rule.op, rule.threshold, rule.forMinutes, gap],
+    [rule.metricId, rule.op, rule.threshold, rule.forMinutes, source?.cadence ?? 60],
   );
   return row ?? null;
 }

@@ -1,4 +1,4 @@
-import { type Point, SourceError } from '../contracts/connector.ts';
+import { type Grain, type Point, SourceError } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { Tx } from '../lib/db.ts';
 import { log } from '../lib/log.ts';
@@ -13,11 +13,20 @@ const LEASE_MS = 5 * 60_000;
 // Shorter than the lease, so a hung source frees its slot before anyone claims it again.
 const TIMEOUT_MS = 60_000;
 const RETRY_SECONDS = 10 * 60;
-const WINDOW_MS = 7 * 24 * 3_600_000;
+const DAY_MS = 24 * 3_600_000; // of elapsed time: window margins only, never calendar days
+const WINDOW_MS = 7 * DAY_MS;
+const PERIOD_DAYS = { instant: 0, day: 1, week: 7 };
 const FAILURES_BEFORE_NOTICE = 3;
 
 type Due = { id: string; org: string; connection: string };
-type Claim = Due & { metricId: string; cadence: number; lastSuccessAt: Date | null; lease: Date };
+type Claim = Due & {
+  metricId: string;
+  cadence: number;
+  lastSuccessAt: Date | null;
+  grain: Grain;
+  settleMinutes: number;
+  lease: Date;
+};
 
 // shortcut: the limits count this process only; count live leases in the database once there are several workers.
 const running = new Set<Due>();
@@ -77,14 +86,15 @@ async function tick(deps: AppDeps, now: Date) {
 async function claim(deps: AppDeps, source: Due, now: Date): Promise<Claim | null> {
   const lease = new Date(now.getTime() + LEASE_MS);
   const [row] = await deps.db.asOrg(source.org, (tx) =>
-    tx.query<Pick<Claim, 'metricId' | 'cadence' | 'lastSuccessAt'>>(
-      `UPDATE metric_sources SET lease_until = $2 WHERE id = (
+    tx.query<Omit<Claim, keyof Due | 'lease'>>(
+      `UPDATE metric_sources t SET lease_until = $2 FROM metrics mm WHERE mm.id = t.metric_id AND t.id = (
          SELECT s.id FROM metric_sources s JOIN metrics m ON m.id = s.metric_id
          WHERE s.id = $1 AND s.next_run_at <= $3 AND (s.lease_until IS NULL OR s.lease_until <= $3)
            AND s.paused_reason IS NULL AND m.archived_at IS NULL
          FOR UPDATE OF s SKIP LOCKED
        )
-       RETURNING metric_id AS "metricId", cadence_seconds AS cadence, last_success_at AS "lastSuccessAt"`,
+       RETURNING t.metric_id AS "metricId", t.cadence_seconds AS cadence, t.last_success_at AS "lastSuccessAt",
+         mm.grain, mm.settle_minutes AS "settleMinutes"`,
       [source.id, lease, now],
     ),
   );
@@ -112,14 +122,24 @@ async function stillOurs(tx: Tx, c: Claim) {
   return rows.length > 0;
 }
 
+/**
+ * From one cadence before the last success, at most 7 days back. A day or week metric also reaches two periods, the
+ * settle time and a day back, past the cap if need be, so the last settled period is read again (R73).
+ */
+function windowStart(c: Claim, now: Date): Date {
+  const earliest = now.getTime() - WINDOW_MS;
+  const usual = c.lastSuccessAt ? Math.max(c.lastSuccessAt.getTime() - c.cadence * 1000, earliest) : earliest;
+  if (c.grain === 'instant') return new Date(usual);
+  const settled = now.getTime() - (2 * PERIOD_DAYS[c.grain] + 1) * DAY_MS - c.settleMinutes * 60_000;
+  return new Date(Math.min(usual, settled));
+}
+
 async function fetchOne(deps: AppDeps, source: Due, now: Date) {
   const c = await claim(deps, source, now);
   if (!c) return;
-  const earliest = now.getTime() - WINDOW_MS;
-  const from = c.lastSuccessAt ? Math.max(c.lastSuccessAt.getTime() - c.cadence * 1000, earliest) : earliest;
   const started = performance.now();
   try {
-    const points = await withTimeout(deps.fetchSource(c.org, c.id, { from: new Date(from), to: now }));
+    const points = await withTimeout(deps.fetchSource(c.org, c.id, { from: windowStart(c, now), to: now }));
     await deps.db.asOrg(c.org, (tx) => store(tx, c, points, now));
   } catch (error) {
     // Only a SourceError's reason is safe to keep: anything else may quote a response or a secret (R57).

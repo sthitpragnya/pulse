@@ -39,9 +39,9 @@ export async function fireAlert(tx: Tx, rule: Rule, value: number | null, now: D
   for (const person of await recipients(tx, rule)) {
     // Cooldown runs from the last message sent or on its way, per rule and person. Found by dedupe_key: it is indexed.
     const [last] = await tx.query<{ at: Date | null }>(
-      `SELECT max(coalesce(o.claimed_at, o.not_before)) AS at FROM alerts a
-       JOIN outbox o ON o.dedupe_key = 'alert:' || a.id || ':fired:' || $1::text
-       WHERE a.rule_id = $2 AND o.status IN ('pending', 'sending', 'sent')`,
+      `SELECT max(coalesce(claimed_at, not_before)) AS at FROM outbox
+       WHERE dedupe_key = ANY(ARRAY(SELECT 'alert:' || id || ':fired:' || $1::text FROM alerts WHERE rule_id = $2))
+         AND status IN ('pending', 'sending', 'sent')`,
       [person, rule.id],
     );
     const notBefore = new Date(Math.max(now.getTime(), (last!.at?.getTime() ?? -Infinity) + COOLDOWN_MS));

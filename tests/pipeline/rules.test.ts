@@ -519,3 +519,114 @@ describe('review fixes', () => {
     expect(await s.states()).toEqual([]);
   });
 });
+
+describe('the last settled period is always read again (R73)', () => {
+  // New York put its clocks back on 2026-11-01. The day that began then and the week from 10-26 both end at
+  // 05:00Z on 11-02 and, with 8 hours to settle, are ready at 13:00Z.
+  const ready = new Date('2026-11-02T13:00Z');
+  const HOUR = 60;
+  const DAY = 24 * HOUR;
+  /** When each day or week begins: the rows of a tool that only answers for the window asked for. */
+  const rows = {
+    day: ['10-31T04', '11-01T04', '11-02T05', '11-03T05', '11-04T05', '11-05T05'],
+    week: ['10-19T04', '10-26T04', '11-02T05'],
+  };
+
+  // `low` is the one period below the threshold: the last settled one when the alert is due.
+  it.each([
+    ['day', 'an hour', 'up', HOUR, '11-01T04'],
+    ['day', 'a day', 'up', DAY, '11-01T04'],
+    ['week', 'an hour', 'up', HOUR, '10-26T04'],
+    ['week', 'a day', 'up', DAY, '10-26T04'],
+    ['day', 'an hour', 'down', HOUR, '11-03T05'],
+    ['day', 'a day', 'down', DAY, '11-03T05'],
+    ['week', 'an hour', 'down', HOUR, '10-26T04'],
+    ['week', 'a day', 'down', DAY, '10-26T04'],
+  ] as const)('judges a %s metric fetched once %s, with the source %s', async (grain, _, source, minutes, low) => {
+    // Daily ticks at 05:00Z, hourly ones on the hour.
+    const start = new Date('2026-11-01T05:00Z');
+    const back = new Date('2026-11-05T05:00Z');
+    const s = await setup(
+      { op: '<', threshold: 1200 },
+      { grain, zone: 'America/New_York', settle: 480, cadence: minutes * 60, nextRunAt: start },
+    );
+    let now = start;
+    const deps = depsFor(t, async (_org, _id, { from, to }) => {
+      // Down from before the period ends until a few days after.
+      if (source === 'down' && now > at(DAY / 2, start) && now < back) throw new SourceError('down');
+      return rows[grain]
+        .map((begins) => point(`2026-${begins}:00Z`, begins === low ? 90 : 1300))
+        .filter((p) => p.ts >= from && p.ts <= to);
+    });
+    const due = source === 'down' ? back : ready;
+    for (; now < at(minutes, due); now = at(minutes, now)) await runFetchTick(deps, now);
+    const alerts = await s.w.alerts(s.m.id);
+    expect(alerts).toMatchObject([{ state: 'firing', value: 90 }]);
+    expect(alerts[0]!.fired_at >= due && alerts[0]!.fired_at <= at(minutes, due)).toBe(true);
+  });
+});
+
+describe('for_minutes and the spacing of the points (R73)', () => {
+  const hourly = async (forMinutes: number, hours: number[]) => {
+    const s = await setup({ for_minutes: forMinutes }, { cadence: 300 });
+    const rows = hours.map((h) => point(at(h * 60), 900));
+    let now = T0;
+    const deps = depsFor(t, async (_org, _id, { from, to }) => rows.filter((p) => p.ts >= from && p.ts <= to));
+    return {
+      ...s,
+      /** Polls every 5 minutes up to `hour`. */
+      async poll(hour: number) {
+        for (; now <= at(hour * 60); now = at(5, now)) await runFetchTick(deps, now);
+      },
+    };
+  };
+
+  it('holds for hourly points polled every 5 minutes', async () => {
+    const s = await hourly(60, [0, 1, 2, 3]);
+    await s.poll(2);
+    expect(await s.states()).toEqual(['firing']);
+  });
+
+  it('still ends a run at an outage in the middle of it', async () => {
+    const s = await hourly(240, [0, 1, 2, 3, 10, 11, 12, 13, 14]);
+    await s.poll(13);
+    expect(await s.states()).toEqual([]);
+    await s.poll(14);
+    expect(await s.states()).toEqual(['firing']);
+  });
+
+  it('takes one or two points as no usual spacing', async () => {
+    const s = await setup({ for_minutes: 60 }, { cadence: 300 });
+    await s.add(at(-24 * 60), 900);
+    expect(await s.states()).toEqual([]);
+    await s.add(T0, 900);
+    expect(await s.states()).toEqual([]);
+    await s.add(at(5), 900);
+    expect(await s.states()).toEqual([]);
+  });
+});
+
+describe('the cooldown lookup', () => {
+  it('finds the outbox rows through the dedupe_key index', async () => {
+    const s = await setup();
+    await s.w.store(s.m.id, point(T0, 600));
+    let lookup: [string, unknown[] | undefined] | undefined;
+    await t.db.asOrg(s.w.org, (tx) =>
+      evaluateRules(
+        {
+          query: (sql, params) => {
+            if (sql.includes('claimed_at')) lookup = [sql, params];
+            return tx.query(sql, params);
+          },
+        },
+        s.m.id,
+        T0,
+      ),
+    );
+    const plan = await t.db.asOrg(s.w.org, async (tx) => {
+      await tx.query('SET LOCAL enable_seqscan = off'); // the table is too small to need an index otherwise
+      return tx.query(`EXPLAIN ${lookup![0]}`, lookup![1]);
+    });
+    expect(JSON.stringify(plan)).toMatch(/Index Cond: [^"]*dedupe_key/);
+  });
+});
