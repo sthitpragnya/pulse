@@ -7,6 +7,7 @@ import type { AccountVars, PersonVars } from '../contracts/session.ts';
 import { inviteLink } from '../contracts/paths.ts';
 import { hhmm } from '../lib/db.ts';
 import { canonicalTimeZone } from '../metrics/periods.ts';
+import { callerAddress, count, inviteKeys, tokenKeys } from './limits.ts';
 import { checkStrength, hashPassword } from './passwords.ts';
 import { currentSession, newToken, sameOrigin, sha256, startSession, switchSession } from './session.ts';
 
@@ -44,6 +45,7 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
 
   app.post('/auth/accept-invite', origin, async (c) => {
     const { token, name, password } = await parseBody(c, api['POST /auth/accept-invite'].request);
+    await count(db, tokenKeys(callerAddress(c, env.proxyHops)));
     const invite = await invitation(token);
     const current = await currentSession(db, env, c);
     const [found] = await db.asPlatform((tx) =>
@@ -111,16 +113,17 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
       tx.query<{ email: string }>('SELECT email FROM accounts WHERE id = $1', [c.var.accountId]),
     );
     if (!env.signupAllowlist.includes(account!.email)) throw new Forbidden();
-    const created = await db.asPlatform(async (tx) => {
-      // Checked first: the time zone is saved after the organization exists.
-      if (!(await tx.query('SELECT 1 FROM pg_timezone_names WHERE name = $1', [zone])).length) throw new ApiError('invalid');
-      const [made] = await tx.query<{ id: string }>('SELECT app.create_org($1, $2) AS id', [name, c.var.accountId]);
-      const [person] = await tx.query<{ id: string; org_id: string }>('SELECT id, org_id FROM persons WHERE id = $1', [made!.id]);
+    const orgId = await db.asPlatform(async (tx) => {
+      const [made] = await tx.query<{ id: string }>('SELECT app.create_org($1, $2, $3) AS id', [name, c.var.accountId, zone]);
+      const [person] = await tx.query<{ org_id: string }>('SELECT org_id FROM persons WHERE id = $1', [made!.id]);
       await switchSession(tx, env, c, person!.org_id);
-      return person!;
+      return person!.org_id;
+    }).catch((error) => {
+      // A zone that Node knows and Postgres does not.
+      if ((error as { code?: string }).code === '23514') throw new ApiError('invalid');
+      throw error;
     });
-    await db.asOrg(created.org_id, (tx) => tx.query('UPDATE persons SET time_zone = $2 WHERE id = $1', [created.id, zone]));
-    return reply(c, 'POST /api/orgs', { orgId: created.org_id });
+    return reply(c, 'POST /api/orgs', { orgId });
   });
 
   app.get('/api/me', requireAccount, async (c) => {
@@ -157,7 +160,10 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
     const { email, isAdmin = false } = await parseBody(c, api['POST /api/admin/people'].request);
     const { personId, orgId } = c.var;
     const token = newToken();
-    const person = await db.asOrg(orgId, async (tx) => {
+    // Before counting, so that only an admin can use up the organization's invitations.
+    await db.asOrg(orgId, (tx) => requireAdmin(tx, personId));
+    const forget = await count(db, inviteKeys(orgId, email));
+    const invited = db.asOrg(orgId, async (tx) => {
       await requireAdmin(tx, personId);
       // An invited or removed person is invited afresh, and the old link stops working (R31).
       const [row] = await tx.query<{ id: string; email: string; name: string | null; status: string; isAdmin: boolean }>(
@@ -174,11 +180,18 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
       const groups = await tx.query<{ group_id: string }>('SELECT group_id FROM person_groups WHERE person_id = $1', [row.id]);
       return { ...row, groupIds: groups.map((g) => g.group_id) };
     });
-    await mailer.send(
-      email,
-      'You are invited to Pulse',
-      `Join ${await orgName(orgId)} on Pulse. The link works for 7 days:\n${inviteLink(env.baseUrl, token)}\n`,
-    );
+    let person;
+    try {
+      person = await invited;
+      await mailer.send(
+        email,
+        'You are invited to Pulse',
+        `Join ${await orgName(orgId)} on Pulse. The link works for 7 days:\n${inviteLink(env.baseUrl, token)}\n`,
+      );
+    } catch (error) {
+      await db.asPlatform(forget); // nothing was sent
+      throw error;
+    }
     return reply(c, 'POST /api/admin/people', { person });
   });
 

@@ -289,21 +289,22 @@ describe('sign-in limits', () => {
   it('answers 429 after 10 failures for one email, for 15 minutes', async () => {
     const u = await w.user();
     await clearAttempts();
-    for (let i = 0; i < 10; i++) expect((await fail(i % 2 ? u.email : u.email.toUpperCase())).status, `try ${i}`).toBe(401);
-    const b = w.browser();
+    const b = w.browser(); // one address: 10 is the limit for an email and address together (R83)
+    for (let i = 0; i < 10; i++) expect((await fail(i % 2 ? u.email : u.email.toUpperCase(), b)).status, `try ${i}`).toBe(401);
     expect(await answer(await w.login(b, u.email))).toEqual([429, { error: 'rate_limited' }]);
     expect(await w.signedIn(b)).toBe(false);
     await ageAttempts(14);
-    expect((await w.login(w.browser(), u.email)).status).toBe(429);
+    expect((await w.login(b, u.email)).status).toBe(429);
     await ageAttempts(2);
-    expect((await w.login(w.browser(), u.email)).status).toBe(200);
+    expect((await w.login(b, u.email)).status).toBe(200);
   });
 
   it('limits an unknown email in the same way', async () => {
     await clearAttempts();
     const email = uniqueEmail();
-    for (let i = 0; i < 10; i++) expect((await fail(email)).status).toBe(401);
-    expect((await fail(email)).status).toBe(429);
+    const b = w.browser();
+    for (let i = 0; i < 10; i++) expect((await fail(email, b)).status).toBe(401);
+    expect((await fail(email, b)).status).toBe(429);
   });
 
   it('answers 429 after 50 failures from one address, whatever it claims to forward', async () => {
@@ -324,7 +325,8 @@ describe('sign-in limits', () => {
   it('lets no concurrent attempts slip past the email limit', async () => {
     await clearAttempts();
     const email = uniqueEmail();
-    const all = await Promise.all(Array.from({ length: 30 }, () => fail(email)));
+    const b = w.browser();
+    const all = await Promise.all(Array.from({ length: 30 }, () => fail(email, b)));
     const statuses = all.map((r) => r.status);
     expect(statuses.filter((s) => s === 401).length).toBeLessThanOrEqual(10);
     expect(statuses.filter((s) => s !== 401 && s !== 429)).toEqual([]);

@@ -89,7 +89,7 @@ TO pulse_user, pulse_org;
 
 -- Creating an organization (R3)
 
-CREATE FUNCTION app.create_org(p_name text, p_account uuid) RETURNS uuid
+CREATE FUNCTION app.create_org(p_name text, p_account uuid, p_time_zone text DEFAULT 'UTC') RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = app, public, pg_temp AS $$
 DECLARE
   v_email text;
@@ -102,14 +102,14 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION 'account is unknown or its email is not verified'; END IF;
   INSERT INTO public.orgs (name) VALUES (p_name) RETURNING id INTO v_org;
   INSERT INTO public.app_settings (org_id) VALUES (v_org);
-  INSERT INTO public.persons (org_id, account_id, email, name, status, is_admin)
-    VALUES (v_org, p_account, v_email, v_name, 'active', true) RETURNING id INTO v_person;
+  INSERT INTO public.persons (org_id, account_id, email, name, status, is_admin, time_zone)
+    VALUES (v_org, p_account, v_email, v_name, 'active', true, p_time_zone) RETURNING id INTO v_person;
   INSERT INTO public.audit_log (org_id, actor_person_id, action, target, detail)
     VALUES (v_org, v_person, 'org.create', v_org::text, jsonb_build_object('name', p_name));
   RETURN v_person;
 END
 $$;
-GRANT EXECUTE ON FUNCTION app.create_org(text, uuid) TO pulse_platform;
+GRANT EXECUTE ON FUNCTION app.create_org(text, uuid, text) TO pulse_platform;
 
 -- Triggers
 

@@ -82,7 +82,7 @@ describe('signing in', () => {
   it('links to a verified account and keeps its password', async () => {
     const u = await w.user();
     const b = w.browser();
-    await google.signIn(b, { email: u.email.toUpperCase() });
+    await google.signIn(b, { email: u.email.toUpperCase(), hd: 'a.test' }); // R82
     expect(await w.signedIn(b)).toBe(true);
     const account = (await w.account(u.email))!;
     expect(account.id).toBe(u.id);

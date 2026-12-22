@@ -191,7 +191,7 @@ const ISSUER = 'https://accounts.google.com';
 const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
 
-export type Claims = { sub: string; email: string; email_verified: boolean; name?: string; nonce?: string; aud?: string; iss?: string };
+export type Claims = { sub: string; email: string; email_verified: boolean; name?: string; nonce?: string; aud?: string; iss?: string; hd?: string };
 
 export function fakeGoogle() {
   const codes = new Map<string, { claims: Claims; challenge: string; redirectUri: string }>();

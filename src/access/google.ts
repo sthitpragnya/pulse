@@ -23,10 +23,17 @@ export function googleRoutes(app: Hono, { db, env }: AppDeps) {
       }));
   }
 
-  /** Every failure goes back to the sign-in page (R37). Only the error's kind is logged: the rest can quote tokens. */
+  /** Every failure goes back to the sign-in page (R37). */
   function turnAway(error: unknown) {
-    const code: ErrorCode = error instanceof ApiError ? error.code : 'unauthenticated';
-    log.info('google sign-in refused', { reason: (error as { code?: string }).code, kind: (error as Error).name });
+    const refusal =
+      error instanceof ApiError ||
+      [oidc.ClientError, oidc.AuthorizationResponseError, oidc.ResponseBodyError, oidc.WWWAuthenticateChallengeError].some(
+        (kind) => error instanceof kind,
+      );
+    const code: ErrorCode = error instanceof ApiError ? error.code : refusal ? 'unauthenticated' : 'internal';
+    // A refusal is logged by its kind only: the rest can quote tokens. Anything else is our fault (R20).
+    if (refusal) log.info('google sign-in refused', { reason: (error as { code?: string }).code, kind: (error as Error).name });
+    else log.error('google sign-in failed', { error });
     return signInErrorLink(env.baseUrl, code);
   }
 
@@ -67,25 +74,33 @@ export function googleRoutes(app: Hono, { db, env }: AppDeps) {
       });
       const claims = tokens.claims()!;
       if (claims.email_verified !== true || typeof claims.email !== 'string') throw new ApiError('unauthenticated');
+      // Checked before lowercasing, which turns some other characters into plain letters (R82).
+      if (!/^[\x21-\x7e]+$/.test(claims.email)) throw new ApiError('unauthenticated');
       const email = claims.email.toLowerCase();
+      // Only then does Google answer for who holds the address today.
+      const authoritative = email.endsWith('@gmail.com') || !!claims.hd;
       const name = typeof claims.name === 'string' && claims.name ? claims.name : email;
 
       await db.asPlatform(async (tx) => {
-        const [known] = await tx.query<{ id: string }>('SELECT id FROM accounts WHERE google_sub = $1', [claims.sub]);
+        const [known] = await tx.query<{ id: string }>('SELECT id FROM accounts WHERE google_sub = $1 FOR SHARE', [
+          claims.sub,
+        ]);
         if (known) return startSession(tx, env, c, known.id);
+        // Nothing on conflict: a first sign-in that arrives twice finds the row the other one made.
+        const [created] = await tx.query<{ id: string }>(
+          `INSERT INTO accounts (email, name, google_sub, email_verified_at) VALUES ($1, $2, $3, now())
+           ON CONFLICT DO NOTHING RETURNING id`,
+          [email, name, claims.sub],
+        );
+        if (created) return startSession(tx, env, c, created.id);
         const [account] = await tx.query<{ id: string; verified: boolean; google_sub: string | null }>(
           'SELECT id, email_verified_at IS NOT NULL AS verified, google_sub FROM accounts WHERE email = $1 FOR UPDATE',
           [email],
         );
-        if (!account) {
-          const [created] = await tx.query<{ id: string }>(
-            'INSERT INTO accounts (email, name, google_sub, email_verified_at) VALUES ($1, $2, $3, now()) RETURNING id',
-            [email, name, claims.sub],
-          );
-          return startSession(tx, env, c, created!.id);
-        }
-        // Another Google identity already holds this account, e.g. a reassigned work address.
-        if (account.verified && account.google_sub) throw new ApiError('conflict');
+        if (!account) throw new ApiError('conflict');
+        if (account.google_sub === claims.sub) return startSession(tx, env, c, account.id);
+        // Another Google identity already holds this account, or Google cannot say the address is still this person's.
+        if (account.verified && (account.google_sub || !authoritative)) throw new ApiError('conflict');
         if (!account.verified) {
           // Whoever signed up with this address never proved it: nothing of theirs stays.
           await tx.query('UPDATE accounts SET password_hash = NULL, name = $2, email_verified_at = now() WHERE id = $1', [

@@ -1,30 +1,30 @@
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { ApiError } from '../contracts/access.ts';
 
 // OWASP's scrypt setting with 32 MiB a hash.
 const OPTIONS = { N: 2 ** 15, r: 8, p: 3, maxmem: 64 * 1024 * 1024 };
 const KEYLEN = 64;
-// Half of libuv's four threads, so that hashing leaves room for DNS and files.
-const AT_ONCE = 2;
+// Sign-in has its own share (R69), so nothing else can block it. Together 3 of libuv's 4 threads and 96 MiB.
+type Share = { atOnce: number; running: number; waiting: (() => void)[] };
+const SIGN_IN: Share = { atOnce: 2, running: 0, waiting: [] };
+const OTHER: Share = { atOnce: 1, running: 0, waiting: [] };
 const MAX_WAITING = 100;
 
-let running = 0;
-const waiting: (() => void)[] = [];
-
-async function derive(password: string, salt: Buffer): Promise<Buffer> {
-  if (running < AT_ONCE) running++;
+async function derive(password: string, salt: Buffer, share: Share): Promise<Buffer> {
+  if (share.running < share.atOnce) share.running++;
   else {
-    if (waiting.length >= MAX_WAITING) throw new ApiError('rate_limited');
-    await new Promise<void>((next) => waiting.push(next)); // the one finishing hands over its place
+    if (share.waiting.length >= MAX_WAITING) throw new ApiError('rate_limited');
+    await new Promise<void>((next) => share.waiting.push(next)); // the one finishing hands over its place
   }
   try {
     return await new Promise((resolve, reject) =>
       scrypt(password, salt, KEYLEN, OPTIONS, (error, key) => (error ? reject(error) : resolve(key))),
     );
   } finally {
-    const next = waiting.shift();
+    const next = share.waiting.shift();
     if (next) next();
-    else running--;
+    else share.running--;
   }
 }
 
@@ -33,32 +33,43 @@ const stored = (salt: Buffer, key: Buffer) => `scrypt1$${salt.toString('base64')
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16);
-  return stored(salt, await derive(password, salt));
+  return stored(salt, await derive(password, salt, OTHER));
 }
 
 // Compared against when there is no hash, so that an unknown email costs the same work.
 const NOBODY = stored(randomBytes(16), randomBytes(KEYLEN));
 
-export async function verifyPassword(password: string, hash: string | null | undefined): Promise<boolean> {
+export async function verifyPassword(password: string, hash: string | null | undefined, signIn = true): Promise<boolean> {
   const [, salt, key] = (hash ?? NOBODY).split('$');
-  const same = timingSafeEqual(await derive(password, Buffer.from(salt!, 'base64')), Buffer.from(key!, 'base64'));
+  const same = timingSafeEqual(await derive(password, Buffer.from(salt!, 'base64'), signIn ? SIGN_IN : OTHER), Buffer.from(key!, 'base64'));
   return same && !!hash;
 }
 
-// Only entries of 12 characters or more matter: shorter ones are refused anyway.
-// shortcut: a hand-picked list; bundle a breach corpus before opening sign-up to the public.
-const COMMON = new Set(
-  `123456789012 1234567890123 12345678901234 123456123456 123123123123 111111111111 000000000000 123456654321
-   987654321098 1234567890ab 123456789abc abcdefghijkl abc123abc123 1q2w3e4r5t6y 1qaz2wsx3edc qwertyuiop12
-   qwertyuiop123 qwerty123456 qwerty1234567 123456qwerty qwertyqwerty asdfghjkl123 zxcvbnm12345 password1234
-   password12345 password123456 passwordpassword password1234! password@123 passw0rd1234 p@ssw0rd1234
-   p@ssword1234 mypassword123 changeme1234 changemeplease welcome12345 welcome@1234 letmein123456 letmeinletmein
-   administrator admin1234567 adminadminadmin iloveyou1234 iloveyouiloveyou sunshine1234 princess1234
-   football1234 baseball1234 superman1234 starwars1234 trustno1trustno1 monkey123456 dragon123456 computer1234
-   internet1234 whatever1234 michael12345 jennifer1234 summer2025!! correcthorsebatterystaple`.split(/\s+/),
-);
+// common-passwords.LICENSE says where the list is from. Entries under 12 characters are left out: refused anyway.
+const lines = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8').split('\n');
+const LISTED = new Set(lines('./common-passwords.txt'));
+// The 5,000 most frequent words of the same source (R84), then months, weekdays and a few the source lacks.
+const WORDS = new Set([
+  ...lines('./common-words.txt'),
+  ...'january february march april may june july august september october november december'.split(' '),
+  ...'monday tuesday wednesday thursday friday saturday sunday trustno pulse login'.split(' '),
+]);
 
-/** Where a password is set; the schema has already checked its length (R23). */
+/** A common word, or one repeated, with only digits and symbols around it. */
+function isCommonWord(password: string) {
+  const core = password.replace(/^\P{L}+|\P{L}+$/gu, '');
+  // @ and 0 also read as the letters they stand in for.
+  return [core, core.replaceAll('@', 'a').replaceAll('0', 'o')].some((text) => {
+    for (let n = 1; n <= text.length; n++) {
+      const word = text.slice(0, n);
+      if (WORDS.has(word) && word.repeat(text.length / n) === text) return true;
+    }
+    return false;
+  });
+}
+
+/** Where a password is set; the schema has already checked its length (R23, R84). */
 export function checkStrength(password: string) {
-  if (COMMON.has(password.toLowerCase())) throw new ApiError('invalid', 'That password is too common. Choose another.');
+  const p = password.toLowerCase();
+  if (LISTED.has(p) || isCommonWord(p)) throw new ApiError('invalid', 'That password is too common. Choose another.');
 }
