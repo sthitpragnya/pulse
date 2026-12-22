@@ -232,8 +232,12 @@ later ruling changed an earlier one, only the current rule is written here.
   `timeZone`; without one the answer is `invalid`, never a silent UTC.
 - **R92 (Connectors).** A connector that knows its own zone decides the metric's zone; a different `timeZone` in a request is
   `invalid`. When a fetch finds that the source's zone is no longer the metric's, it stores nothing and fails with a
-  reason that says to save the metric again. Saving, or moving the metric to another connection, takes the new zone and
-  moves the stored points to the same local date and time in it, in one transaction, so no day doubles or shifts.
+  reason that says to save the metric again. Saving, or moving the metric to another connection, takes the new zone.
+- **R94 (Connectors).** When the zone of a day or week metric changes, for any connector and any reason, and every stored
+  point stands at the start of a local day in the old zone, the points move to the start of the same date in the new one,
+  in the same transaction. Otherwise they are real moments and stay. Points read before their period had settled are
+  deleted; the next fetch reads them again. A save that changes the configuration, connection, grain or zone first ends
+  the running fetch's lease, before it locks anything else, so that a late result is dropped.
 - **R93 (Connectors).** A connector may list the grains it supports; others are `invalid`. Google Analytics supports `day` only.
 - **R75 (Connectors).** `createFetchSource` moves the window's start back to the start of its local week, day or, for an
   instant metric, hour, so that a tool that groups by period never replaces a full count with part of one. The preview
