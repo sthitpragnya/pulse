@@ -19,6 +19,7 @@ const text = z.string();
 const name = str.trim().min(1).max(200);
 const email = str.trim().toLowerCase().pipe(z.email().max(254));
 const password = z.string().min(12).max(200); // where one is set (R23)
+const givenPassword = z.string().min(1).max(200); // where an existing one is typed
 const token = str.min(1).max(200);
 const timeZone = str.min(1).max(100);
 const digestTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -196,8 +197,9 @@ const route = <Q extends z.ZodType, R extends z.ZodType>(request: Q, response: R
 export const api = {
   // Access
   'POST /auth/signup': route(obj({ email, name, password }), empty),
-  'POST /auth/verify': route(obj({ token }), empty),
-  'POST /auth/login': route(obj({ email, password: z.string().min(1).max(200) }), empty),
+  // The link alone is not enough: somebody else may have chosen the password (R52).
+  'POST /auth/verify': route(obj({ token, password: givenPassword }), empty),
+  'POST /auth/login': route(obj({ email, password: givenPassword }), empty),
   'POST /auth/logout': route(empty, empty),
   'POST /auth/forgot': route(obj({ email }), empty),
   'POST /auth/reset': route(obj({ token, password }), empty),

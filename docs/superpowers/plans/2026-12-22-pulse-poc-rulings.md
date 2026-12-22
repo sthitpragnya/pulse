@@ -66,6 +66,10 @@ later ruling changed an earlier one, only the current rule is written here.
   never the plain email or address.
 - **R51.** Accepting an invitation as an unverified account first clears that account's old password and sessions, as
   Google sign-in does, so nobody can plant an account in advance.
+- **R52.** Opening a verification link also asks for the password chosen at sign-up, so a person who clicks a link they
+  did not ask for cannot activate a password that somebody else planted.
+- **R53.** A failed sign-in commits its row in `auth_attempts` before the 401 is thrown; throwing inside `asPlatform`
+  would roll it back. `requirePerson` checks that the person is active on every request.
 - **R49.** `requirePerson` and `requireAccount` check the request origin; Access also checks it on its own public `POST`
   routes.
 
@@ -164,6 +168,12 @@ later ruling changed an earlier one, only the current rule is written here.
 
 **Web (Tasks 14 and 15)**
 - Special-case the `generic` connector: its secret names are free-form, so it has no fixed credential fields.
+
+- **R54 (Slack).** Reinstalling in the same organization updates the existing install. Only a workspace that is installed
+  for another organization is reported as linked elsewhere.
+- **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
+- **R56 (Task 17).** `docker-compose.yml` runs Postgres with `fsync=off`, for local development only. Production never uses
+  that file for its database.
 
 ## Known limits left in place
 

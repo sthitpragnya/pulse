@@ -240,6 +240,11 @@ describe('passwords (R23)', () => {
     expect(accepts(route, { ...rest, password: 'x'.repeat(12) })).toBe(true);
   });
 
+  it('asks for the sign-up password when an email is verified (R52)', () => {
+    expect(accepts('POST /auth/verify', { token: 'abc', password: 'x' })).toBe(true);
+    expect(accepts('POST /auth/verify', { token: 'abc' })).toBe(false);
+  });
+
   it('asks sign-in only for a non-empty one', () => {
     expect(accepts('POST /auth/login', { email: 'a@b.test', password: 'x' })).toBe(true);
     expect(accepts('POST /auth/login', { email: 'a@b.test', password: '' })).toBe(false);
