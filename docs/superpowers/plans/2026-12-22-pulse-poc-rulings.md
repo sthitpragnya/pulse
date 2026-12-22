@@ -227,6 +227,8 @@ later ruling changed an earlier one, only the current rule is written here.
   values, which keep their totals. When the points move, the totals are already right and nothing is rebuilt.
 - **R90 (Pipeline).** An alert keeps the condition it fired on (`op`, `threshold`, `stale_minutes`, copied to `alerts`), and
   its messages, Home and the metric page say it: `MRR is $600, below $1,000`.
+- **R95 (Task 16).** `rebuildRollups` moves to `src/metrics`, and Connectors' metric PATCH calls it when the zone changed and
+  the points stayed (R88).
 - **R91 (all).** `src/metrics/query.ts` has `summarizeMany`, one query for many metrics and periods, with exactly the values
   of `summarize`. Pipeline adds it.
 - **R74 (Connectors).** A connector is told the metric's zone: `window.timeZone`, for `fetch` and for the preview, whose
@@ -238,8 +240,9 @@ later ruling changed an earlier one, only the current rule is written here.
   reason that says to save the metric again. Saving, or moving the metric to another connection, takes the new zone.
 - **R94 (Connectors).** When the zone of a day or week metric changes, for any connector and any reason, and every stored
   point stands at the start of a local day in the old zone, the points move to the start of the same date in the new one,
-  in the same transaction. Otherwise they are real moments and stay. Points read before their period had settled are
-  deleted; the next fetch reads them again. A save that changes the configuration, connection, grain or zone first ends
+  in the same transaction. Otherwise they are real moments and stay. The points of the last 7 days, or
+  of the R73 window when that is longer, are deleted together with their daily totals, moved or not, and the next fetch
+  reads that whole window again. A save that changes the configuration, connection, grain or zone first ends
   the running fetch's lease, before it locks anything else, so that a late result is dropped.
 - **R93 (Connectors).** A connector may list the grains it supports; others are `invalid`. Google Analytics supports `day` only.
 - **R75 (Connectors).** `createFetchSource` moves the window's start back to the start of its local week, day or, for an
