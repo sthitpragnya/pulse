@@ -1,0 +1,220 @@
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { audit, Forbidden, NotFound, requireAdmin, requireLevel } from '../../src/contracts/access.ts';
+import { api } from '../../src/contracts/api.ts';
+import type { AppDeps } from '../../src/contracts/deps.ts';
+import { createApp } from '../../src/server/app.ts';
+import { createTestDb, type TestDb } from '../helpers/db.ts';
+import { seedPersonas, type Personas } from '../helpers/seed.ts';
+
+let t: TestDb;
+let p: Personas;
+beforeAll(async () => {
+  t = await createTestDb();
+  p = await seedPersonas(t.db);
+});
+afterAll(() => t?.drop());
+
+describe('requireLevel', () => {
+  const need = (person: string, metric: string, min: 0 | 1 | 2 | 3) =>
+    t.db.asOrg(p.org, (tx) => requireLevel(tx, person, metric, min));
+
+  it('passes at or above the level asked for', async () => {
+    await expect(need(p.junior, p.latency, 1)).resolves.toBeUndefined();
+    await expect(need(p.rev, p.mrr, 3)).resolves.toBeUndefined();
+    await expect(need(p.rev, p.mrr, 1)).resolves.toBeUndefined();
+  });
+
+  it('throws Forbidden when the metric is visible but the level too low', async () => {
+    await expect(need(p.junior, p.latency, 2)).rejects.toBeInstanceOf(Forbidden);
+    await expect(need(p.junior, p.signups, 3)).rejects.toBeInstanceOf(Forbidden);
+  });
+
+  it.each([1, 3] as const)('throws NotFound at level 0, whatever level %d is asked for', async (min) => {
+    await expect(need(p.junior, p.mrr, min)).rejects.toBeInstanceOf(NotFound);
+    await expect(need(p.priya, p.mrr, min)).rejects.toBeInstanceOf(NotFound);
+    await expect(need(p.outsider, p.signups, min)).rejects.toBeInstanceOf(NotFound);
+    await expect(need(p.junior, p.otherMetric, min)).rejects.toBeInstanceOf(NotFound);
+    await expect(need(p.junior, randomUUID(), min)).rejects.toBeInstanceOf(NotFound);
+  });
+
+  it('works for the signed-in person in asPerson too', async () => {
+    await expect(t.db.asPerson(p.junior, (tx) => requireLevel(tx, p.junior, p.latency, 1))).resolves.toBeUndefined();
+    await expect(t.db.asPerson(p.junior, (tx) => requireLevel(tx, p.junior, p.mrr, 1))).rejects.toBeInstanceOf(NotFound);
+  });
+});
+
+describe('requireAdmin', () => {
+  const check = (person: string) => t.db.asOrg(p.org, (tx) => requireAdmin(tx, person));
+
+  it('passes an admin and throws Forbidden for everyone else', async () => {
+    await expect(check(p.priya)).resolves.toBeUndefined();
+    await expect(check(p.junior)).rejects.toBeInstanceOf(Forbidden);
+    await expect(check(p.outsider)).rejects.toBeInstanceOf(Forbidden); // an admin, but elsewhere
+    await expect(check(randomUUID())).rejects.toBeInstanceOf(Forbidden);
+  });
+});
+
+describe('audit', () => {
+  const rows = (action: string) =>
+    t.db.asOrg(p.org, (tx) =>
+      tx.query('SELECT org_id, actor_person_id, target, detail FROM audit_log WHERE action = $1', [action]),
+    );
+
+  it('writes the organization of the transaction by itself (R5)', async () => {
+    await t.db.asOrg(p.org, (tx) => audit(tx, p.priya, 'test.detail', 'thing', { level: 2 }));
+    await t.db.asOrg(p.org, (tx) => audit(tx, p.priya, 'test.plain', 'thing'));
+    const base = { org_id: p.org, actor_person_id: p.priya, target: 'thing' };
+    expect(await rows('test.detail')).toEqual([{ ...base, detail: { level: 2 } }]);
+    expect(await rows('test.plain')).toEqual([{ ...base, detail: {} }]);
+  });
+
+  it('rolls back with its transaction', async () => {
+    const attempt = t.db.asOrg(p.org, async (tx) => {
+      await audit(tx, p.priya, 'test.rollback', 'thing');
+      throw new Error('undo');
+    });
+    await expect(attempt).rejects.toThrow('undo');
+    expect(await rows('test.rollback')).toEqual([]);
+  });
+
+  it('refuses an actor of another organization', async () => {
+    await expect(t.db.asOrg(p.org, (tx) => audit(tx, p.outsider, 'test.foreign', 'thing'))).rejects.toThrow(/foreign key/);
+  });
+});
+
+describe('error responses (R20)', () => {
+  const app = () => {
+    const a = createApp({ db: t.db, env: {}, mailer: {} } as unknown as AppDeps);
+    a.get('/test/:id/:min', async (c) => {
+      const min = Number(c.req.param('min')) as 1 | 3;
+      await t.db.asOrg(p.org, (tx) => requireLevel(tx, p.junior, c.req.param('id'), min));
+      return c.text('ok');
+    });
+    a.get('/thrown', () => {
+      throw new NotFound();
+    });
+    return a;
+  };
+  const get = async (path: string) => {
+    const res = await app().request(path);
+    return { status: res.status, type: res.headers.get('content-type'), body: await res.text() };
+  };
+
+  it('answers the same 404 for hidden, other-organization and random ids', async () => {
+    const hidden = await get(`/test/${p.mrr}/1`);
+    expect(hidden.status).toBe(404);
+    expect(hidden.body).not.toContain(p.mrr);
+    expect(await get(`/test/${p.otherMetric}/1`)).toEqual(hidden);
+    expect(await get(`/test/${randomUUID()}/1`)).toEqual(hidden);
+    expect(await get('/thrown')).toEqual(hidden);
+  });
+
+  it('answers 403 with a fixed body when the level is too low', async () => {
+    const low = await get(`/test/${p.latency}/3`);
+    expect(low.status).toBe(403);
+    expect(await get(`/test/${p.signups}/3`)).toEqual(low);
+    expect(low.body).not.toContain(p.latency);
+  });
+});
+
+const crud = (path: string, verbs = ['GET', 'POST', 'PATCH:id', 'DELETE:id']) =>
+  verbs.map((v) => `${v.replace(':id', '')} ${path}${v.endsWith(':id') ? '/:id' : ''}`);
+
+const ROUTES = [
+  ...['signup', 'verify', 'login', 'logout', 'forgot', 'reset', 'accept-invite', 'switch-org'].map((r) => `POST /auth/${r}`),
+  'GET /auth/google',
+  'GET /auth/google/callback',
+  'POST /api/orgs',
+  'GET /api/me',
+  'PATCH /api/me/settings',
+  'GET /api/me/access',
+  'GET /api/admin/people/:id/access',
+  ...crud('/api/admin/people'),
+  ...crud('/api/admin/groups'),
+  ...crud('/api/admin/grants', ['GET', 'POST', 'DELETE:id']),
+  ...crud('/api/admin/labels'),
+  'GET /api/admin/audit',
+  'PATCH /api/admin/settings',
+  'GET /api/admin/connectors',
+  ...crud('/api/admin/connections'),
+  'POST /api/admin/connections/:id/test',
+  'POST /api/admin/preview',
+  ...crud('/api/admin/metrics'),
+  'GET /api/home',
+  'GET /api/metrics',
+  'GET /api/metrics/:id',
+  'GET /api/metrics/:id/series',
+  'PUT /api/metrics/:id/follow',
+  'DELETE /api/metrics/:id/follow',
+  'GET /api/metrics/:id/rules',
+  'POST /api/metrics/:id/rules',
+  'PATCH /api/metrics/:id/rules/:ruleId',
+  'DELETE /api/metrics/:id/rules/:ruleId',
+  'PATCH /api/metrics/:id',
+  'PUT /api/metrics/:id/owners/:personId',
+  'DELETE /api/metrics/:id/owners/:personId',
+  'GET /slack/install',
+  'GET /slack/oauth',
+  'POST /slack/events',
+  'POST /slack/commands',
+  'POST /slack/interactions',
+  'GET /api/admin/slack',
+  'POST /api/ask',
+  'GET /api/admin/ask-log',
+];
+
+describe('api schemas', () => {
+  const schemas = api as unknown as Record<string, { request: z.ZodType; response: z.ZodType }>;
+
+  it.each(ROUTES)('%s has a request and a response schema', (route) => {
+    expect(schemas[route]?.request).toBeInstanceOf(z.ZodType);
+    expect(schemas[route]?.response).toBeInstanceOf(z.ZodType);
+  });
+
+  const connection = {
+    id: randomUUID(),
+    kind: 'stripe',
+    name: 'Stripe live',
+    status: 'failing',
+    statusReason: 'permission denied',
+    createdAt: '2026-12-22T00:00:00.000Z',
+  };
+  const leak = 'sk_live_must_not_appear';
+  const leaking = {
+    ...connection,
+    credentials: { apiKey: leak },
+    credentials_encrypted: leak,
+    credentialsEncrypted: leak,
+    apiKey: leak,
+  };
+
+  it.each([
+    ['GET /api/admin/connections', (c: object) => ({ connections: [c] })],
+    ['POST /api/admin/connections', (c: object) => ({ connection: c })],
+    ['PATCH /api/admin/connections/:id', (c: object) => ({ connection: c })],
+  ])('%s cannot carry a credential value', (route, body) => {
+    const { response } = schemas[route]!;
+    expect(response.safeParse(body(connection)).data).toEqual(body(connection));
+    expect(JSON.stringify(response.safeParse(body(leaking)).data ?? {})).not.toContain(leak);
+  });
+
+  // No open object, record or unknown anywhere, and no field named like a secret.
+  function assertClosed(node: unknown): void {
+    const s = node as Record<string, any>;
+    const keys = Object.keys(s).filter((k) => k !== '$schema' && k !== 'description');
+    expect(keys, 'an unknown or any value lets a credential through').not.toEqual([]);
+    if (s.type === 'object') expect(s.additionalProperties).toBe(false);
+    for (const [name, child] of Object.entries(s.properties ?? {})) {
+      expect(name).not.toMatch(/credential|secret|token|password|api_?key/i);
+      assertClosed(child);
+    }
+    if (s.items) assertClosed(s.items);
+    for (const child of [...(s.anyOf ?? []), ...(s.oneOf ?? []), ...(s.allOf ?? [])]) assertClosed(child);
+  }
+
+  it.each(ROUTES.filter((r) => r.includes('/api/admin/connections')))('%s has a closed response', (route) => {
+    assertClosed(z.toJSONSchema(schemas[route]!.response, { io: 'output', unrepresentable: 'any' }));
+  });
+});

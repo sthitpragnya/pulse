@@ -75,6 +75,44 @@ describe('catalog', () => {
     expect(rows).toEqual([]);
   });
 
+  it('lets exactly these roles execute each app function', async () => {
+    // Written from the brief and rulings. Access questions: a person (asPerson) and background work (asOrg, R4,
+    // R14). create_org: the platform only (R3). The admin lists: a signed-in admin only. Triggers and the
+    // migration helper: nobody.
+    const asking = ['pulse_user', 'pulse_org'];
+    const expected: Record<string, string[]> = {
+      access: asking,
+      current_org: asking,
+      current_person: asking,
+      effective_level: asking,
+      is_admin: asking,
+      metric_owners: asking,
+      create_org: ['pulse_platform'],
+      admin_ask_log: ['pulse_user'],
+      admin_metrics: ['pulse_user'],
+      clear_removed_person: [],
+      lock_org: [],
+      protect: [],
+      refuse_audit_change: [],
+      refuse_grant_on_restricted_label: [],
+      refuse_losing_last_admin: [],
+      refuse_restricting_shared_label: [],
+      refuse_unknown_time_zone: [],
+    };
+    const { rows } = await ownerQuery(
+      t.ownerUrl,
+      `SELECT p.proname AS name, coalesce(array_agg(r.rolname::text ORDER BY r.rolname)
+         FILTER (WHERE has_function_privilege(r.oid, p.oid, 'EXECUTE')), '{}') AS roles
+       FROM pg_proc p CROSS JOIN pg_roles r
+       WHERE p.pronamespace = 'app'::regnamespace
+         AND r.rolname IN ('pulse_app', 'pulse_user', 'pulse_org', 'pulse_platform')
+       GROUP BY p.oid, p.proname`,
+    );
+    expect(Object.fromEntries(rows.map((r) => [r.name, r.roles]))).toEqual(
+      Object.fromEntries(Object.entries(expected).map(([name, roles]) => [name, [...roles].sort()])),
+    );
+  });
+
   it('gives pulse_user no right but SELECT', async () => {
     const { rows } = await ownerQuery(
       t.ownerUrl,
