@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { z } from 'zod';
 import { createFetchSource, connectors } from '../../src/connectors/registry.ts';
 import { api } from '../../src/contracts/api.ts';
-import type { Connector } from '../../src/contracts/connector.ts';
+import { SourceError, type Connector } from '../../src/contracts/connector.ts';
 import { loadEnv } from '../../src/lib/env.ts';
 import { createTestDb, ownerQuery, type TestDb } from '../helpers/db.ts';
 import { testApp, type SignedIn } from '../helpers/app.ts';
@@ -120,7 +120,10 @@ const preview = (connectionId: string, c: object = config(), as = admin) =>
 /** A connector of our own, to see what the routes do with a failing or talkative one. */
 function fakeConnector() {
   const tested: Record<string, string>[] = [];
-  const state = { mode: 'ok' as 'ok' | 'refuse' | 'throw' };
+  const state = {
+    mode: 'ok' as 'ok' | 'refuse' | 'throw',
+    fetchError: (apiKey: string): Error => new Error(`rejected ${apiKey}`),
+  };
   const connector: Connector = {
     kind: 'fake',
     displayName: 'Fake',
@@ -137,7 +140,7 @@ function fakeConnector() {
       return state.mode === 'ok' ? { ok: true } : { ok: false, reason: `rejected ${creds.apiKey}` };
     },
     async fetch(_ctx, creds) {
-      throw new Error(`rejected ${creds.apiKey}`);
+      throw state.fetchError(creds.apiKey!);
     },
   };
   connectors.set('fake', connector);
@@ -538,6 +541,38 @@ describe('metrics', () => {
     expect(await rows(`SELECT 1 FROM rules WHERE id = '${mine.id}'`)).toHaveLength(1);
   });
 
+  // R57: a day or week total is judged once, when finished, so "for N minutes" means nothing there.
+  it.each(['day', 'week'])('refuses for_minutes on a %s metric', async (grain) => {
+    const connection = await connect();
+    const waiting = { ...above(5), forMinutes: 10 };
+    const count = async () => (await rows('SELECT count(*)::int AS n FROM metrics'))[0].n;
+    const before = await count();
+    const made = await call(admin, 'POST', '/api/admin/metrics', input(connection.id, { grain, rules: [waiting] }));
+    expect(made).toMatchObject({ status: 400, json: { error: 'invalid' } });
+    expect(await count()).toBe(before);
+
+    const metric = await createMetric(connection.id, { grain, rules: [above(5)] });
+    const rules = await defaultRules(metric.id);
+    for (const change of [[waiting], [{ id: metric.rules[0].id, ...waiting }]]) {
+      const res = await call(admin, 'PATCH', `/api/admin/metrics/${metric.id}`, { name: 'Not saved', rules: change });
+      expect(res).toMatchObject({ status: 400, json: { error: 'invalid' } });
+    }
+    expect(await defaultRules(metric.id)).toEqual(rules);
+    expect((await listed(metric.id)).name).toBe(metric.name);
+
+    // also when the same request is what makes it a day or week metric
+    const instant = await createMetric(connection.id);
+    const res = await call(admin, 'PATCH', `/api/admin/metrics/${instant.id}`, { grain, rules: [waiting] });
+    expect(res).toMatchObject({ status: 400, json: { error: 'invalid' } });
+    expect(await defaultRules(instant.id)).toEqual([]);
+  });
+
+  it('allows for_minutes on an instant metric', async () => {
+    const connection = await connect();
+    const metric = await createMetric(connection.id, { rules: [{ ...above(5), forMinutes: 10 }] });
+    expect(metric.rules).toMatchObject([{ forMinutes: 10 }]);
+  });
+
   it('archives a deleted metric and never restarts it (R39, R55)', async () => {
     const connection = await connect();
     const metric = await createMetric(connection.id, { labelIds: [ids.teamLabel] });
@@ -589,13 +624,63 @@ describe('fetch source', () => {
     expect(tool.hits).toEqual([]);
   });
 
-  it.each(['/fail', '/text', '/echo', '/inside'])('fails on %s with a message safe to store', async (path) => {
-    const { id } = await saved(path);
-    const error: Error = await fetchSource()(ids.org, id, window).then(
-      () => Promise.reject(new Error('expected a failure')),
-      (e) => e,
+  const failure = (id: string): Promise<Error> =>
+    fetchSource()(ids.org, id, window).then(
+      () => {
+        throw new Error('the fetch succeeded');
+      },
+      (e: Error) => e,
     );
-    expect(error.message).not.toBe('expected a failure');
+
+  // R57: the SourceError reason is shown to owners, so it must say something and be safe.
+  it.each([
+    ['/fail', '500'],
+    ['/text', ''],
+    ['/echo', 'No number at "data.total"'],
+  ])('throws a SourceError on %s', async (path, says) => {
+    const { id } = await saved(path);
+    const error = await failure(id);
+    expect(error).toBeInstanceOf(SourceError);
+    const { reason } = error as SourceError;
+    expect(reason).toContain(says);
+    expect(reason).not.toBe('');
+    expect(reason).not.toContain(TOKEN);
+    expect(reason).not.toContain(BODY.slice(0, 6));
+    expect(reason).not.toMatch(/Unexpected|is not valid JSON/);
+  });
+
+  it('passes on a connector’s SourceError, masked, and never promotes another error to one (R57)', async () => {
+    const fake = fakeConnector();
+    try {
+      const credentials = { account: 'invented', apiKey: TOKEN };
+      const { connection } = await ok('POST', '/api/admin/connections', { kind: 'fake', name: 'Fake', credentials });
+      const metric = await createMetric(connection.id);
+      const id = (await source(metric.id)).id as string;
+
+      fake.state.fetchError = () => new SourceError('permission denied');
+      expect(await failure(id)).toMatchObject({ reason: 'permission denied' });
+      expect(await failure(id)).toBeInstanceOf(SourceError);
+
+      fake.state.fetchError = (apiKey) => new SourceError(`rejected ${apiKey}`);
+      const masked = (await failure(id)) as SourceError;
+      expect(masked).toBeInstanceOf(SourceError);
+      expect(`${masked.reason} ${masked.message} ${masked.stack}`).not.toContain(TOKEN);
+      expect(masked.reason).toContain('•••');
+
+      fake.state.fetchError = (apiKey) => new Error(`parser said ${BODY} for ${apiKey}`);
+      const other = await failure(id);
+      expect(other).not.toBeInstanceOf(SourceError);
+      expect(`${other.message} ${other.stack}`).not.toContain(TOKEN);
+      await ok('DELETE', `/api/admin/connections/${connection.id}`);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  it('fails on a redirect inside, with a message safe to store', async () => {
+    const { id } = await saved('/inside');
+    const error = await failure(id);
+    expect(error.message).not.toBe('the fetch succeeded');
     const everything = `${error.message}\n${error.stack}\n${String(error.cause ?? '')}`;
     expect(everything).not.toContain(TOKEN);
     expect(error.message).not.toContain(BODY.slice(0, 6));

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { readPath } from '../../src/connectors/jsonPath.ts';
 import { connectors } from '../../src/connectors/registry.ts';
 import { genericConfig, type GenericConfig } from '../../src/contracts/configs.ts';
-import type { ConnectorCtx, SafeFetch } from '../../src/contracts/connector.ts';
+import { SourceError, type ConnectorCtx, type SafeFetch } from '../../src/contracts/connector.ts';
 
 const TOKEN = 'invented/token+91ac=';
 const BODY = 'body-marker-5d2e';
@@ -45,6 +45,13 @@ const failure = async (promise: Promise<unknown>): Promise<Error> => {
   );
   if (!error) throw new Error('expected a failure');
   return error;
+};
+
+/** R57: only a SourceError's reason is stored for owners; anything else becomes `Fetch failed`. */
+const sourceFailure = async (promise: Promise<unknown>): Promise<string> => {
+  const error = await failure(promise);
+  expect(error).toBeInstanceOf(SourceError);
+  return (error as SourceError).reason;
 };
 
 describe('readPath', () => {
@@ -117,8 +124,8 @@ describe('generic connector', () => {
   it('refuses a reference to a secret that is not saved, before sending anything', async () => {
     for (const name of ['absent', 'constructor']) {
       const { ctx, sent } = context({ data: { total: 1 } });
-      const error = await failure(run(ctx, { headers: [{ name: 'X-Key', value: `{{secret:${name}}}` }] }));
-      expect(error.message).toContain(name);
+      const reason = await sourceFailure(run(ctx, { headers: [{ name: 'X-Key', value: `{{secret:${name}}}` }] }));
+      expect(reason).toContain(name);
       expect(sent).toEqual([]);
     }
   });
@@ -159,7 +166,7 @@ describe('generic connector', () => {
     async (row) => {
       const data = [{ at: '2026-12-01T01:00:00Z', count: 2 }, row];
       const promise = run(context({ data }).ctx, { valuePath: 'data[*].count', timestampPath: 'data[*].at' });
-      await expect(promise).rejects.toThrow(/data\[\*\]\.at/);
+      expect(await sourceFailure(promise)).toContain('data[*].at');
     },
   );
 
@@ -185,29 +192,32 @@ describe('generic connector', () => {
     '{"data":{"total":1e999}}',
     'null',
   ])('fails, and stores no 0, for %j', async (response) => {
-    await expect(run(context(response).ctx)).rejects.toThrow('No number at "data.total"');
+    expect(await sourceFailure(run(context(response).ctx))).toContain('No number at "data.total"');
   });
 
   it.each(['sum', 'average', 'last', 'count'] as const)('fails on an empty array (%s)', async (combine) => {
     const promise = run(context({ data: [] }).ctx, { valuePath: 'data[*].count', combine });
-    await expect(promise).rejects.toThrow('No number at "data[*].count"');
+    expect(await sourceFailure(promise)).toContain('No number at "data[*].count"');
   });
 
   it.each([null, 'abc', undefined])('fails when one row of several is %j', async (bad) => {
     const data = [{ count: 2 }, { count: bad }];
     const promise = run(context({ data }).ctx, { valuePath: 'data[*].count' });
-    await expect(promise).rejects.toThrow('No number at "data[*].count"');
+    expect(await sourceFailure(promise)).toContain('No number at "data[*].count"');
   });
 
   it.each([401, 403, 500])('fails on status %i without quoting the body', async (status) => {
-    const error = await failure(run(context({ data: { total: 1 }, note: `${BODY} ${TOKEN}` }, status).ctx));
-    expect(error.message).toContain(String(status));
+    const promise = run(context({ data: { total: 1 }, note: `${BODY} ${TOKEN}` }, status).ctx);
+    const error = await failure(promise);
+    expect(await sourceFailure(promise)).toContain(String(status));
     expect(error.message).not.toContain(BODY);
     expect(error.message).not.toContain(TOKEN);
   });
 
   it('fails on a body that is not JSON without quoting it', async () => {
-    const error = await failure(run(context(`${BODY} ${TOKEN}`).ctx));
+    const promise = run(context(`${BODY} ${TOKEN}`).ctx);
+    const error = await failure(promise);
+    await sourceFailure(promise);
     expect(error.message).not.toContain(BODY.slice(0, 6));
     expect(error.message).not.toContain(TOKEN);
     expect(error.message).not.toMatch(/Unexpected|position|is not valid JSON/);
