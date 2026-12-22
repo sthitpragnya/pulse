@@ -69,7 +69,8 @@ function connectorOf(kind: string): Connector {
 
 function parsed<T>(schema: z.ZodType<T>, input: unknown, message: string): T {
   const result = schema.safeParse(input);
-  if (!result.success) throw invalid(message);
+  // A rule about the whole input has its own words, which are ours and safe to show.
+  if (!result.success) throw invalid(result.error.issues.find((i) => i.code === 'custom' && !i.path.length)?.message ?? message);
   return result.data;
 }
 

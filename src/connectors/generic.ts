@@ -29,6 +29,23 @@ const oneCase = (s: string) =>
     code[0] === '%' ? code.toUpperCase() : `\\u${code.slice(2).toLowerCase()}`,
   );
 
+function markMatches(hay: string, form: string, ends: Int32Array): void {
+  const back = new Int32Array(form.length);
+  for (let i = 1, k = 0; i < form.length; i++) {
+    while (k && form[i] !== form[k]) k = back[k - 1]!;
+    if (form[i] === form[k]) k++;
+    back[i] = k;
+  }
+  for (let i = 0, k = 0; i < hay.length; i++) {
+    while (k && hay[i] !== form[k]) k = back[k - 1]!;
+    if (hay[i] === form[k]) k++;
+    if (k === form.length) {
+      ends[i + 1 - k] = Math.max(ends[i + 1 - k]!, i + 1);
+      k = back[k - 1]!;
+    }
+  }
+}
+
 /**
  * `text` with every secret replaced, also as it reads in a URL or in JSON, and then cut to 4,000 characters. All
  * matches are found in the text as it came (Knuth-Morris-Pratt, linear also for repetitive secrets), so a replacement
@@ -37,22 +54,9 @@ const oneCase = (s: string) =>
 export function mask(text: string, secrets: string[]): string {
   const hay = oneCase(text);
   const ends = new Int32Array(hay.length); // ends[i]: where the longest match starting at i stops
-  for (const form of new Set(secrets.flatMap(spellings).filter(Boolean).map(oneCase))) {
-    const back = new Int32Array(form.length);
-    for (let i = 1, k = 0; i < form.length; i++) {
-      while (k && form[i] !== form[k]) k = back[k - 1]!;
-      if (form[i] === form[k]) k++;
-      back[i] = k;
-    }
-    for (let i = 0, k = 0; i < hay.length; i++) {
-      while (k && hay[i] !== form[k]) k = back[k - 1]!;
-      if (hay[i] === form[k]) k++;
-      if (k === form.length) {
-        ends[i + 1 - k] = Math.max(ends[i + 1 - k]!, i + 1);
-        k = back[k - 1]!;
-      }
-    }
-  }
+  for (const form of new Set(secrets.flatMap(spellings).filter(Boolean).map(oneCase))) markMatches(hay, form, ends);
+  // Also in the text as it came: `%` before a secret would otherwise turn its first letters into a percent code.
+  for (const secret of new Set(secrets.filter(Boolean))) markMatches(text, secret, ends);
   let out = '';
   let kept = 0; // the text before this is in `out`
   let hidden = 0; // the text before this is masked
@@ -104,7 +108,16 @@ const COMBINE: Record<GenericConfig['combine'], (values: number[]) => number> = 
   count: (v) => v.length,
 };
 
-function parsePoints(text: string, config: GenericConfig, { to, timeZone = 'UTC' }: { to: Date; timeZone?: string }): Point[] {
+/** A time before this, or more than a year ahead, is a number that is not a time, such as 20261201. */
+const EARLIEST = Date.UTC(2000, 0, 1);
+const YEAR = 366 * 86_400_000;
+
+function parsePoints(
+  text: string,
+  config: GenericConfig,
+  { to, timeZone = 'UTC' }: { to: Date; timeZone?: string },
+  now: Date,
+): Point[] {
   let json: unknown;
   try {
     json = JSON.parse(text);
@@ -116,12 +129,18 @@ function parsePoints(text: string, config: GenericConfig, { to, timeZone = 'UTC'
   if (!values.length || !values.every(Number.isFinite)) throw noNumber();
 
   const end = Math.floor(to.getTime() / 60_000) * 60_000;
-  const times = config.timestampPath
-    ? readPath(json, config.timestampPath).map((value) => toTime(value, timeZone))
-    : values.map(() => end);
-  if (times.length !== values.length || !times.every(Number.isFinite))
+  // Each distinct text is worked out once: reading it in a zone is slow, and rows repeat.
+  const seen = new Map<unknown, number>();
+  const timeOf = (value: unknown) => {
+    let time = seen.get(value);
+    if (time === undefined) seen.set(value, (time = toTime(value, timeZone)));
+    return time;
+  };
+  const times = config.timestampPath ? readPath(json, config.timestampPath).map(timeOf) : values.map(() => end);
+  const latest = now.getTime() + YEAR;
+  if (times.length !== values.length || !times.every((time) => time >= EARLIEST && time <= latest))
     throw new SourceError(
-      `No ISO 8601 date or whole Unix time (seconds or milliseconds) for every number at "${config.timestampPath}"`,
+      `No ISO 8601 date or whole Unix time (seconds or milliseconds), from 2000 to a year ahead, for every number at "${config.timestampPath}"`,
     );
 
   // Rows that share a time are combined: a metric has one point per time.
@@ -177,7 +196,7 @@ export const generic: Connector<GenericCredentials, GenericConfig> = {
         allowHttp: true, // the config allows http
       });
       if (res.status < 200 || res.status > 299) throw new SourceError(`The tool answered with status ${res.status}`);
-      return parsePoints(res.text, config, window);
+      return parsePoints(res.text, config, window, ctx.now());
     } catch (error) {
       throw masked(error, Object.values(creds));
     }

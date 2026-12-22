@@ -40,7 +40,13 @@ const eventRatio = obj({ measure: z.literal('eventRatio'), numeratorEvent: event
 export const ga4Config = z.discriminatedUnion('measure', [dau, eventCount, eventRatio]);
 
 /** Named secrets, referred to from the config as {{secret:name}}. */
-export const genericCredentials = z.record(z.string().regex(SECRET_NAME), z.string().min(1).max(20_000));
+// Limited because every reply and error is searched for every secret (R85).
+export const genericCredentials = z
+  .record(z.string().regex(SECRET_NAME), z.string().min(1).max(20_000))
+  .refine((secrets) => {
+    const values = Object.values(secrets);
+    return values.length <= 10 && new TextEncoder().encode(values.join('')).length <= 32 * 1024;
+  }, 'A connection holds at most 10 secrets, together at most 32 KB');
 
 // shortcut: secrets are recognised by the name they are filed under, so one pasted into a URL path or under an
 // innocent name gets through. Scan values too if that happens.

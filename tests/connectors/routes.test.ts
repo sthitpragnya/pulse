@@ -271,6 +271,15 @@ describe('connections', () => {
     }
   });
 
+  it('refuses more than 10 secrets, on create and on edit, and says so (R85)', async () => {
+    const many = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`s${i}`, TOKEN]));
+    const refused = { status: 400, json: { error: 'invalid', message: expect.stringContaining('at most 10 secrets') } };
+    const body = { kind: 'generic', name: 'Invented tool', credentials: many };
+    expect(await call(admin, 'POST', '/api/admin/connections', body)).toMatchObject(refused);
+    const connection = await connect();
+    expect(await call(admin, 'PATCH', `/api/admin/connections/${connection.id}`, { credentials: many })).toMatchObject(refused);
+  });
+
   it('re-tests when credentials are replaced, and uses the new ones', async () => {
     const connection = await connect({ token: TOKEN, old: 'x' });
     await rows(`UPDATE connections SET status = 'failing', status_reason = 'broken' WHERE id = '${connection.id}'`);
