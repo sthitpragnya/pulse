@@ -1,0 +1,44 @@
+{
+  "name": "pulse",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite & node --env-file-if-exists=.env --watch src/server/main.ts & node --env-file-if-exists=.env --watch src/worker/main.ts & wait",
+    "build": "vite build",
+    "start:web": "node --env-file-if-exists=.env src/server/main.ts",
+    "start:worker": "node --env-file-if-exists=.env src/worker/main.ts",
+    "migrate": "node --env-file-if-exists=.env src/lib/migrate.ts",
+    "test": "vitest run",
+    "e2e": "playwright test",
+    "check": "tsc && vitest run"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.13",
+    "@resvg/resvg-js": "^2.6.2",
+    "@slack/web-api": "^8.10.0",
+    "google-auth-library": "^11.4.1",
+    "hono": "^5.0.4",
+    "ipaddr.js": "^2.5.0",
+    "openai": "^7.80.0",
+    "openid-client": "^6.9.1",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "undici": "^8.14.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^24.19.5",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,26 @@
+# Local development only: the passwords below are not for any deployed database.
+name: pulse
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: pulse_owner
+      POSTGRES_PASSWORD: pulse_owner
+      POSTGRES_DB: pulse
+    ports: ['127.0.0.1:5440:5432']
+    configs:
+      - source: app_login
+        target: /docker-entrypoint-initdb.d/app_login.sql
+    volumes: ['pgdata:/var/lib/postgresql/data']
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'pulse_owner', '-d', 'pulse']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+configs:
+  app_login:
+    # Gives the login role a local password; migrations create roles only if missing and set none.
+    content: |
+      CREATE ROLE pulse_app LOGIN NOINHERIT PASSWORD 'pulse_app';
+volumes:
+  pgdata:
