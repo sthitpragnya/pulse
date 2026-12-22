@@ -327,6 +327,9 @@ export function routes(deps: AppDeps): Hono {
 
   app.post('/api/admin/preview', requirePerson, adminOnly, async (c) => {
     const input = await parseBody(c, api['POST /api/admin/preview'].request);
+    // A connector that can tell its own zone does not need ours; asking it here would cost a call that can fail.
+    const timeZone = input.timeZone === undefined ? 'UTC' : canonicalTimeZone(input.timeZone);
+    if (!timeZone) throw invalid('Unknown time zone');
     const running = previews.get(c.var.orgId) ?? 0;
     if (running >= MAX_PREVIEWS) throw new ApiError('rate_limited', 'Wait for the previews that are still running');
     previews.set(c.var.orgId, running + 1);
@@ -341,7 +344,6 @@ export function routes(deps: AppDeps): Hono {
         await audit(tx, c.var.personId, 'metric.preview', connection.id, { name: connection.name, config });
         return { connection, config };
       });
-      const timeZone = (await sourceTimeZone(deps, c.var.orgId, connection, input.timeZone)) ?? 'UTC';
       const to = new Date();
       // The last full period and the one running; for an instant metric the last 24 hours, from a whole hour.
       const from =

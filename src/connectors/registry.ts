@@ -5,10 +5,11 @@ import type { AppDeps } from '../contracts/deps.ts';
 import { decryptJson, encryptJson } from '../lib/crypto.ts';
 import type { Env } from '../lib/env.ts';
 import { instant, resolvePeriod, wall } from '../metrics/periods.ts';
+import { ga4 } from './ga4.ts';
 import { generic, mask, masked } from './generic.ts';
 import { createSafeFetch } from './safeFetch.ts';
 
-export const connectors = new Map<string, Connector>([[generic.kind, generic]]);
+export const connectors = new Map<string, Connector>([generic, ga4].map((c) => [c.kind, c]));
 
 export type StoredConnection = { id: string; kind: string; credentials: Buffer };
 type Creds = Record<string, unknown>;
