@@ -572,13 +572,110 @@ describe('values', () => {
     expect(await reasonOf(ga4().fetch(ctx(google), creds, config, window))).toContain(name);
   });
 
-  it('names an event last seen more than 90 days ago, also when the window is empty', async () => {
+  it('names an event last seen more than 365 days ago, also when the window is empty', async () => {
     const { creds, google } = setup();
-    const old = { [daysBefore('2026-12-02', 100)]: { events: { sign_up: 2 } } };
+    const old = { [daysBefore('2026-12-02', 400)]: { events: { sign_up: 2 } } };
     for (const data of [old, { ...old, '2026-12-01': { events: { view: 1 } } }]) {
       google.data = data;
       expect(await reasonOf(ga4().fetch(ctx(google), creds, signups, window))).toContain('sign_up');
     }
+  });
+
+  it('gives 0 for an event last seen 200 days ago, and says that a new one takes time (R72)', async () => {
+    const { creds, google } = setup();
+    google.data = { [daysBefore('2026-12-02', 200)]: { events: { sign_up: 2 } }, '2026-12-01': { events: { view: 1 } } };
+    expect(await fetched(google, creds, signups)).toEqual([[la('2026-12-01'), 0]]);
+    const reason = await reasonOf(ga4().fetch(ctx(google), creds, { measure: 'eventCount', eventName: 'nope' }, window));
+    expect(reason).toContain('48 hours');
+  });
+
+  const HIDING = [
+    ['thresholded', { subjectToThresholding: true }],
+    ['sampled', { samplingMetadatas: [{ samplesReadCount: '1', samplingSpaceSize: '4' }] }],
+    ['with data lost to (other)', { dataLossFromOtherRow: true }],
+  ] as const;
+
+  it.each(HIDING)('gives no 0 for a row missing from a report %s', async (_, flags) => {
+    const { creds, google } = setup();
+    google.data = stopped;
+    google.flags = flags;
+    expect(await fetched(google, creds, signups)).toEqual([[la('2026-11-29'), 4]]);
+    expect(await fetched(google, creds, ctr)).toEqual([[la('2026-11-29'), 0.5]]);
+  });
+
+  it.each(HIDING)('never says "not seen" from a lookup %s', async (_, flags) => {
+    const { creds, google } = setup();
+    google.data = { '2026-12-01': { events: { view: 10 } } };
+    google.flags = flags;
+    expect(await fetched(google, creds, signups)).toEqual([]);
+    expect(await fetched(google, creds, ctr)).toEqual([]);
+  });
+
+  it('fails when the property is no longer in the metric’s zone (R92)', async () => {
+    const { creds, google } = setup();
+    google.data = reportDays;
+    for (const config of [dau, signups]) {
+      const zoned = { ...window, timeZone: 'America/New_York' };
+      const reason = await reasonOf(ga4().fetch(ctx(google), creds, config, zoned));
+      expect(reason).toContain('America/Los_Angeles');
+      expect(reason).toMatch(/save the metric again/i);
+    }
+  });
+
+  it('supports days only (R93)', () => expect(ga4().grains).toEqual(['day']));
+
+  it('takes event names in any language, still without quotes or control characters', () => {
+    const takes = (eventName: string) => ga4().configSchema.safeParse({ measure: 'eventCount', eventName }).success;
+    for (const name of ['inscripción', 'регистрация', 'साइन_अप', '登録']) expect(takes(name), name).toBe(true);
+    for (const name of ['a"é', "é'", 'é\u0000', 'é\n', '1é', '_é']) expect(takes(name), name).toBe(false);
+  });
+
+  it.each([
+    [403, 'SERVICE_DISABLED', /enable the Google Analytics Data API/i],
+    [403, 'IAM_PERMISSION_DENIED', /viewer access.*property id/i],
+  ])('tells a %i with reason %s apart, by its details and never its text', async (status, why, says) => {
+    const { creds, google } = setup();
+    const details = [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: why }];
+    google.answer = { status, body: { error: { ...errors[403].error, message: `SERVICE_DISABLED ${MARKER}`, details } } };
+    if (why !== 'SERVICE_DISABLED') google.answer.body = { error: { ...errors[403].error, details } };
+    expect(await testReason(google, creds)).toMatch(says);
+  });
+
+  it('does not blame property access when the sign-in itself is refused', async () => {
+    const { creds, google } = setup();
+    google.tokenAnswer = { status: 403, body: errors[403] };
+    const reason = await testReason(google, creds);
+    expect(reason).toMatch(/sign/i);
+    expect(reason).not.toMatch(/property/i);
+  });
+
+  it('signs in afresh for a connection test', async () => {
+    const { creds, google } = setup();
+    await ga4().test(ctx(google), creds);
+    google.tokenAnswer = { status: 400, body: errors.invalid_grant };
+    expect((await ga4().test(ctx(google), creds)).ok).toBe(false);
+  });
+
+  it('drops expired tokens when it adds one', async () => {
+    const { creds, google } = setup();
+    await ga4().fetch(ctx(google), creds, dau, window);
+    const deleted = vi.spyOn(Map.prototype, 'delete');
+    const later = setup();
+    later.google.now = new Date(google.now.getTime() + 2 * 3_600_000);
+    await ga4().fetch(ctx(later.google), later.creds, dau, window);
+    expect(deleted).toHaveBeenCalled();
+  });
+
+  it('refuses a key above 4096 bits before signing with it', async () => {
+    const big = generateKeyPairSync('rsa', {
+      modulusLength: 4608,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const who = account({}, big);
+    const google = fakeGoogle([who]);
+    expect(await testReason(google, who.creds)).toContain('4096');
+    expect(google.requests).toEqual([]);
   });
 
   it.each([dau, signups, ctr])('looks no further back when every event has rows ($measure)', async (config) => {
@@ -732,6 +829,133 @@ describe('through the routes', () => {
     admin = { accountId: '00000000-0000-4000-8000-000000000000', personId: ids.priya, orgId: ids.org };
   });
   afterAll(async () => t?.drop());
+
+  async function send(method: string, path: string, body?: unknown) {
+    const { app } = testApp({ as: admin, db: t.db, env: env() });
+    const res = await app.request(path, {
+      method,
+      ...(body !== undefined && { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }),
+    });
+    return { status: res.status, json: JSON.parse(await res.text()) };
+  }
+  const sql = async (query: string) => (await ownerQuery(t.ownerUrl, query)).rows;
+
+  /** A connection to a property of its own in `zone`, and a metric on it. */
+  async function property(zone: string) {
+    const { creds, google } = setup();
+    google.now = new Date();
+    google.zone = zone;
+    routed.fetch = google.fetch;
+    const made = await send('POST', '/api/admin/connections', { kind: 'ga4', name: 'Zoned', credentials: creds });
+    return { google, connectionId: made.json.connection.id as string };
+  }
+  const metricBody = (connectionId: string, over: object = {}) => ({
+    name: `Zoned ${randomBytes(4).toString('hex')}`, unit: 'count', grain: 'day', rollup: 'sum', connectionId,
+    config: dau, cadenceSeconds: 3600, ...over,
+  });
+  /** The local reading of each stored point. */
+  const stored = async (metricId: string, zone: string) =>
+    (
+      await sql(`SELECT to_char(ts AT TIME ZONE '${zone}', 'YYYY-MM-DD HH24:MI') AS at, value FROM datapoints
+        WHERE metric_id = '${metricId}' ORDER BY ts`)
+    ).map((r) => [r.at, r.value]);
+  // Los Angeles and New York both set their clocks back on 1 November 2026.
+  const DATES = ['2026-03-07', '2026-03-08', '2026-03-09', '2026-10-31', '2026-11-01', '2026-11-02'];
+  const readings = DATES.map((d, i) => [`${d} 00:00`, i + 1]);
+
+  async function withPoints(zone: string) {
+    const source = await property(zone);
+    const res = await send('POST', '/api/admin/metrics', metricBody(source.connectionId));
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    const id = res.json.metric.id as string;
+    for (const [i, d] of DATES.entries()) {
+      await sql(`INSERT INTO datapoints (org_id, metric_id, ts, value)
+        VALUES ('${org}', '${id}', timestamp '${d} 00:00' AT TIME ZONE '${zone}', ${i + 1})`);
+    }
+    await sql(`INSERT INTO rollups_daily (org_id, metric_id, day, avg, sum, last, min, max, count)
+      VALUES ('${org}', '${id}', '2026-03-08', 1, 1, 1, 1, 1, 1)`);
+    return { ...source, id };
+  }
+  const rollups = (id: string) => sql(`SELECT day::text, sum FROM rollups_daily WHERE metric_id = '${id}'`);
+  const fetchOnce = async (metricId: string) => {
+    const [source] = await sql(`SELECT id FROM metric_sources WHERE metric_id = '${metricId}'`);
+    return createFetchSource(testApp({ db: t.db, env: env() }).deps)(org, source.id, { from: new Date(), to: new Date() });
+  };
+
+  it('moves stored points to the same local date and time when the metric is saved (R92)', async () => {
+    const { google, id } = await withPoints('America/Los_Angeles');
+    const before = await rollups(id);
+    let last = 'America/Los_Angeles';
+    for (const zone of ['America/New_York', 'America/Los_Angeles', 'Asia/Kolkata', 'Pacific/Auckland', 'America/Los_Angeles']) {
+      google.zone = zone;
+      google.data = { '2026-12-01': { activeUsers: 7 } };
+      await expect(fetchOnce(id)).rejects.toThrow(/save the metric again/i);
+      expect(await stored(id, last)).toEqual(readings);
+
+      const saved = await send('PATCH', `/api/admin/metrics/${id}`, {});
+      expect(saved.status, JSON.stringify(saved.json)).toBe(200);
+      expect(saved.json.metric.timeZone).toBe(zone);
+      expect(await stored(id, zone)).toEqual(readings);
+      await expect(fetchOnce(id)).resolves.toBeDefined();
+      // a second save changes nothing
+      expect((await send('PATCH', `/api/admin/metrics/${id}`, {})).json.metric.timeZone).toBe(zone);
+      expect(await stored(id, zone)).toEqual(readings);
+      last = zone;
+    }
+    expect(await rollups(id)).toEqual(before);
+  });
+
+  it('takes the zone of the connection a metric moves to (R92)', async () => {
+    const { id } = await withPoints('America/Los_Angeles');
+    const other = await property('Asia/Kolkata');
+    const moved = await send('PATCH', `/api/admin/metrics/${id}`, { connectionId: other.connectionId });
+    expect(moved.json.metric.timeZone).toBe('Asia/Kolkata');
+    expect(await stored(id, 'Asia/Kolkata')).toEqual(readings);
+  });
+
+  it('can still be renamed while Google is unreachable', async () => {
+    const { google, id } = await withPoints('America/Los_Angeles');
+    google.answer = { status: 500, body: errors[500] };
+    const saved = await send('PATCH', `/api/admin/metrics/${id}`, { name: 'Renamed' });
+    expect(saved.json.metric).toMatchObject({ name: 'Renamed', timeZone: 'America/Los_Angeles' });
+  });
+
+  it('refuses another time zone on create, edit and preview (R92)', async () => {
+    const { connectionId, id } = await withPoints('America/Los_Angeles');
+    const refused = { status: 400, json: { error: 'invalid' } };
+    const other = { timeZone: 'America/New_York' };
+    const preview = { connectionId, config: dau, grain: 'day', rollup: 'last' };
+    expect(await send('POST', '/api/admin/metrics', metricBody(connectionId, other))).toMatchObject(refused);
+    expect(await send('PATCH', `/api/admin/metrics/${id}`, other)).toMatchObject(refused);
+    expect(await send('POST', '/api/admin/preview', { ...preview, ...other })).toMatchObject(refused);
+    const same = { timeZone: 'America/Los_Angeles' };
+    expect((await send('PATCH', `/api/admin/metrics/${id}`, same)).status).toBe(200);
+    expect((await send('POST', '/api/admin/preview', { ...preview, ...same })).json.ok).toBe(true);
+    expect(await stored(id, 'America/Los_Angeles')).toEqual(readings);
+  });
+
+  it('takes days only, and a cadence of 15 minutes or more (R93)', async () => {
+    const { connectionId, id } = await withPoints('America/Los_Angeles');
+    for (const grain of ['week', 'instant']) {
+      const message = expect.stringContaining('day');
+      const refused = { status: 400, json: { error: 'invalid', message } };
+      expect(await send('POST', '/api/admin/metrics', metricBody(connectionId, { grain }))).toMatchObject(refused);
+      expect(await send('PATCH', `/api/admin/metrics/${id}`, { grain })).toMatchObject(refused);
+      const preview = { connectionId, config: dau, grain, rollup: 'last' };
+      expect(await send('POST', '/api/admin/preview', preview)).toMatchObject(refused);
+    }
+    // a metric of another kind cannot move here with its grain
+    const generic = await send('POST', '/api/admin/connections', { kind: 'generic', name: 'G', credentials: { token: 'x' } });
+    const config = { method: 'GET', url: 'https://tool.test', headers: [], valuePath: 'a', combine: 'sum' };
+    const made = await send('POST', '/api/admin/metrics', metricBody(generic.json.connection.id, { grain: 'instant', config }));
+    const move = await send('PATCH', `/api/admin/metrics/${made.json.metric.id}`, { connectionId, config: dau });
+    expect(move).toMatchObject({ status: 400 });
+
+    const fast = { status: 400, json: { error: 'invalid', message: expect.stringContaining('15 minutes') } };
+    expect(await send('POST', '/api/admin/metrics', metricBody(connectionId, { cadenceSeconds: 899 }))).toMatchObject(fast);
+    expect(await send('PATCH', `/api/admin/metrics/${id}`, { cadenceSeconds: 60 })).toMatchObject(fast);
+    expect((await send('PATCH', `/api/admin/metrics/${id}`, { cadenceSeconds: 900 })).status).toBe(200);
+  });
 
   async function call(method: 'GET' | 'POST', path: string, body?: unknown) {
     const { app } = testApp({ as: admin, db: t.db, env: env() });

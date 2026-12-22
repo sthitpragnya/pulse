@@ -181,26 +181,56 @@ function requireTimePath(grain: string, kind: string, config: unknown) {
     );
 }
 
+function requireGrain(kind: string, grain: string) {
+  const { displayName, grains } = connectorOf(kind);
+  if (grains && !(grains as string[]).includes(grain))
+    throw invalid(`${displayName} metrics are ${grains.join(' or ')} metrics only`);
+}
+
+/** Google Analytics counts tokens per hour and property: faster than this and the quota runs out. */
+function requireCadence(kind: string, seconds: number) {
+  if (kind === 'ga4' && seconds < 900) throw invalid('Google Analytics metrics are fetched every 15 minutes or more');
+}
+
 /** Never a silent UTC for a day or week metric whose connector cannot tell its own zone (R74). */
 function requireZone(grain: string, zone: string | undefined) {
   if (grain !== 'instant' && !zone) throw invalid('Choose the time zone of the days in this tool');
 }
 
-/** The zone of the source's days: what was asked for, else what the tool says, else undefined. */
+/**
+ * The zone of the source's days. A connector that knows its own decides it, and another one asked for is refused
+ * (R92); otherwise it is what was asked for, or undefined.
+ */
 async function sourceTimeZone(deps: AppDeps, orgId: string, c: StoredConnection, asked?: string) {
-  let zone = asked;
   const connector = connectorOf(c.kind);
-  if (zone === undefined && connector.timeZone) {
-    try {
-      zone = await connector.timeZone(connectorCtx(deps.env), openCredentials(orgId, c));
-    } catch {
-      throw invalid('Could not read the time zone from the tool');
-    }
+  const wanted = asked === undefined ? undefined : canonicalTimeZone(asked);
+  if (wanted === null) throw invalid('Unknown time zone');
+  if (!connector.timeZone) return wanted;
+  let own: string | null;
+  try {
+    own = canonicalTimeZone(await connector.timeZone(connectorCtx(deps.env), openCredentials(orgId, c)));
+  } catch {
+    throw invalid('Could not read the time zone from the tool');
   }
-  if (zone === undefined) return undefined;
-  const canonical = canonicalTimeZone(zone);
-  if (!canonical) throw invalid('Unknown time zone');
-  return canonical;
+  if (!own) throw invalid('Unknown time zone');
+  if (wanted && wanted !== own) throw invalid(otherZone(own));
+  return own;
+}
+
+const otherZone = (own: string) => `The days of this source are in ${own}: leave the time zone out`;
+
+/** Each stored point goes to the same local date and time in the new zone (R92). Daily totals keep their dates. */
+async function movePoints(tx: Tx, metricId: string, from: string, to: string) {
+  // One statement, and sorted, so every old row is gone before a new one takes its time. Where a clock change puts
+  // two on one instant, the later stays.
+  await tx.query(
+    `WITH old AS (DELETE FROM datapoints WHERE metric_id = $1 RETURNING org_id, metric_id, ts, value, created_at)
+     INSERT INTO datapoints (org_id, metric_id, ts, value, created_at)
+     SELECT DISTINCT ON (moved) org_id, metric_id, moved, value, created_at
+     FROM (SELECT *, (ts AT TIME ZONE $2) AT TIME ZONE $3 AS moved FROM old) o
+     ORDER BY moved, ts DESC`,
+    [metricId, from, to],
+  );
 }
 
 export function routes(deps: AppDeps): Hono {
@@ -327,7 +357,6 @@ export function routes(deps: AppDeps): Hono {
 
   app.post('/api/admin/preview', requirePerson, adminOnly, async (c) => {
     const input = await parseBody(c, api['POST /api/admin/preview'].request);
-    // A connector that can tell its own zone does not need ours; asking it here would cost a call that can fail.
     const timeZone = input.timeZone === undefined ? 'UTC' : canonicalTimeZone(input.timeZone);
     if (!timeZone) throw invalid('Unknown time zone');
     const running = previews.get(c.var.orgId) ?? 0;
@@ -339,11 +368,21 @@ export function routes(deps: AppDeps): Hono {
         const connector = connectorOf(connection.kind);
         const config = parsed(connector.configSchema, input.config, 'These settings are for another connector');
         requireTimePath(input.grain, connection.kind, config);
+        requireGrain(connection.kind, input.grain);
         if (!connector.timeZone) requireZone(input.grain, input.timeZone);
         // It reads live values, so it is on record before it runs. A config holds no secret and no value.
         await audit(tx, c.var.personId, 'metric.preview', connection.id, { name: connection.name, config });
         return { connection, config };
       });
+      // A connector that knows its own zone is told none; only a zone that was sent is compared with it.
+      const connector = connectorOf(connection.kind);
+      if (connector.timeZone && input.timeZone !== undefined) {
+        // A tool that cannot be asked says why in the preview itself.
+        const own = await connector
+          .timeZone(connectorCtx(deps.env), openCredentials(c.var.orgId, connection))
+          .catch(() => undefined);
+        if (own !== undefined && canonicalTimeZone(own) !== timeZone) throw invalid(otherZone(own));
+      }
       const to = new Date();
       // The last full period and the one running; for an instant metric the last 24 hours, from a whole hour.
       const from =
@@ -352,7 +391,7 @@ export function routes(deps: AppDeps): Hono {
           : resolvePeriod(input.grain === 'week' ? 'last-week' : 'yesterday', timeZone, to).from;
       let sample: string | null = null;
       try {
-        const window = { from, to, timeZone };
+        const window = { from, to, ...(!connector.timeZone && { timeZone }) };
         const points = await fetchPoints(deps.env, c.var.orgId, connection, config, window, (s) => (sample = s));
         return reply(c, 'POST /api/admin/preview', { ok: true, points, sample });
       } catch (error) {
@@ -374,6 +413,7 @@ export function routes(deps: AppDeps): Hono {
   app.post('/api/admin/metrics', requirePerson, adminOnly, async (c) => {
     const input = await parseBody(c, api['POST /api/admin/metrics'].request);
     const connection = live(await asAdmin(c, (tx) => findConnection(tx, input.connectionId)));
+    requireGrain(connection.kind, input.grain);
     const zone = await sourceTimeZone(deps, c.var.orgId, connection, input.timeZone);
     const metric = await asAdmin(c, async (tx) => {
       // Locked, so that it cannot be removed while the source is added.
@@ -381,6 +421,8 @@ export function routes(deps: AppDeps): Hono {
       const config = parsed(connectorOf(kind).configSchema, input.config, 'These settings are for another connector');
       refuseWaiting(input.grain, input.rules ?? []);
       requireTimePath(input.grain, kind, config);
+      requireGrain(kind, input.grain);
+      requireCadence(kind, input.cadenceSeconds);
       requireZone(input.grain, zone);
 
       const base = input.name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'metric';
@@ -426,32 +468,44 @@ export function routes(deps: AppDeps): Hono {
     const id = c.req.param('id');
     if (!pathId.safeParse(id).success) throw new NotFound();
 
-    // A new connection may bring another zone, and a new grain may need one; asking the tool stays outside the
-    // transaction.
+    // A connector that knows its zone is asked at every save, and a new connection or grain may need one. The call
+    // stays outside the transaction.
     const now = await asAdmin(c, async (tx) => {
-      const [now] = await tx.query<{ grain: string; connectionId: string | null }>(
-        `SELECT m.grain, s.connection_id AS "connectionId" FROM metrics m
+      const [now] = await tx.query<{ grain: string; timeZone: string; archived: boolean; connectionId: string | null }>(
+        `SELECT m.grain, m.time_zone AS "timeZone", m.archived_at IS NOT NULL AS archived,
+           s.connection_id AS "connectionId" FROM metrics m
          LEFT JOIN metric_sources s ON s.metric_id = m.id WHERE m.id = $1`,
         [id],
       );
       if (!now) throw new NotFound();
       const moved = !!input.connectionId && input.connectionId !== now.connectionId;
       const grain = input.grain ?? now.grain;
-      const needsZone = grain !== 'instant' && (moved || grain !== now.grain);
       const target = input.connectionId ?? now.connectionId;
-      const ask = target && (moved || (needsZone && !input.timeZone));
-      return { grain, needsZone, connection: ask ? live(await findConnection(tx, target)) : null };
+      const found = target ? await findConnection(tx, target) : null;
+      return { ...now, moved, grain, newGrain: grain !== now.grain, connection: moved ? live(found!) : found };
     });
-    let zone: string | undefined;
-    if (now.connection) zone = await sourceTimeZone(deps, c.var.orgId, now.connection, input.timeZone);
-    else if (input.timeZone !== undefined) {
-      zone = canonicalTimeZone(input.timeZone) ?? undefined;
-      if (!zone) throw invalid('Unknown time zone');
+    const asked = input.timeZone === undefined ? undefined : canonicalTimeZone(input.timeZone);
+    if (asked === null) throw invalid('Unknown time zone');
+
+    let zone = asked;
+    const tells = !!(now.connection && connectors.get(now.connection.kind)?.timeZone);
+    if (tells) {
+      zone = undefined;
+      const { credentials } = now.connection!;
+      if (credentials && (now.moved || !now.archived || asked !== undefined)) {
+        try {
+          zone = await sourceTimeZone(deps, c.var.orgId, { ...now.connection!, credentials }, input.timeZone);
+        } catch (error) {
+          // A rename must not need the tool. A change that depends on its zone does.
+          if (now.moved || now.newGrain || (asked !== undefined && asked !== now.timeZone)) throw error;
+        }
+      } else if (asked !== undefined && asked !== now.timeZone) throw invalid(otherZone(now.timeZone));
     }
+    const needsZone = !tells && now.grain !== 'instant' && (now.moved || now.newGrain);
 
     const metric = await asAdmin(c, async (tx) => {
-      const [before] = await tx.query<{ grain: string; archivedAt: Date | null }>(
-        'SELECT grain, archived_at AS "archivedAt" FROM metrics WHERE id = $1 FOR UPDATE',
+      const [before] = await tx.query<{ grain: string; timeZone: string; archivedAt: Date | null }>(
+        'SELECT grain, time_zone AS "timeZone", archived_at AS "archivedAt" FROM metrics WHERE id = $1 FOR UPDATE',
         [id],
       );
       if (!before) throw new NotFound();
@@ -516,15 +570,36 @@ export function routes(deps: AppDeps): Hono {
       }
 
       // Checked on what would be saved, so that a change of only the grain or only the settings is caught too.
-      if (input.grain || input.config || input.connectionId) {
-        const [saved] = await tx.query<{ grain: string; kind: string; config: unknown }>(
-          `SELECT m.grain, c.kind, s.config FROM metrics m JOIN metric_sources s ON s.metric_id = m.id
+      if (input.grain || input.config || input.connectionId || input.cadenceSeconds) {
+        const [saved] = await tx.query<{ grain: string; kind: string; config: unknown; cadence: number }>(
+          `SELECT m.grain, c.kind, s.config, s.cadence_seconds AS cadence FROM metrics m JOIN metric_sources s ON s.metric_id = m.id
            JOIN connections c ON c.id = s.connection_id WHERE m.id = $1`,
           [id],
         );
-        if (saved) requireTimePath(saved.grain, saved.kind, saved.config);
+        if (saved) {
+          requireGrain(saved.kind, saved.grain);
+          if (input.grain || input.config || input.connectionId) requireTimePath(saved.grain, saved.kind, saved.config);
+          if (input.cadenceSeconds || input.connectionId) requireCadence(saved.kind, saved.cadence);
+        }
       }
-      if (now.needsZone) requireZone(grain, zone);
+      if (needsZone) requireZone(grain, zone);
+
+      const shifted = tells && zone !== undefined && zone !== before.timeZone;
+      if (shifted) {
+        // Another edit may have moved the metric since its zone was asked for: that zone would not be this source's.
+        const same = await tx.query('SELECT FROM metric_sources WHERE metric_id = $1 AND connection_id = $2', [
+          id,
+          now.connection!.id,
+        ]);
+        if (!same.length) throw new ApiError('conflict', 'The metric was changed meanwhile: save it again');
+        await movePoints(tx, id, before.timeZone, zone!);
+        // Read again at once, unless it is paused or archived.
+        await tx.query(
+          `UPDATE metric_sources SET next_run_at = now(), last_error = NULL, consecutive_failures = 0
+           WHERE metric_id = $1 AND paused_reason IS NULL AND $2`,
+          [id, !before.archivedAt],
+        );
+      }
 
       const owners = input.ownerIds && (await setOwners(tx, c.var.orgId, c.var.personId, id, input.ownerIds));
       if (input.rules) await setRules(tx, c.var.orgId, id, input.rules);
@@ -534,6 +609,7 @@ export function routes(deps: AppDeps): Hono {
         fields: Object.keys(input),
         ...(input.labelIds && { labelIds: input.labelIds }),
         ...(input.connectionId && { connectionId: input.connectionId }),
+        ...(shifted && { timeZone: zone }),
         ...owners,
       });
       return after;

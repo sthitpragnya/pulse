@@ -33,7 +33,8 @@ export const ga4Credentials = obj({
   propertyId: z.string().regex(/^\d{1,20}$/, 'The numeric GA4 property id'),
 });
 
-const eventName = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,39}$/);
+// Google takes letters of any language, with their marks; never quotes, spaces or control characters.
+const eventName = z.string().regex(/^\p{L}[\p{L}\p{M}\p{N}_]{0,39}$/u);
 const dau = obj({ measure: z.literal('dau') });
 const eventCount = obj({ measure: z.literal('eventCount'), eventName });
 const eventRatio = obj({ measure: z.literal('eventRatio'), numeratorEvent: eventName, denominatorEvent: eventName });
