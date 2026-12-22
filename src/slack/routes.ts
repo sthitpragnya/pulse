@@ -102,7 +102,7 @@ export function routes(deps: AppDeps): Hono {
   app.post('/slack/events', limit, signed, (c) => events(c));
   const form = async (c: Context) => new URLSearchParams(await c.req.text());
   app.post('/slack/commands', limit, signed, async (c) => {
-    await onCommand(deps, await form(c));
+    onCommand(deps, await form(c));
     return c.body(null, 200); // an empty answer shows nothing; the rest goes to response_url
   });
   app.post('/slack/interactions', limit, signed, async (c) => {
@@ -112,7 +112,7 @@ export function routes(deps: AppDeps): Hono {
     } catch {
       throw new ApiError('invalid'); // the parser's message would quote the payload
     }
-    await onClick(deps, payload);
+    onClick(deps, payload);
     return reply(c, 'POST /slack/interactions', {});
   });
 

@@ -3,9 +3,11 @@ import type { OutboundMessage } from '../contracts/messages.ts';
 /** Slack reads only these three as markup, so this stops mentions and links. */
 export const escape = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
-const cut = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
+/** The first `max` UTF-16 units, never half a character. */
+export const head = (text: string, max: number) => text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
+const cut = (text: string, max: number) => (text.length <= max ? text : `${head(text, max - 1)}…`);
 // Never leaves half an entity behind.
-const fit = (line: string) => (line.length <= 3000 ? line : `${line.slice(0, 2999).replace(/&[a-z]*$/, '')}…`);
+const fit = (line: string) => (line.length <= 3000 ? line : `${head(line, 2999).replace(/&[a-z]*$/, '')}…`);
 
 export function toBlocks(msg: OutboundMessage): object[] {
   const actions: object[] = [];

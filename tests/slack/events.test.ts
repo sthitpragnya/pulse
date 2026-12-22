@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { WebAPIRateLimitedError } from '@slack/web-api';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Ask, AskReply, ChartSpec } from '../../src/contracts/ask.ts';
@@ -76,8 +77,8 @@ async function world(reply: AskReply | ((i: Parameters<Ask>[0]) => Promise<AskRe
       body,
     });
   };
-  const form = (path: string, fields: Record<string, string>) =>
-    send(path, String(new URLSearchParams(fields)), 'application/x-www-form-urlencoded');
+  const form = (path: string, fields: Record<string, string>, to = app) =>
+    send(path, String(new URLSearchParams(fields)), 'application/x-www-form-urlencoded', to);
 
   const envelope = (event: object, eventId = `Ev${rand()}`) =>
     JSON.stringify({ type: 'event_callback', team_id: team, event_id: eventId, authorizations: [{ user_id: 'UBOT' }], event });
@@ -97,7 +98,10 @@ async function world(reply: AskReply | ((i: Parameters<Ask>[0]) => Promise<AskRe
   type Button = { action_id: string; value?: string; block_id?: string };
   const click = (
     button: Button,
-    { by = user, channel = dm, ts = '1700000002.000300', ephemeral = false, trigger = `tr-${rand()}` } = {},
+    {
+      by = user, channel = dm, ts = '1700000002.000300', ephemeral = false, trigger = `tr-${rand()}`,
+      thread = undefined as string | undefined, to = app,
+    } = {},
   ) =>
     form('/slack/interactions', {
       payload: JSON.stringify({
@@ -105,12 +109,12 @@ async function world(reply: AskReply | ((i: Parameters<Ask>[0]) => Promise<AskRe
         team: { id: team },
         user: { id: by, team_id: team },
         channel: { id: channel },
-        container: { type: 'message', message_ts: ts, channel_id: channel, is_ephemeral: ephemeral },
+        container: { type: 'message', message_ts: ts, channel_id: channel, is_ephemeral: ephemeral, thread_ts: thread },
         actions: [{ type: 'button', block_id: 'b1', action_ts: trigger, ...button }],
         response_url: RESPONSE_URL,
         trigger_id: trigger,
       }),
-    });
+    }, to);
 
   return { o, person, team, user, dm, ask, renderPng, app, build, envelope, deliver, dmEvent, mention, slash, click };
 }
@@ -628,7 +632,7 @@ describe('the question', () => {
       );
     await w.deliver(w.envelope(w.dmEvent(long)));
     const button = await offered(w);
-    expect(button.block_id).toBe(long.slice(0, 250));
+    expect(button.block_id).toBe(`${long.length}:${long.slice(0, 245)}`);
     await logged(long, w.person.id);
     await logged(`${long} somebody else's`, (await f.addPerson(t, w.o)).id);
     await w.click(button);
@@ -643,7 +647,7 @@ describe('the question', () => {
     await w.deliver(w.envelope(w.dmEvent('x'.repeat(400))));
     await w.click(await offered(w));
     await eventually(() => expect(w.ask).toHaveBeenCalledTimes(2));
-    expect(w.ask.mock.calls[1]![0].question).toBe('x'.repeat(250));
+    expect(w.ask.mock.calls[1]![0].question).toBe('x'.repeat(245));
   });
 
   it('is decoded from Slack’s escaping', async () => {
@@ -665,6 +669,252 @@ describe('the question', () => {
     expect(w.ask).not.toHaveBeenCalled();
     expect(shown()).toHaveLength(1);
     expect(publicly()).toEqual([]);
+  });
+});
+
+const clarifyThen = (id: () => string, then: AskReply = answer()) => async (i: Parameters<Ask>[0]): Promise<AskReply> =>
+  i.metricId ? then : { kind: 'clarify', text: 'Which one?', options: [{ metricId: id(), label: 'Signups' }] };
+const offeredButtons = (count = 1) =>
+  eventually(() => {
+    const found = buttons(shown().map((s) => s.args));
+    expect(found.length).toBeGreaterThanOrEqual(count);
+    return found;
+  });
+const ageClaims = (w: World) =>
+  t.db.asOrg(w.o.org, (tx) => tx.query("UPDATE slack_events SET received_at = now() - interval '3 minutes'"));
+const quiet = () => vi.spyOn(console, 'error').mockImplementation(() => {});
+
+it('uploads the chart of a threaded mention to the DM without the channel’s thread', async () => {
+  const w = await world(answer({ chart }));
+  await w.deliver(w.envelope(w.mention('signups', { thread_ts: '1699999999.000001' })));
+  await eventually(() => expect(said()).toContain(CHART_SENT));
+  expect(f.slack.of('files.uploadV2')[0]!.args).not.toHaveProperty('thread_ts');
+  expect(f.slack.of('chat.postEphemeral')[0]!.args.thread_ts).toBe('1699999999.000001');
+});
+
+describe('pressing a button again', () => {
+  it('works after Ask failed', async () => {
+    quiet();
+    let fail = true;
+    const w = await world(async () => {
+      if (fail) throw new Error('model unavailable');
+      return answer();
+    });
+    const m = await metric(w, w.person.id);
+    const press = () => w.click({ action_id: 'choose_metric_0', value: m.id });
+    await press();
+    await eventually(() => expect(times(SORRY)).toBe(1));
+    fail = false;
+    await press();
+    await eventually(() => expect(said()).toContain('4321'));
+  });
+
+  it('works after access is granted', async () => {
+    const w = await world();
+    const m = await metric(w);
+    const press = () => w.click({ action_id: 'follow_0', value: m.id });
+    await press();
+    await eventually(() => expect(times(UNAVAILABLE)).toBe(1));
+    await t.db.asOrg(w.o.org, (tx) =>
+      insert(tx, 'grants', { org_id: w.o.org, who_kind: 'person', person_id: w.person.id, metric_id: m.id, level: 1, granted_by: w.o.admin }),
+    );
+    await press();
+    await eventually(async () => expect(await followers(w)).toHaveLength(1));
+  });
+
+  it('works once a refused person is let in', async () => {
+    const w = await world();
+    const m = await metric(w, w.person.id);
+    const slackUser = f.slack.teams.get(w.team)!.users.get(w.user)!;
+    slackUser.is_restricted = true;
+    const press = () => w.click({ action_id: 'follow_0', value: m.id });
+    await press();
+    await eventually(() => expect(f.slack.of('chat.postMessage')).toHaveLength(1));
+    await settle();
+    slackUser.is_restricted = false;
+    await t.db.asOrg(w.o.org, (tx) => tx.query("UPDATE slack_identities SET checked_at = now() - interval '6 minutes'"));
+    await press();
+    await eventually(async () => expect(await followers(w)).toHaveLength(1));
+  });
+
+  it('follows again after an unfollow, but not within 2 minutes', async () => {
+    const w = await world();
+    const m = await metric(w, w.person.id);
+    const press = () => w.click({ action_id: 'follow_0', value: m.id });
+    await press();
+    await eventually(() => expect(shown()).toHaveLength(1));
+    await t.db.asOrg(w.o.org, (tx) => tx.query('DELETE FROM subscriptions'));
+    await press();
+    await settle();
+    expect(await followers(w)).toEqual([]);
+    await ageClaims(w);
+    await press();
+    await eventually(async () => expect(await followers(w)).toHaveLength(1));
+  });
+
+  it('acts once when two processes get the same click together', async () => {
+    const w = await world();
+    const m = await metric(w, w.person.id);
+    await Promise.all([w.app, w.build()].map((to) => w.click({ action_id: 'choose_metric_0', value: m.id }, { to })));
+    await eventually(() => expect(said()).toContain('4321'));
+    await settle();
+    expect(w.ask).toHaveBeenCalledTimes(1);
+  });
+
+  it('never runs an event again, however old', async () => {
+    const w = await world();
+    const body = w.envelope(w.dmEvent());
+    await w.deliver(body);
+    await eventually(() => expect(w.ask).toHaveBeenCalledTimes(1));
+    await ageClaims(w);
+    await w.deliver(body);
+    await settle();
+    expect(w.ask).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a rate limit', () => {
+  const limitOnce = (method: string) => {
+    let refused = 0;
+    f.slack.failing.set(method, () => {
+      refused++;
+      return new WebAPIRateLimitedError(1);
+    });
+    setTimeout(() => f.slack.failing.delete(method), 500);
+    return () => refused;
+  };
+
+  it.each([
+    ['the answer', async () => answer(), '4321'],
+    ['the apology', async (): Promise<AskReply> => { throw new Error('no'); }, SORRY],
+  ])('delays %s by Retry-After and then delivers it', async (_name, reply, text) => {
+    quiet();
+    const w = await world(reply);
+    const refused = limitOnce('chat.update');
+    await w.deliver(w.envelope(w.dmEvent()));
+    await eventually(() => expect(f.slack.of('chat.update')).toHaveLength(2));
+    await settle();
+    expect(refused()).toBe(1);
+    expect(f.slack.of('chat.update').map((c) => c.args.text)).toEqual([text, text].map((s) => expect.stringContaining(s)));
+    expect(w.ask).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a slow or broken database', () => {
+  it.each([
+    ['/metrics', (w: World) => w.slash()],
+    ['a click', (w: World, id: string) => w.click({ action_id: 'choose_metric_0', value: id })],
+  ])('does not hold up the answer to %s', async (_name, request) => {
+    const w = await world();
+    const m = await metric(w, w.person.id);
+    let release!: () => void;
+    let locked!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const taken = new Promise<void>((r) => (locked = r));
+    const lock = t.db.asOrg(w.o.org, async (tx) => {
+      await tx.query('LOCK TABLE slack_events IN EXCLUSIVE MODE');
+      locked();
+      await held;
+    });
+    await taken;
+    try {
+      await promptly(request(w, m.id));
+    } finally {
+      release();
+      await lock;
+    }
+    await eventually(() => expect(said()).toContain('4321'));
+  });
+
+  it('apologises when /metrics cannot be recorded', async () => {
+    quiet();
+    const w = await world();
+    expect((await w.slash('signups', 'bad\0trigger')).status).toBe(200);
+    await eventually(() => expect(times(SORRY)).toBe(1));
+    expect(w.ask).not.toHaveBeenCalled();
+  });
+});
+
+describe('small print', () => {
+  it('asks the question the button came from, not another with the same start', async () => {
+    let id = '';
+    const w = await world(clarifyThen(() => id));
+    id = (await metric(w, w.person.id)).id;
+    const first = `${'a'.repeat(300)} first`;
+    await w.deliver(w.envelope(w.dmEvent(first)));
+    const [button] = await offeredButtons();
+    for (const question of [first, `${'a'.repeat(300)} and the second`]) {
+      await t.db.asOrg(w.o.org, (tx) =>
+        insert(tx, 'ask_log', { org_id: w.o.org, person_id: w.person.id, surface: 'slack_dm', question }),
+      );
+    }
+    await w.click(button);
+    await eventually(() => expect(w.ask).toHaveBeenCalledTimes(2));
+    expect(w.ask.mock.calls[1]![0].question).toBe(first);
+  });
+
+  it('logs where an Ask error came from, with its code, never its message', async () => {
+    const logged = quiet();
+    const w = await world(async () => {
+      throw Object.assign(new Error('walrus\n    at walrus'), { code: '57014' });
+    });
+    await w.deliver(w.envelope(w.dmEvent()));
+    await eventually(() => expect(times(SORRY)).toBe(1));
+    const out = logged.mock.calls.flat().join(' ');
+    expect(out).toContain('57014');
+    expect(out).toMatch(/ at .*events\.test/);
+    expect(out).not.toContain('walrus');
+  });
+
+  it('does not follow a redirect from a response_url', async () => {
+    const inits: RequestInit[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => (inits.push(init), new Response('ok')));
+    const w = await world();
+    await w.slash();
+    await eventually(() => expect(inits.length).toBeGreaterThan(0));
+    expect(inits.every((i) => i.redirect === 'error')).toBe(true);
+  });
+
+  it('cuts text without splitting a character', async () => {
+    let id = '';
+    const emoji = `x${'😀'.repeat(300)}`;
+    const w = await world(async () => ({ kind: 'clarify', text: 'Which one?', options: [{ metricId: id, label: emoji }] }));
+    id = (await metric(w, w.person.id)).id;
+    await w.deliver(w.envelope(w.dmEvent(emoji)));
+    const [button] = await offeredButtons();
+    for (const text of [button.text.text, button.block_id]) expect(text.isWellFormed()).toBe(true);
+    expect(button.text.text.length).toBeLessThanOrEqual(75);
+    expect(button.block_id.length).toBeLessThanOrEqual(255);
+  });
+
+  it('answers a click in the thread of its message', async () => {
+    const w = await world(answer({ chart }));
+    const m = await metric(w, w.person.id);
+    const thread = '1699999999.000001';
+    await w.click({ action_id: 'choose_metric_0', value: m.id }, { thread });
+    await eventually(() => expect(f.slack.of('files.uploadV2')).toHaveLength(1));
+    expect(f.slack.of('chat.postMessage')[0]!.args.thread_ts).toBe(thread);
+    expect(f.slack.of('files.uploadV2')[0]!.args.thread_ts).toBe(thread);
+    await w.click({ action_id: 'choose_metric_0', value: m.id }, { thread, ephemeral: true, channel: 'CPUBLIC', ts: '1.2' });
+    await eventually(() => expect(hooks).toHaveLength(1));
+    expect(hooks[0]!.body.thread_ts).toBe(thread);
+  });
+
+  it('keeps the surface slash for a choice made under /metrics', async () => {
+    let id = '';
+    const w = await world(clarifyThen(() => id));
+    id = (await metric(w, w.person.id)).id;
+    await w.slash();
+    const [button] = await offeredButtons();
+    await w.click(button, { channel: 'CPUBLIC', ephemeral: true });
+    await eventually(() => expect(w.ask).toHaveBeenCalledTimes(2));
+    expect(w.ask.mock.calls[1]![0]).toMatchObject({ surface: 'slash', question: 'signups last week' });
+  });
+
+  it('answers a question sent along with a file', async () => {
+    const w = await world();
+    await w.deliver(w.envelope(w.dmEvent('signups', { subtype: 'file_share', files: [{ id: 'F1' }] })));
+    await eventually(() => expect(said()).toContain('4321'));
   });
 });
 

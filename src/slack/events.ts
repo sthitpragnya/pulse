@@ -1,9 +1,10 @@
 // Questions and buttons. Each handler claims the request, returns so that Slack gets its answer, and works on.
 import { pathId } from '../contracts/api.ts';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Ask, AskReply, ChartSpec } from '../contracts/ask.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import { log } from '../lib/log.ts';
-import { escape, toBlocks } from './blocks.ts';
+import { escape, head, toBlocks } from './blocks.ts';
 import { resolvePerson } from './identity.ts';
 import { attempt, botClient, isRevoked, liveWorkspace, revoke, type Workspace } from './install.ts';
 
@@ -13,25 +14,31 @@ const UNAVAILABLE = "That metric isn't available.";
 const CHART_SENT = 'Chart sent to your DM.';
 const FOLLOWING = 'You now follow this metric.';
 const HINT = 'Ask me about a metric, for example: signups last week';
-const KEPT = 250; // of a question, in a button's block_id (Slack allows 255)
+const KEPT = 245; // of a question, in a button's block_id, after its length (Slack allows 255 in all)
 
-/** Names and codes only: messages can quote the question, a reply or a response_url. */
+/** Never the message: it can quote the question, a reply or a response_url. Of the stack, only where. */
 const safe = (error: unknown) => {
-  const { name, code } = (error ?? {}) as { name?: string; code?: string };
-  return { name, code };
+  const { name, code, message, stack } = (error ?? {}) as Partial<Error> & { code?: string };
+  const after = message ? stack?.split(message).pop() : stack;
+  return { name, code, stack: after?.split('\n').filter((line) => /^\s+at /.test(line)).join('\n') };
 };
-const chars = (text: string, max: number) => [...text].slice(0, max).join('');
+
+const CLAIM = 'INSERT INTO slack_events (event_id, org_id) VALUES ($1, $2) ON CONFLICT';
+const FOR_GOOD = `${CLAIM} DO NOTHING RETURNING event_id`;
+// A click may be taken again later: after a crash, or Follow after an unfollow.
+const FOR_A_WHILE = `${CLAIM} (event_id) DO UPDATE SET received_at = now()
+  WHERE slack_events.received_at < now() - interval '2 minutes' RETURNING event_id`;
 
 /** False when this was already taken: Slack redelivers, and people double-click. */
-export async function claim(deps: AppDeps, orgId: string, key: string): Promise<boolean> {
-  const rows = await deps.db.asOrg(orgId, (tx) =>
-    tx.query('INSERT INTO slack_events (event_id, org_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING event_id', [key, orgId]),
-  );
-  return rows.length > 0;
+export async function claim(deps: AppDeps, orgId: string, key: string, sql = FOR_GOOD): Promise<boolean> {
+  return (await deps.db.asOrg(orgId, (tx) => tx.query(sql, [key, orgId]))).length > 0;
 }
 
 /** Where a request is answered. All three are seen by the asker alone. */
-type Where = { dm: string; thread?: string } | { channel: string; thread?: string } | { url: string; command: boolean };
+type Where =
+  | { dm: string; thread?: string }
+  | { channel: string; thread?: string }
+  | { url: string; command: boolean; thread?: string };
 type Message = { text: string; blocks?: object[] };
 
 async function respond(url: string, body: object): Promise<void> {
@@ -40,15 +47,26 @@ async function respond(url: string, body: object): Promise<void> {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ response_type: 'ephemeral', ...body }),
+    redirect: 'error', // the answer goes to Slack and nowhere else
     signal: AbortSignal.timeout(10_000),
   });
-  if (!res.ok) throw new Error('response_url refused');
+  if (res.ok) return;
+  const retryAfter = res.status === 429 ? Number(res.headers.get('retry-after') ?? 1) : undefined;
+  throw Object.assign(new Error('response_url refused'), { retryAfter });
 }
 
 function outlet(workspace: Workspace, userId: string, where: Where) {
   const client = botClient(workspace);
-  const thread = 'thread' in where && where.thread ? { thread_ts: where.thread } : {};
+  const thread = where.thread ? { thread_ts: where.thread } : {};
   let placeholder: string | undefined;
+  const post = async (message: Message) => {
+    const body = message as { text: string; blocks?: never };
+    if ('url' in where) await respond(where.url, { replace_original: where.command, ...thread, ...body });
+    else if ('channel' in where) {
+      await attempt(client.chat.postEphemeral({ channel: where.channel, user: userId, ...thread, ...body }));
+    } else if (placeholder) await attempt(client.chat.update({ channel: where.dm, ts: placeholder, ...body }));
+    else await attempt(client.chat.postMessage({ channel: where.dm, ...thread, ...body }));
+  };
   return {
     client,
     thread,
@@ -58,13 +76,16 @@ function outlet(workspace: Workspace, userId: string, where: Where) {
         placeholder = (await attempt(client.chat.postMessage({ channel: where.dm, ...thread, text: LOOKING }))).ts;
       } else if ('url' in where && where.command) await respond(where.url, { text: LOOKING });
     },
+    /** A paid answer is not thrown away over a rate limit: one more try after the wait Slack asks for. */
     async say(message: Message) {
-      const body = message as { text: string; blocks?: never };
-      if ('url' in where) await respond(where.url, { replace_original: where.command, ...body });
-      else if ('channel' in where) {
-        await attempt(client.chat.postEphemeral({ channel: where.channel, user: userId, ...thread, ...body }));
-      } else if (placeholder) await attempt(client.chat.update({ channel: where.dm, ts: placeholder, ...body }));
-      else await attempt(client.chat.postMessage({ channel: where.dm, ...thread, ...body }));
+      try {
+        await post(message);
+      } catch (error) {
+        const { retryAfter } = error as { retryAfter?: number };
+        if (retryAfter === undefined) throw error;
+        await sleep(Math.min(retryAfter, 60) * 1000);
+        await post(message);
+      }
     },
   };
 }
@@ -77,15 +98,17 @@ function work(
   userId: string,
   where: Where,
   act: (personId: string, out: Out) => Promise<void>,
+  release = async () => {}, // lets a click be pressed again
 ): void {
   const run = async () => {
     const out = outlet(workspace, userId, where);
     try {
       const who = await resolvePerson(deps, workspace.teamId, userId);
-      if ('refused' in who || who.orgId !== workspace.orgId) return;
+      if ('refused' in who || who.orgId !== workspace.orgId) return await release();
       await act(who.personId, out);
     } catch (error) {
       log.error('slack request failed', safe(error));
+      await release();
       if (isRevoked(error)) await revoke(deps, workspace);
       else await out.say({ text: SORRY });
     }
@@ -93,17 +116,23 @@ function work(
   void run().catch((error) => log.error('slack request failed', safe(error)));
 }
 
-async function sendChart(deps: AppDeps, out: Out, channel: () => Promise<string>, spec: ChartSpec): Promise<boolean> {
+async function sendChart(
+  deps: AppDeps,
+  out: Out,
+  channel: () => Promise<string>,
+  spec: ChartSpec,
+  thread: { thread_ts?: string } = {}, // only one of the conversation it is uploaded to
+): Promise<boolean> {
   try {
     const file = deps.renderPng(spec);
     await attempt(
       out.client.files.uploadV2({
         channel_id: await channel(),
-        ...out.thread,
+        ...(thread as { thread_ts: string }),
         file,
         filename: 'chart.png',
-        title: chars(spec.title, 200),
-        alt_text: chars(spec.title, 1000),
+        title: head(spec.title, 200),
+        alt_text: head(spec.title, 1000),
       }),
     );
     return true;
@@ -113,17 +142,19 @@ async function sendChart(deps: AppDeps, out: Out, channel: () => Promise<string>
   }
 }
 
-function message(reply: AskReply, question: string, note: string[]): Message {
+function message(reply: AskReply, { question, surface }: Parameters<Ask>[0], note: string[]): Message {
   const options = reply.kind === 'clarify' ? reply.options.slice(0, 25) : []; // one actions block
   const blocks = toBlocks({
     text: reply.text,
     lines: note,
     buttons: options.map((o) => ({ id: 'choose_metric', label: o.label, value: o.metricId })),
   });
+  // `/` marks /metrics; the length tells a long question from another with the same start.
+  const blockId = `${surface === 'slash' ? '/' : ''}${[...question].length}:${head(question, KEPT)}`;
   return {
-    text: chars(escape(reply.text), 3000),
+    text: head(escape(reply.text), 3000),
     // The click brings back only the button's block_id, so the question rides there.
-    blocks: blocks.map((b) => ((b as { type: string }).type === 'actions' ? { ...b, block_id: chars(question, KEPT) } : b)),
+    blocks: blocks.map((b) => ((b as { type: string }).type === 'actions' ? { ...b, block_id: blockId } : b)),
   };
 }
 
@@ -133,6 +164,7 @@ async function answer(
   where: Where,
   out: Out,
   input: Parameters<Ask>[0],
+  release = async () => {},
 ): Promise<void> {
   if (!input.question) return out.say({ text: HINT });
   await out.wait();
@@ -140,19 +172,20 @@ async function answer(
   try {
     reply = await deps.ask(input);
   } catch (error) {
-    log.error('ask failed', { name: (error as Error)?.name });
+    log.error('ask failed', safe(error));
+    await release();
     return out.say({ text: SORRY });
   }
   const chart = reply.kind === 'answer' ? reply.chart : undefined;
   if ('dm' in where) {
-    await out.say(message(reply, input.question, []));
-    if (chart) await sendChart(deps, out, async () => where.dm, chart);
+    await out.say(message(reply, input, []));
+    if (chart) await sendChart(deps, out, async () => where.dm, chart, out.thread);
     return;
   }
   // An ephemeral message cannot carry a private file, so the chart goes to the asker's DM first.
   const dm = async () => (await attempt(out.client.conversations.open({ users: userId }))).channel!.id!;
   const sent = chart ? await sendChart(deps, out, dm, chart) : false;
-  await out.say(message(reply, input.question, sent ? [CHART_SENT] : []));
+  await out.say(message(reply, input, sent ? [CHART_SENT] : []));
 }
 
 /** Slack escapes these three in what people type. */
@@ -163,7 +196,7 @@ export async function onEvent(deps: AppDeps, payload: Record<string, any>): Prom
   const mention = event?.type === 'app_mention';
   if (!mention && !(event?.type === 'message' && event.channel_type === 'im')) return;
   // Bots, its own messages included, and anything edited, deleted or otherwise special.
-  if (event.bot_id || event.subtype || event.edited || typeof event.user !== 'string' || typeof eventId !== 'string') return;
+  if (event.bot_id || (event.subtype && event.subtype !== 'file_share') || event.edited || typeof event.user !== 'string' || typeof eventId !== 'string') return;
   const workspace = await liveWorkspace(deps, String(teamId));
   if (!workspace || !(await claim(deps, workspace.orgId, eventId))) return;
 
@@ -178,7 +211,21 @@ export async function onEvent(deps: AppDeps, payload: Record<string, any>): Prom
   );
 }
 
-export async function onCommand(deps: AppDeps, form: URLSearchParams): Promise<void> {
+/** Nobody redelivers a command or a click, so Slack is answered at once and a failure is told to the person. */
+function inBackground(url: string, task: Promise<void>): void {
+  void task.catch(async (error) => {
+    log.error('slack request failed', safe(error));
+    await respond(url, { replace_original: false, text: SORRY }).catch((e) => log.error('slack apology failed', safe(e)));
+  });
+}
+
+export const onCommand = (deps: AppDeps, form: URLSearchParams) =>
+  inBackground(form.get('response_url') ?? '', command(deps, form));
+export function onClick(deps: AppDeps, payload: Record<string, any>): void {
+  inBackground(String(payload.response_url), click(deps, payload));
+}
+
+async function command(deps: AppDeps, form: URLSearchParams): Promise<void> {
   const workspace = await liveWorkspace(deps, form.get('team_id') ?? '');
   const userId = form.get('user_id');
   const trigger = form.get('trigger_id');
@@ -191,7 +238,7 @@ export async function onCommand(deps: AppDeps, form: URLSearchParams): Promise<v
   );
 }
 
-export async function onClick(deps: AppDeps, payload: Record<string, any>): Promise<void> {
+async function click(deps: AppDeps, payload: Record<string, any>): Promise<void> {
   const action = payload.actions?.[0];
   const id = String(action?.action_id);
   const follow = id.startsWith('follow');
@@ -202,12 +249,20 @@ export async function onClick(deps: AppDeps, payload: Record<string, any>): Prom
   const channel = String(payload.channel?.id);
   const { message_ts: ts, is_ephemeral: ephemeral } = payload.container ?? {};
   // Not the trigger id: each click of a double-click has its own.
-  if (!(await claim(deps, workspace.orgId, `click:${workspace.teamId}:${channel}:${ts}:${id}:${userId}`))) return;
+  const key = `click:${workspace.teamId}:${channel}:${ts}:${id}:${userId}`;
+  if (!(await claim(deps, workspace.orgId, key, FOR_A_WHILE))) return;
+  // Failing to release must not also cost the person the apology; the claim lapses anyway.
+  const release = async () => {
+    await deps.db
+      .asOrg(workspace.orgId, (tx) => tx.query('DELETE FROM slack_events WHERE event_id = $1', [key]))
+      .catch((error) => log.error('slack release failed', safe(error)));
+  };
 
   // A click never replaces the message: others may be looking at it.
-  const privately: Where = { url: String(payload.response_url), command: false };
+  const thread: string | undefined = payload.container?.thread_ts ?? payload.message?.thread_ts;
+  const privately: Where = { url: String(payload.response_url), command: false, thread };
   const inDm = !follow && !ephemeral && channel.startsWith('D');
-  const where: Where = inDm ? { dm: channel } : privately;
+  const where: Where = inDm ? { dm: channel, thread } : privately;
   work(deps, workspace, userId, where, async (personId, out) => {
     const metricId = String(action.value);
     const visible =
@@ -215,7 +270,10 @@ export async function onClick(deps: AppDeps, payload: Record<string, any>): Prom
       (await deps.db.asPerson(personId, (tx) =>
         tx.query('SELECT id FROM metrics WHERE id = $1 AND archived_at IS NULL', [metricId]),
       )).length > 0;
-    if (!visible) return outlet(workspace, userId, privately).say({ text: UNAVAILABLE });
+    if (!visible) {
+      await release();
+      return outlet(workspace, userId, privately).say({ text: UNAVAILABLE });
+    }
     if (follow) {
       await deps.db.asOrg(workspace.orgId, (tx) =>
         tx.query(
@@ -225,16 +283,19 @@ export async function onClick(deps: AppDeps, payload: Record<string, any>): Prom
       );
       return out.say({ text: FOLLOWING });
     }
-    let question = String(action.block_id ?? '');
-    if ([...question].length >= KEPT) {
+    const blockId = String(action.block_id ?? '');
+    const [, slash, length, kept] = /^(\/?)(\d+):([\s\S]*)$/.exec(blockId) ?? [];
+    let question = kept ?? blockId;
+    if (Number(length) > [...question].length) {
       const [asked] = await deps.db.asPerson(personId, (tx) =>
         tx.query<{ question: string }>(
-          'SELECT question FROM ask_log WHERE starts_with(question, $1) ORDER BY at DESC LIMIT 1',
-          [question],
+          'SELECT question FROM ask_log WHERE starts_with(question, $1) AND char_length(question) = $2 ORDER BY at DESC LIMIT 1',
+          [question, Number(length)],
         ),
       );
       question = asked?.question ?? question;
     }
-    await answer(deps, userId, where, out, { personId, metricId, question, surface: inDm ? 'slack_dm' : 'slack_channel' });
-  });
+    const surface = slash ? 'slash' : inDm ? 'slack_dm' : 'slack_channel';
+    await answer(deps, userId, where, out, { personId, metricId, question, surface }, release);
+  }, release);
 }
