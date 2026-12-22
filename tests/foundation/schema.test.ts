@@ -253,7 +253,7 @@ const COLUMNS: Record<string, string> = {
   datapoints: 'org_id metric_id ts value created_at',
   rollups_daily: 'org_id metric_id day avg sum last min max count created_at',
   rules: 'id org_id metric_id person_id kind op threshold for_minutes stale_minutes created_at',
-  alerts: 'id org_id rule_id state fired_at resolved_at value created_at',
+  alerts: 'id org_id rule_id state fired_at resolved_at value op threshold stale_minutes created_at',
   subscriptions: 'id org_id person_id metric_id created_at',
   outbox:
     'id org_id kind person_id payload dedupe_key not_before status attempts claimed_at slack_channel slack_ts created_at',

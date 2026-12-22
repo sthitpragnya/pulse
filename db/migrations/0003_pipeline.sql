@@ -84,6 +84,10 @@ CREATE TABLE alerts (
   fired_at timestamptz NOT NULL DEFAULT now(),
   resolved_at timestamptz,
   value double precision, -- none for a stale alert
+  -- The condition it fired on, so that editing the rule does not rewrite what happened.
+  op text CHECK (op IN ('>', '<', '>=', '<=')),
+  threshold double precision,
+  stale_minutes int,
   created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (org_id, rule_id) REFERENCES rules (org_id, id) ON DELETE CASCADE
 );

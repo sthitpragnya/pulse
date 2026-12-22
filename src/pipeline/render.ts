@@ -5,7 +5,7 @@ import { metricLink } from '../contracts/paths.ts';
 import type { Tx } from '../lib/db.ts';
 import { formatValue, sparkline } from '../metrics/format.ts';
 import { comparisonPeriod, type PeriodName, resolvePeriod } from '../metrics/periods.ts';
-import { compare, type MetricSummary } from '../metrics/query.ts';
+import { type MetricSummary, percentChange, summarizeMany } from '../metrics/query.ts';
 
 export type Listed = MetricSummary & {
   level: 1 | 2 | 3;
@@ -66,22 +66,25 @@ export function statuses(tx: Tx, asked: { id: string; until: Date }[], now: Date
   );
 }
 
-/**
- * For each metric: a period in its own zone (R88), the value against the one before, and its status. The values come
- * from the shared metric functions, one metric after the other: a transaction has one connection.
- */
+/** For each metric: a period in its own zone (R88), the value against the one before, and its status. */
 export async function figures(tx: Tx, metrics: Listed[], name: (m: Listed) => PeriodName, now: Date) {
   const periods = metrics.map((m) => resolvePeriod(name(m), m.timeZone, now));
   const status = new Map(
     (await statuses(tx, metrics.map((m, i) => ({ id: m.id, until: periods[i]!.to })), now)).map((s) => [s.id, s]),
   );
-  const out = [];
-  for (const [i, m] of metrics.entries()) {
-    const period = periods[i]!;
-    const result = await compare(tx, m.id, period, comparisonPeriod(period, name(m), 'previous', m.timeZone));
-    out.push({ m, period, value: result?.a ?? null, deltaPct: result?.deltaPct ?? null, ...status.get(m.id)! });
-  }
-  return out;
+  // The values now, then the ones before, in one go.
+  const sums = await summarizeMany(tx, [
+    ...metrics.map((m, i) => ({ metricId: m.id, period: periods[i]! })),
+    ...metrics.map((m, i) => ({
+      metricId: m.id,
+      period: comparisonPeriod(periods[i]!, name(m), 'previous', m.timeZone),
+    })),
+  ]);
+  return metrics.map((m, i) => {
+    const value = sums[i]?.value ?? null;
+    const deltaPct = percentChange(value, sums[metrics.length + i]?.value ?? null);
+    return { m, period: periods[i]!, value, deltaPct, ...status.get(m.id)! };
+  });
 }
 
 const PREVIOUS = { instant: ['yesterday', 'day'], day: ['yesterday', 'day'], week: ['last-week', 'week'] } as const;
@@ -102,6 +105,7 @@ async function digest(tx: Tx, at: Date, baseUrl: string): Promise<OutboundMessag
   return { text: 'Your daily digest', lines, buttons: [] };
 }
 
+const OPERATORS = { '>': 'above', '<': 'below', '>=': 'at or above', '<=': 'at or below' };
 const alertPayload = z.object({ alertId: z.uuid() });
 const failingPayload = z.object({ metricId: z.uuid(), at: z.coerce.date().optional() });
 
@@ -118,10 +122,12 @@ async function alert(tx: Tx, kind: string, alertId: string, baseUrl: string): Pr
     metricId: string;
     name: string;
     unit: string;
-    ruleKind: 'threshold' | 'stale';
+    op: keyof typeof OPERATORS | null;
+    threshold: number | null;
+    staleMinutes: number | null;
     value: number | null;
   }>(
-    `SELECT m.id AS "metricId", m.name, m.unit, r.kind AS "ruleKind", a.value
+    `SELECT m.id AS "metricId", m.name, m.unit, a.op, a.threshold, a.stale_minutes AS "staleMinutes", a.value
      FROM alerts a JOIN rules r ON r.id = a.rule_id JOIN metrics m ON m.id = r.metric_id
      WHERE a.id = $1
        AND app.effective_level(app.current_person(), m.id) >= CASE WHEN r.person_id IS NULL THEN 3 ELSE 2 END
@@ -129,13 +135,20 @@ async function alert(tx: Tx, kind: string, alertId: string, baseUrl: string): Pr
     [alertId],
   );
   if (!row) return null;
-  // Nothing of the rule's limits: it may have been edited since it fired.
-  const what =
-    row.ruleKind === 'stale' || row.value === null
-      ? `${row.name} has stopped updating`
-      : `${row.name}: ${formatValue(row.value, row.unit)}`;
-  const text = kind === 'alert_resolved' ? `Resolved: ${row.name}` : `Alert: ${row.name}`;
-  const lines = [kind === 'alert_resolved' ? `${row.name} is back to normal.` : what];
+  // The condition as it was when the alert fired (R90): the rule may have been edited since.
+  const condition =
+    row.staleMinutes !== null
+      ? `no update for ${duration(row.staleMinutes * 60_000)}`
+      : `${OPERATORS[row.op!]} ${formatValue(row.threshold!, row.unit)}`;
+  const resolved = kind === 'alert_resolved';
+  // A resolved alert names what it was: after an edit of the rule, "no longer above 500" need not be true.
+  const line = resolved
+    ? `${row.name} is ${row.staleMinutes !== null ? 'updating again' : 'back to normal'}. The alert was: ${condition}.`
+    : row.staleMinutes !== null
+      ? `${row.name} has had ${condition}.`
+      : `${row.name} is ${formatValue(row.value!, row.unit)}, ${condition}.`;
+  const text = `${resolved ? 'Resolved' : 'Alert'}: ${row.name}`;
+  const lines = [line];
   return { text, lines, buttons: [{ id: 'open', label: 'Open', value: metricLink(baseUrl, row.metricId) }] };
 }
 

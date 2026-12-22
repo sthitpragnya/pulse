@@ -122,7 +122,11 @@ export async function evaluateRules(tx: Tx, metricId: string, now: Date): Promis
     if (!verdict.breach) {
       if (rule.alertId) await resolveAlert(tx, rule, rule.alertId, now);
     } else if (rule.alertId) {
-      await tx.query('UPDATE alerts SET value = $2 WHERE id = $1', [rule.alertId, verdict.value]);
+      // Not after the rule was edited: the value belongs with the condition the alert keeps.
+      await tx.query(
+        `UPDATE alerts SET value = $2 WHERE id = $1 AND op IS NOT DISTINCT FROM $3 AND threshold IS NOT DISTINCT FROM $4`,
+        [rule.alertId, verdict.value, rule.op, rule.threshold],
+      );
     } else if (verdict.lasted) {
       await fireAlert(tx, rule, verdict.value, now);
     }

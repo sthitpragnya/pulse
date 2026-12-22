@@ -4,6 +4,8 @@ import type { Tx } from '../lib/db.ts';
 const COOLDOWN_MS = 30 * 60_000;
 
 export type Rule = { id: string; metricId: string; personId: string | null };
+/** What a rule asks for, kept on each alert it fires (R90). */
+export type Condition = { op: string | null; threshold: number | null; staleMinutes: number | null };
 
 async function queue(tx: Tx, kind: string, personId: string, payload: object, key: string, notBefore: Date) {
   await tx.query(
@@ -30,11 +32,11 @@ async function recipients(tx: Tx, rule: Rule): Promise<string[]> {
   return row!.level >= 2 ? [rule.personId] : [];
 }
 
-export async function fireAlert(tx: Tx, rule: Rule, value: number | null, now: Date) {
+export async function fireAlert(tx: Tx, rule: Rule & Condition, value: number | null, now: Date) {
   const [alert] = await tx.query<{ id: string }>(
-    `INSERT INTO alerts (org_id, rule_id, state, fired_at, value)
-     VALUES (app.current_org(), $1, 'firing', $2, $3) RETURNING id`,
-    [rule.id, now, value],
+    `INSERT INTO alerts (org_id, rule_id, state, fired_at, value, op, threshold, stale_minutes)
+     VALUES (app.current_org(), $1, 'firing', $2, $3, $4, $5, $6) RETURNING id`,
+    [rule.id, now, value, rule.op, rule.threshold, rule.staleMinutes],
   );
   for (const person of await recipients(tx, rule)) {
     // Cooldown runs from the last message sent or on its way, per rule and person. Found by dedupe_key: it is indexed.

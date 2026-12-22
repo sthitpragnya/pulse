@@ -3,6 +3,7 @@ import { metricLink } from '../../src/contracts/paths.ts';
 import { deliverDue } from '../../src/pipeline/deliver.ts';
 import { queueDigests } from '../../src/pipeline/digests.ts';
 import { render } from '../../src/pipeline/render.ts';
+import { evaluateRules } from '../../src/pipeline/rules.ts';
 import { runFetchTick } from '../../src/pipeline/fetch.ts';
 import { SourceError } from '../../src/contracts/connector.ts';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +12,7 @@ import { createTestDb, ownerQuery, type TestDb } from '../helpers/db.ts';
 import { createAccount, insert } from '../helpers/seed.ts';
 import { log as appLog } from '../../src/lib/log.ts';
 import { alerting, drop, env, fakeMessenger, revoke, rows, sendDeps, spyDb, type Query } from './delivery.ts';
-import { at, depsFor, quiet, T0, world, type World } from './world.ts';
+import { at, depsFor, point, quiet, T0, world, type World } from './world.ts';
 
 let t: TestDb;
 beforeAll(async () => {
@@ -471,13 +472,51 @@ describe('what a message says', () => {
     expect((await only(w, 'digest')).status).toBe('skipped');
   });
 
-  it('does not quote a limit that was edited after the alert fired', async () => {
+  it('keeps the limit the alert fired on, whatever the rule says later', async () => {
     const { w } = await fired();
     await w.run('UPDATE rules SET threshold = 1000');
     const f = fake();
     await f.run(T0);
-    expect(JSON.stringify(f.calls[0]!.msg)).toContain('600');
+    expect(f.calls[0]!.msg.lines).toEqual([expect.stringContaining('is 600, above 500.')]);
     expect(JSON.stringify(f.calls[0]!.msg)).not.toContain('1,000');
+  });
+
+  it('says the condition in the metric’s unit, fired and resolved', async () => {
+    const w = await world(t);
+    const m = await w.metric();
+    await w.run(`UPDATE metrics SET unit = 'currency:USD', name = 'MRR' WHERE id = $1`, [m.id]);
+    await w.rule(m.id, { op: '<', threshold: 1000 });
+    const judge = async (now: Date, value: number) => {
+      await w.store(m.id, point(now, value));
+      await t.db.asOrg(w.org, (tx) => evaluateRules(tx, m.id, now));
+    };
+    const f = fake();
+    await judge(T0, 600);
+    await f.run(T0);
+    await judge(at(1), 1200);
+    await f.run(at(1));
+    expect(f.calls.map((c) => c.msg.lines)).toEqual([['MRR is $600.00, below $1,000.00.'], ['MRR is back to normal. The alert was: below $1,000.00.']]);
+  });
+
+  it('says how long a stale rule waited, though the rule was edited since', async () => {
+    const w = await world(t);
+    const m = await w.metric({ lastSuccessAt: at(-90) });
+    await w.rule(m.id, { kind: 'stale' });
+    await t.db.asOrg(w.org, (tx) => evaluateRules(tx, m.id, at(5)));
+    await w.run('UPDATE rules SET stale_minutes = 5');
+    const f = fake();
+    await f.run(at(5));
+    expect(f.calls[0]!.msg.lines).toEqual([`${m.name} has had no update for 60 minutes.`]);
+  });
+
+  it('keeps the value that went with the condition once the rule is edited', async () => {
+    const { w, m } = await fired();
+    await w.run('UPDATE rules SET threshold = 100');
+    await w.store(m.id, point(at(1), 300));
+    await t.db.asOrg(w.org, (tx) => evaluateRules(tx, m.id, at(1)));
+    const f = fake();
+    await f.run(at(1));
+    expect(f.calls[0]!.msg.lines).toEqual([`${m.name} is 600, above 500.`]);
   });
 
   it('says for how long a failing source has been silent', async () => {
@@ -521,9 +560,8 @@ describe('the number of queries', () => {
     return log.length;
   }
 
-  // Only the shared compare() still costs four a metric; see the report.
-  it('grows in a digest only by what the shared comparison asks', async () => {
+  it('does not grow with the number of metrics in a digest', async () => {
     const one = await digestQueries(1);
-    expect((await digestQueries(6)) - one).toBe(5 * 4);
+    expect(await digestQueries(6)).toBe(one);
   });
 });

@@ -475,7 +475,7 @@ describe('days are the metric\'s own, and honest (R88)', () => {
 });
 
 describe('smaller things', () => {
-  it('asks no more per metric on Home than the shared comparison does', async () => {
+  it('asks no more on Home for many metrics than for one', async () => {
     const queries = async (metrics: number) => {
       const s = await setup();
       for (let i = 1; i < metrics; i++) await s.w.metric({ grain: 'day' });
@@ -485,7 +485,7 @@ describe('smaller things', () => {
       return log.length;
     };
     const one = await queries(1);
-    expect((await queries(6)) - one).toBe(5 * 4);
+    expect(await queries(6)).toBe(one);
   });
 
   it("puts a person's own alert on Home though they do not follow the metric", async () => {
