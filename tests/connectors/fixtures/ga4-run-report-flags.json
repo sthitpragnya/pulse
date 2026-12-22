@@ -1,0 +1,5 @@
+{
+  "subjectToThresholding": true,
+  "dataLossFromOtherRow": true,
+  "samplingMetadatas": [{ "samplesReadCount": "1000", "samplingSpaceSize": "4000" }]
+}

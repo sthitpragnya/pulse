@@ -1,0 +1,12 @@
+{
+  "dimensionHeaders": [{ "name": "date" }],
+  "metricHeaders": [{ "name": "activeUsers", "type": "TYPE_INTEGER" }],
+  "rows": [
+    { "dimensionValues": [{ "value": "20261201" }], "metricValues": [{ "value": "131" }] },
+    { "dimensionValues": [{ "value": "20261129" }], "metricValues": [{ "value": "118" }] },
+    { "dimensionValues": [{ "value": "20261130" }], "metricValues": [{ "value": "127" }] }
+  ],
+  "rowCount": 3,
+  "metadata": { "currencyCode": "USD", "timeZone": "America/Los_Angeles" },
+  "kind": "analyticsData#runReport"
+}
