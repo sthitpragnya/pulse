@@ -125,6 +125,7 @@ describe('reply (R43)', () => {
   const workspace = {
     id: '5f0c1d9e-1111-4222-8333-944455556666',
     teamId: 'T1',
+    name: 'Acme',
     installedBy: 'Priya',
     createdAt: new Date('2026-12-22T10:11:12.345Z'),
     removedAt: null,
@@ -132,14 +133,14 @@ describe('reply (R43)', () => {
   const me = { email: 'a@b.test', name: 'A', person: null, orgs: [], slackLinked: false };
 
   it('sends a matching body, with dates as the contract writes them', async () => {
-    const { result } = await send('GET /api/admin/slack', { workspaces: [workspace] });
+    const { result } = await send('GET /api/admin/slack', { configured: true, workspaces: [workspace] });
     expect(result.status).toBe(200);
     expect(result.type).toContain('application/json');
-    expect(JSON.parse(result.body)).toEqual({ workspaces: [{ ...workspace, createdAt: '2026-12-22T10:11:12.345Z' }] });
+    expect(JSON.parse(result.body)).toEqual({ configured: true, workspaces: [{ ...workspace, createdAt: '2026-12-22T10:11:12.345Z' }] });
   });
 
   it.each([
-    ['an extra field', 'GET /api/admin/slack', { workspaces: [{ ...workspace, botToken: 'xoxb-must-not-leak' }] }],
+    ['an extra field', 'GET /api/admin/slack', { configured: true, workspaces: [{ ...workspace, botToken: 'xoxb-must-not-leak' }] }],
     ['an extra top-level field', 'GET /api/me', { ...me, passwordHash: 'must-not-leak' }],
     ['a wrong field', 'GET /api/me', { ...me, slackLinked: 'must-not-leak' }],
     ['a missing field', 'GET /api/me', { email: 'must-not-leak' }],
