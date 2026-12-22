@@ -206,6 +206,17 @@ later ruling changed an earlier one, only the current rule is written here.
   the settle time and one day, whichever is earlier, so the last settled period is always read again. This may pass the
   7-day cap. A `for_minutes` run ends at a silence longer than 3 times the cadence or 3 times the usual spacing of the
   metric's recent points, whichever is longer.
+- **R74 (Connectors).** A connector is told the metric's zone: `window.timeZone`, for `fetch` and for the preview, whose
+  request takes an optional `timeZone`. A date or time without an offset is read in that zone. A whole number is read as
+  Unix time, in seconds or milliseconds. A day or week metric on a connector that cannot tell its own zone needs a
+  `timeZone`; without one the answer is `invalid`, never a silent UTC.
+- **R75 (Connectors).** `createFetchSource` moves the window's start back to the start of its local week, day or, for an
+  instant metric, hour, so that a tool that groups by period never replaces a full count with part of one. The preview
+  of a day or week metric starts with the last full period.
+- **R76 (Connectors).** Work on a reply never blocks the server: linear in its size, with a limit on path steps and on
+  values, and a readable reason past a limit.
+- **R77 (Connectors).** Changing a metric to day or week sets `for_minutes` to 0 on people's personal rules, in the same
+  transaction and without telling the admin that any exist. Default rules in the request are still refused (R57).
 - **R64 (Ask).** The number guard exempts no metric name. A name that holds a digit, a number word or a percent sign, such
   as `p95 latency`, reaches a reply only through a reference that the server fills in. This replaces the plan's rule that
   visible names are removed before the check.
