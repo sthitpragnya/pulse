@@ -226,6 +226,17 @@ later ruling changed an earlier one, only the current rule is written here.
   still answers once the organization's monthly cap is reached. The highest possible cost of each model call is booked
   before the call, under a lock per organization, and corrected to the real cost afterwards; a process that dies
   mid-call leaves the booking in place.
+- **R78 (Ask).** A model's draft is sent only when it refers to the metric's name, its period, and at least one value or
+  a chart; otherwise the template answers. When the question asks for a period Pulse does not have, the reply says so and
+  names the periods it has, and never answers for another one. When several visible metrics share the name in an exact
+  command, the reply asks which one; equal labels carry the slug. Once a question is understood, a failing model gives
+  the template answer, not `AI is off`.
+- **R79 (Ask).** A request the provider clearly refused (any 4xx status) was not billed, so its booking is released. A
+  timeout, a dropped connection or a 5xx stays booked at the highest cost (R65).
+- **R80 (Access, Web).** `reasons[].via` is the finished sentence, such as `via Engineering group` or
+  `granted by Priya, 12 Dec`. Web shows it as it is.
+- **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
+  owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
 - **R72 (Connectors, GA4).** Zero is a real value, so that an alert fires when sign-ups or clicks stop. A day counts as
   reported when Google shows any event at all for it. On a reported day an event without a row is 0, and a ratio is 0
