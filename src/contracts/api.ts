@@ -191,6 +191,10 @@ const alert = obj({
   firedAt: time,
   resolvedAt: time.nullable(),
   value: z.number().nullable(),
+  // The condition it fired on (R90): a threshold alert has op and threshold, a stale one staleMinutes.
+  op: z.enum(['>', '<', '>=', '<=']).nullable(),
+  threshold: z.number().nullable(),
+  staleMinutes: z.number().int().nullable(),
 });
 
 const chart: z.ZodType<ChartSpec> = obj({

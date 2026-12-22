@@ -192,6 +192,30 @@ describe('reading', () => {
     });
   });
 
+  it('says on Home and the metric page what each alert fired on, firing and resolved', async () => {
+    const s = await setup({ grain: 'instant', lastSuccessAt: new Date(NOW.getTime() - 90 * 60_000) });
+    const limit = await s.w.rule(s.m.id, { op: '>', threshold: 500 });
+    await s.w.rule(s.m.id, { kind: 'stale' });
+    await s.w.store(s.m.id, point(NOW, 600));
+    await t.db.asOrg(s.w.org, (tx) => evaluateRules(tx, s.m.id, NOW));
+    await s.w.run('UPDATE rules SET threshold = 1000 WHERE id = $1', [limit]);
+    await s.w.run(`UPDATE rules SET stale_minutes = 5 WHERE kind = 'stale' AND metric_id = $1`, [s.m.id]);
+    const said = [
+      { kind: 'stale', op: null, threshold: null, staleMinutes: 60, value: null },
+      { kind: 'threshold', op: '>', threshold: 500, staleMinutes: null, value: 600 },
+    ];
+    const byKind = (list: any[]) => list.sort((a, b) => a.kind.localeCompare(b.kind));
+    const shown = async () => [
+      byKind((await s.owner('GET /api/home')).body.alerts),
+      byKind((await s.owner('GET /api/metrics/:id', s.id)).body.alerts),
+    ];
+    const [home, page] = await shown();
+    expect(home).toMatchObject(said);
+    expect(page).toMatchObject(said);
+    await s.w.run(`UPDATE alerts SET state = 'resolved', resolved_at = $1`, [NOW]);
+    expect((await shown())[1]).toMatchObject(said.map((a) => ({ ...a, state: 'resolved' })));
+  });
+
   it('puts followed and owned metrics on Home, with only the alerts that are yours to see', async () => {
     const s = await setup();
     const unfollowed = await s.w.metric({ owners: [] });

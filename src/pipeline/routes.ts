@@ -50,7 +50,8 @@ async function withFigures(tx: Tx, metrics: Listed[]) {
 function alerts(tx: Tx, metricIds: string[], firingOnly: boolean) {
   return tx.query(
     `SELECT a.id, m.id AS "metricId", m.name AS "metricName", r.kind, a.state, a.fired_at AS "firedAt",
-       a.resolved_at AS "resolvedAt", a.value
+       a.resolved_at AS "resolvedAt", a.value,
+       a.op, a.threshold, a.stale_minutes AS "staleMinutes"
      FROM alerts a JOIN rules r ON r.id = a.rule_id JOIN metrics m ON m.id = r.metric_id
      WHERE (m.id = ANY($1::uuid[]) OR (r.person_id = app.current_person() AND $2))
        AND (a.state = 'firing' OR NOT $2)
