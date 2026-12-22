@@ -77,6 +77,7 @@ function fakeGoogle(accounts: ReturnType<typeof account>[] = []) {
     /** Replaces the answer of every report and property request. */
     answer: null as null | Reply,
     tokenAnswer: null as null | Reply,
+    /** Metadata Google adds to a report that reads single events. */
     flags: {} as object,
     fetch: null as unknown as SafeFetch,
   };
@@ -127,11 +128,12 @@ function fakeGoogle(accounts: ReturnType<typeof account>[] = []) {
     const dimensions: string[] = (q.dimensions ?? []).map((d: any) => d.name);
     const metrics: string[] = (q.metrics ?? []).map((m: any) => m.name);
     const known = ['eventCount', 'activeUsers', 'active1DayUsers'];
-    if (q.dateRanges?.length !== 1 || !dimensions.includes('date')) return bad;
+    if (q.dateRanges?.length !== 1) return bad;
     if (dimensions.some((d) => d !== 'date' && d !== 'eventName') || metrics.some((m) => !known.includes(m))) return bad;
     const [from, to] = [date(q.dateRanges[0].startDate), date(q.dateRanges[0].endDate)];
 
-    const rows: { dimensionValues: { value: string }[]; metricValues: { value: string }[] }[] = [];
+    // One row per combination of the dimensions that were asked for; without `date`, the whole range is added up.
+    const totals = new Map<string, { dimensions: string[]; values: number[] }>();
     // Newest first: without orderBys Google promises no order.
     for (let day = to; day >= from; day = shift(day, -1)) {
       const found = google.data[day];
@@ -142,12 +144,17 @@ function fakeGoogle(accounts: ReturnType<typeof account>[] = []) {
           m === 'eventCount' ? (group.length ? group.reduce((sum, [, n]) => sum + n, 0) : undefined) : found?.activeUsers,
         );
         if (values.every((v) => v === undefined) && !q.keepEmptyRows) continue;
-        rows.push({
-          dimensionValues: dimensions.map((d) => ({ value: d === 'date' ? day.replaceAll('-', '') : group[0]![0] })),
-          metricValues: values.map((v) => ({ value: String(v ?? 0) })),
-        });
+        const at = dimensions.map((d) => (d === 'date' ? day.replaceAll('-', '') : group[0]![0]));
+        const row = totals.get(at.join()) ?? { dimensions: at, values: metrics.map(() => 0) };
+        row.values = row.values.map((v, i) => v + (values[i] ?? 0));
+        totals.set(at.join(), row);
       }
     }
+    const rows = [...totals.values()].map((r) => ({
+      dimensionValues: r.dimensions.map((value) => ({ value })),
+      metricValues: r.values.map((value) => ({ value: String(value) })),
+    }));
+    const single = dimensions.includes('eventName') || q.dimensionFilter;
     const offset = Number(q.offset ?? 0);
     const page = rows.slice(offset, offset + Math.min(Number(q.limit ?? 10_000), google.pageCap));
     return {
@@ -157,7 +164,7 @@ function fakeGoogle(accounts: ReturnType<typeof account>[] = []) {
         metricHeaders: metrics.map((name) => ({ name, type: 'TYPE_INTEGER' })),
         ...(page.length && { rows: page }),
         ...(rows.length && { rowCount: rows.length }),
-        metadata: { currencyCode: 'USD', timeZone: google.zone, ...google.flags },
+        metadata: { currencyCode: 'USD', timeZone: google.zone, ...(single && google.flags) },
         kind: 'analyticsData#runReport',
       },
     };
@@ -221,6 +228,18 @@ const reportDays: Days = {
   '2026-11-30': { activeUsers: 127, events: { sign_up: 6, view: 400, click: 4 } },
   '2026-12-01': { activeUsers: 131, events: { sign_up: 5, view: 200, click: 30 } },
 };
+
+const daysBefore = (date: string, days: number) => new Date(Date.parse(date) - days * 86_400_000).toISOString().slice(0, 10);
+
+/** The reports that look far back, to learn whether Google still knows an event. A fetch window is days long. */
+const lookups = (google: Google) =>
+  google.requests
+    .filter((r) => r.url.endsWith(':runReport'))
+    .map((r) => JSON.parse(r.body).dateRanges[0].startDate as string)
+    .filter((start) => {
+      const ago = /^(\d+)daysAgo$/.exec(start);
+      return ago ? Number(ago[1]) > 30 : /^\d/.test(start) && start < daysBefore(google.now.toISOString().slice(0, 10), 30);
+    });
 
 const everything = (error: unknown) => {
   const e = error as Error;
@@ -472,24 +491,101 @@ describe('values', () => {
     expect((await fetched(google, creds, config)).map(([ts]) => ts)).toEqual([la('2026-11-29'), la('2026-12-01')]);
   });
 
+  // R72: zero is a real value, so that an alert fires when sign-ups or clicks stop.
+  const stopped: Days = {
+    '2026-11-29': { events: { sign_up: 4, view: 100, click: 50 } },
+    '2026-11-30': { events: { view: 80 } }, // reported, with no sign-up and no click
+    // 1 December is not reported
+  };
+
   it.each([
-    ['the denominator is 0', { view: 0, click: 3 }],
-    ['the denominator is missing', { click: 3 }],
-    ['the numerator is missing', { view: 10 }],
-  ])('gives no ratio when %s', async (_, events) => {
+    ['sign-ups', signups, 4, 0],
+    ['the clicks of a ratio', ctr, 0.5, 0],
+  ] as const)('gives 0 when %s fall to zero, and no point for a day not reported', async (_, config, before, after) => {
+    const { creds, google } = setup();
+    google.data = stopped;
+    expect(await fetched(google, creds, config)).toEqual([
+      [la('2026-11-29'), before],
+      [la('2026-11-30'), after],
+    ]);
+  });
+
+  it('counts a day as reported when it has any event at all', async () => {
+    const { creds, google } = setup();
+    google.data = { '2026-11-29': reportDays['2026-11-29']!, '2026-11-30': { events: { other: 1 } } };
+    expect(await fetched(google, creds, signups)).toEqual([
+      [la('2026-11-29'), 4],
+      [la('2026-11-30'), 0],
+    ]);
+  });
+
+  it.each([
+    ['is 0', { view: 0, click: 3 }],
+    ['is missing', { click: 3 }],
+    ['and the numerator are missing', { other: 3 }],
+  ])('gives no ratio when the denominator %s', async (_, events) => {
     const { creds, google } = setup();
     google.data = { '2026-11-30': { events }, '2026-12-01': { events: { view: 4, click: 1 } } };
     expect(await fetched(google, creds, ctr)).toEqual([[la('2026-12-01'), 0.25]]);
   });
 
   it.each([
-    { measure: 'eventCount', eventName: 'never_sent' },
-    { ...ctr, denominatorEvent: 'never_sent' },
-    { ...ctr, numeratorEvent: 'never_sent' },
-  ] as Ga4Config[])('gives no points for an event Google does not know: %j', async (config) => {
+    ['sign-ups', signups, 4],
+    ['clicks', ctr, 0.5],
+  ] as const)('gives no point for %s missing from a thresholded report', async (_, config, value) => {
+    const { creds, google } = setup();
+    google.data = stopped;
+    google.flags = fixture('run-report-thresholded');
+    expect(await fetched(google, creds, config)).toEqual([[la('2026-11-29'), value]]);
+  });
+
+  it.each([signups, ctr])('gives 0 for an event last seen 60 days ago ($measure)', async (config) => {
+    const { creds, google } = setup();
+    google.data = {
+      [daysBefore('2026-12-02', 60)]: { events: { sign_up: 2, click: 2 } },
+      '2026-11-30': { events: { view: 10 } },
+      '2026-12-01': { events: { view: 20 } },
+    };
+    expect(await fetched(google, creds, config)).toEqual([
+      [la('2026-11-30'), 0],
+      [la('2026-12-01'), 0],
+    ]);
+    expect(lookups(google).length).toBeGreaterThan(0);
+  });
+
+  it.each([signups, ctr])('gives no points and no error when the window has no events at all ($measure)', async (config) => {
+    const { creds, google } = setup();
+    google.data = { [daysBefore('2026-12-02', 20)]: { events: { sign_up: 2, click: 2, view: 9 } } };
+    expect(await fetched(google, creds, config)).toEqual([]);
+  });
+
+  it.each([
+    ['a count', { measure: 'eventCount', eventName: 'sign_upp' }, 'sign_upp'],
+    ['a numerator', { ...ctr, numeratorEvent: 'clik' }, 'clik'],
+    ['a denominator', { ...ctr, denominatorEvent: 'veiw' }, 'veiw'],
+    // the schema refuses quotes, so only a direct call can carry them; the request must stay well formed
+    ['a count with quotes', { measure: 'eventCount', eventName: `say "hi" y'all` }, `say "hi" y'all`],
+    ['a name that differs in case', { measure: 'eventCount', eventName: 'SIGN_UP' }, 'SIGN_UP'],
+  ] as [string, Ga4Config, string][])('names an event Google has not seen: %s', async (_, config, name) => {
     const { creds, google } = setup();
     google.data = reportDays;
-    expect(await fetched(google, creds, config)).toEqual([]);
+    expect(await reasonOf(ga4().fetch(ctx(google), creds, config, window))).toContain(name);
+  });
+
+  it('names an event last seen more than 90 days ago, also when the window is empty', async () => {
+    const { creds, google } = setup();
+    const old = { [daysBefore('2026-12-02', 100)]: { events: { sign_up: 2 } } };
+    for (const data of [old, { ...old, '2026-12-01': { events: { view: 1 } } }]) {
+      google.data = data;
+      expect(await reasonOf(ga4().fetch(ctx(google), creds, signups, window))).toContain('sign_up');
+    }
+  });
+
+  it.each([dau, signups, ctr])('looks no further back when every event has rows ($measure)', async (config) => {
+    const { creds, google } = setup();
+    google.data = reportDays;
+    await fetched(google, creds, config);
+    expect(lookups(google)).toEqual([]);
   });
 
   it('gives no points for an empty report, which is still a working connection', async () => {
@@ -498,10 +594,10 @@ describe('values', () => {
     expect(await fetched(google, creds, dau)).toEqual([]);
   });
 
-  it('takes the values of a sampled or thresholded report, and invents none', async () => {
+  it('takes the values of a sampled report as they are', async () => {
     const { creds, google } = setup();
     google.data = { '2026-12-01': reportDays['2026-12-01']! };
-    google.flags = fixture('run-report-flags');
+    google.flags = fixture('run-report-sampled');
     expect(await fetched(google, creds, signups)).toEqual([[la('2026-12-01'), 5]]);
   });
 
