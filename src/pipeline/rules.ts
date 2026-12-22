@@ -1,6 +1,6 @@
 import type { Grain } from '../contracts/connector.ts';
 import type { Tx } from '../lib/db.ts';
-import { fireAlert, type Rule, resolveAlert } from './alerts.ts';
+import { closeQuietly, fireAlert, type Rule, resolveAlert } from './alerts.ts';
 
 type StoredRule = Rule & {
   kind: 'threshold' | 'stale';
@@ -10,39 +10,55 @@ type StoredRule = Rule & {
   staleMinutes: number;
   alertId: string | null; // the firing one
 };
-type Source = { lastSuccessAt: Date | null; createdAt: Date; pausedReason: string | null };
+type Source = {
+  lastSuccessAt: Date | null;
+  createdAt: Date;
+  pausedReason: string | null;
+  nextRunAt: Date | null;
+  cadence: number;
+  failures: number;
+};
 type Metric = { grain: Grain; timeZone: string; settleMinutes: number };
 
 /** `breach` null: nothing to judge on, so the alert stays as it is. */
 type Verdict = { breach: boolean; lasted: boolean; value: number | null } | null;
 
-/** Instant: the latest point, and how long the unbroken breaching run ending in it has lasted. */
-async function instant(tx: Tx, rule: StoredRule): Promise<Verdict> {
+/** Instant: the latest point, and whether the unbroken breaching run ending in it has lasted for_minutes. */
+async function instant(tx: Tx, rule: StoredRule, source: Source | undefined): Promise<Verdict> {
+  // A silence longer than a few cadences ends a run: nobody knows what the value did meanwhile.
+  const gap = (source?.cadence ?? 60) * 3;
+  // Only the stretch that can decide is read: for_minutes back from the latest point, and one gap more.
   const [row] = await tx.query<{ value: number; breach: boolean; lasted: boolean }>(
-    `WITH p AS NOT MATERIALIZED (
-       SELECT ts, value, CASE $2 WHEN '>' THEN value > $3 WHEN '<' THEN value < $3
-         WHEN '>=' THEN value >= $3 ELSE value <= $3 END AS breach
-       FROM datapoints WHERE metric_id = $1
-     ), latest AS (SELECT * FROM p ORDER BY ts DESC LIMIT 1)
+    `WITH latest AS (SELECT ts FROM datapoints WHERE metric_id = $1 ORDER BY ts DESC LIMIT 1),
+     p AS (
+       SELECT d.ts, d.value, CASE $2 WHEN '>' THEN d.value > $3 WHEN '<' THEN d.value < $3
+           WHEN '>=' THEN d.value >= $3 ELSE d.value <= $3 END AS breach,
+         lead(d.ts) OVER (ORDER BY d.ts) - d.ts AS silence
+       FROM datapoints d, latest
+       WHERE d.metric_id = $1 AND d.ts >= latest.ts - make_interval(mins => $4) - make_interval(secs => $5)
+     )
      SELECT value, breach, ts - (
-       SELECT min(ts) FROM p
-       WHERE ts > coalesce((SELECT max(ts) FROM p WHERE NOT breach), '-infinity')
+       SELECT min(ts) FROM p WHERE ts > coalesce(
+         (SELECT max(ts) FROM p WHERE NOT breach OR silence > make_interval(secs => $5)), '-infinity')
      ) >= make_interval(mins => $4) AS lasted
-     FROM latest`,
-    [rule.metricId, rule.op, rule.threshold, rule.forMinutes],
+     FROM p ORDER BY ts DESC LIMIT 1`,
+    [rule.metricId, rule.op, rule.threshold, rule.forMinutes, gap],
   );
   return row ?? null;
 }
 
-/** Day and week: the latest period that has ended, in the metric's zone, and settled. Never a partial count. */
+/**
+ * Day and week: the latest period that has ended, in the metric's zone, and settled, with a value read after that
+ * (created_at is the last read, R66). Never a partial count.
+ */
 async function period(tx: Tx, rule: StoredRule, m: Metric, now: Date): Promise<Verdict> {
   const [row] = await tx.query<{ value: number; breach: boolean }>(
     `SELECT value, CASE $2 WHEN '>' THEN value > $3 WHEN '<' THEN value < $3
        WHEN '>=' THEN value >= $3 ELSE value <= $3 END AS breach
-     FROM datapoints
-     WHERE metric_id = $1 AND ((date_trunc($4, ts, $5) AT TIME ZONE $5)
+     FROM datapoints, LATERAL (SELECT ((date_trunc($4, ts, $5) AT TIME ZONE $5)
          + CASE $4 WHEN 'week' THEN interval '7 days' ELSE interval '1 day' END) AT TIME ZONE $5
-       + make_interval(mins => $6) <= $7
+       + make_interval(mins => $6) AS settled) s
+     WHERE metric_id = $1 AND settled <= $7 AND datapoints.created_at >= settled
      ORDER BY ts DESC LIMIT 1`,
     [rule.metricId, rule.op, rule.threshold, m.grain, m.timeZone, m.settleMinutes, now],
   );
@@ -50,16 +66,20 @@ async function period(tx: Tx, rule: StoredRule, m: Metric, now: Date): Promise<V
 }
 
 function stale(rule: StoredRule, source: Source | undefined, now: Date): Verdict {
-  if (!source || source.pausedReason !== null) return null;
+  if (!source) return null;
   const since = source.lastSuccessAt ?? source.createdAt;
-  return { breach: now.getTime() - since.getTime() >= rule.staleMinutes * 60_000, lasted: true, value: null };
+  const breach = now.getTime() - since.getTime() >= rule.staleMinutes * 60_000;
+  // A source just resumed is due but not yet fetched: give it one cadence. A failing one gets no such grace.
+  const awaited = !source.failures && source.nextRunAt && now.getTime() < source.nextRunAt.getTime() + source.cadence * 1000;
+  return breach && awaited ? null : { breach, lasted: true, value: null };
 }
 
 /** Only in asOrg. Fires and resolves the metric's alerts and queues their messages, all in the caller's transaction. */
 export async function evaluateRules(tx: Tx, metricId: string, now: Date): Promise<void> {
   // The source row is the lock that makes evaluations of one metric serial.
   const [source] = await tx.query<Source>(
-    `SELECT last_success_at AS "lastSuccessAt", created_at AS "createdAt", paused_reason AS "pausedReason"
+    `SELECT last_success_at AS "lastSuccessAt", created_at AS "createdAt", paused_reason AS "pausedReason",
+       next_run_at AS "nextRunAt", cadence_seconds AS cadence, consecutive_failures AS failures
      FROM metric_sources WHERE metric_id = $1 FOR UPDATE`,
     [metricId],
   );
@@ -68,20 +88,31 @@ export async function evaluateRules(tx: Tx, metricId: string, now: Date): Promis
      FROM metrics WHERE id = $1 AND archived_at IS NULL`,
     [metricId],
   );
-  if (!metric) return;
+  if (!metric || (source && source.pausedReason !== null)) return;
   const rules = await tx.query<StoredRule>(
     `SELECT r.id, r.metric_id AS "metricId", r.person_id AS "personId", r.kind, r.op, r.threshold,
        r.for_minutes AS "forMinutes", r.stale_minutes AS "staleMinutes", a.id AS "alertId"
      FROM rules r LEFT JOIN alerts a ON a.rule_id = r.id AND a.state = 'firing'
-     WHERE r.metric_id = $1 ORDER BY r.id`,
+     WHERE r.metric_id = $1 ORDER BY r.id
+     FOR KEY SHARE OF r`, // a rule deleted meanwhile is waited for and left out
     [metricId],
   );
   for (const rule of rules) {
+    if (rule.personId) {
+      const [row] = await tx.query<{ level: number }>('SELECT app.effective_level($1, $2) AS level', [
+        rule.personId,
+        metricId,
+      ]);
+      if (row!.level < 2) {
+        if (rule.alertId) await closeQuietly(tx, rule.alertId, rule.personId, now);
+        continue;
+      }
+    }
     const verdict =
       rule.kind === 'stale'
         ? stale(rule, source, now)
         : metric.grain === 'instant'
-          ? await instant(tx, rule)
+          ? await instant(tx, rule, source)
           : await period(tx, rule, metric, now);
     if (!verdict) continue;
     if (!verdict.breach) {

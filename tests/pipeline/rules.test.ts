@@ -1,4 +1,6 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { SourceError } from '../../src/contracts/connector.ts';
 import { runFetchTick, runStaleTick } from '../../src/pipeline/fetch.ts';
 import { evaluateRules } from '../../src/pipeline/rules.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
@@ -254,8 +256,8 @@ describe('stale rules', () => {
   });
 
   it('counts from creation for a source that never succeeded', async () => {
-    const young = await setup(stale, { createdAt: at(-30) });
-    const old = await setup(stale, { createdAt: at(-61) });
+    const young = await setup(stale, { createdAt: at(-30), nextRunAt: at(-1) });
+    const old = await setup(stale, { createdAt: at(-61), nextRunAt: at(-1) });
     await tick(T0);
     expect(await young.states()).toEqual([]);
     expect(await old.states()).toEqual(['firing']);
@@ -269,7 +271,7 @@ describe('stale rules', () => {
   });
 
   it('resolves on the next success', async () => {
-    const s = await setup(stale, { lastSuccessAt: at(-90), nextRunAt: at(1) });
+    const s = await setup(stale, { lastSuccessAt: at(-90), nextRunAt: at(-1) });
     await tick(T0);
     const [alert] = await s.w.alerts(s.m.id);
     expect(alert!.state).toBe('firing');
@@ -293,8 +295,8 @@ describe('stale rules', () => {
   });
 
   it('raises one alert when two workers tick at once', async () => {
-    const a = await setup(stale, { lastSuccessAt: at(-90) });
-    const b = await setup(stale, { lastSuccessAt: at(-90) });
+    const a = await setup(stale, { lastSuccessAt: at(-90), nextRunAt: at(-1) });
+    const b = await setup(stale, { lastSuccessAt: at(-90), nextRunAt: at(-1) });
     await Promise.all([tick(T0), tick(T0)]);
     for (const s of [a, b]) {
       expect(await s.states()).toEqual(['firing']);
@@ -368,5 +370,152 @@ describe('recipients', () => {
     await s.add(T0, 600);
     expect(await s.states()).toEqual([]);
     expect(await s.keys()).toEqual([]);
+  });
+});
+
+describe('review fixes', () => {
+  // New York put its clocks back on 2026-11-01: that day ends at 05:00Z, and so does the week from 10-26.
+  // Both settle at 13:00Z on 11-02. The value was last read the evening before.
+  it.each([
+    ['day', 'returns nothing', '2026-11-01T04:00Z'],
+    ['day', 'fails', '2026-11-01T04:00Z'],
+    ['week', 'returns nothing', '2026-10-26T04:00Z'],
+    ['week', 'fails', '2026-10-26T04:00Z'],
+  ] as const)('does not judge a %s value read before it settled when the fetch %s', async (grain, how, ts) => {
+    const read = new Date('2026-11-01T23:00Z');
+    const later = new Date('2026-11-02T13:05Z');
+    const s = await setup({ op: '<', threshold: 1200 }, { grain, zone: 'America/New_York', settle: 480, nextRunAt: read });
+    await s.w.rule(s.m.id, { kind: 'stale', stale_minutes: 100_000 }); // has the stale tick look at this metric
+    const fake = fakeSource(() => [point(ts, 90)]);
+    const deps = depsFor(t, fake.fetch);
+    await runFetchTick(deps, read);
+    fake.handle = () => {
+      if (how === 'fails') throw new Error('tool is down');
+      return [];
+    };
+    await runFetchTick(deps, later);
+    await runStaleTick(deps, later);
+    expect(await s.states()).toEqual([]);
+
+    // The same value, read again now: that does count.
+    fake.handle = () => [point(ts, 90)];
+    await runFetchTick(deps, at(20, later));
+    expect(await s.states()).toEqual(['firing']);
+  });
+
+  async function personal(level: number) {
+    const s = await setup({ threshold: 10_000 });
+    const person = await s.w.person('follower');
+    await s.w.grant(s.m.id, person, level);
+    await s.w.rule(s.m.id, { person_id: person });
+    return { ...s, person };
+  }
+
+  it('opens no alert for a personal rule below level 2, and fires once access returns', async () => {
+    const s = await personal(1);
+    await s.add(T0, 600);
+    expect(await s.states()).toEqual([]);
+    expect(await s.keys()).toEqual([]);
+    await s.w.grant(s.m.id, s.person, 2);
+    await s.add(at(1), 600);
+    expect(await s.states()).toEqual(['firing']);
+    expect(await s.keys()).toHaveLength(1);
+  });
+
+  it('closes a personal alert quietly when its person drops below level 2', async () => {
+    const s = await personal(2);
+    await s.add(T0, 600);
+    await s.w.run('UPDATE grants SET level = 1 WHERE person_id = $1', [s.person]);
+    await s.add(at(1), 600);
+    expect(await s.states()).toEqual(['resolved']);
+    expect(await s.w.outbox()).toMatchObject([{ kind: 'alert_fired', status: 'skipped' }]);
+  });
+
+  it('finds earlier messages by their dedupe key, not by their payload', async () => {
+    const s = await setup();
+    await s.add(T0, 600);
+    const [first] = await s.w.alerts(s.m.id);
+    await s.w.sent(fired(first!.id, s.w.owner), T0);
+    await s.w.run(`UPDATE outbox SET payload = '{}'`);
+    await s.add(at(5), 400);
+    expect(await s.keys()).toContain(resolved(first!.id, s.w.owner));
+    await s.add(at(10), 600);
+    const second = (await s.w.alerts(s.m.id))[1]!;
+    expect((await s.w.outbox()).find((x) => x.dedupe_key === fired(second.id, s.w.owner))).toMatchObject({
+      not_before: at(30),
+    });
+  });
+
+  it('counts a message still on its way towards the cooldown', async () => {
+    const s = await setup();
+    await s.add(T0, 600);
+    await s.add(at(2), 400);
+    await s.add(at(4), 600);
+    const second = (await s.w.alerts(s.m.id))[1]!;
+    expect((await s.w.outbox()).find((x) => x.dedupe_key === fired(second.id, s.w.owner))).toMatchObject({
+      not_before: at(30),
+    });
+  });
+
+  it('does not count for_minutes across a gap in the data', async () => {
+    const s = await setup({ for_minutes: 5 });
+    await s.add(at(-24 * 60), 900);
+    await s.add(T0, 900);
+    expect(await s.states()).toEqual([]);
+    for (const minute of [1, 2, 3, 4]) await s.add(at(minute), 900);
+    expect(await s.states()).toEqual([]);
+    await s.add(at(5), 900);
+    expect(await s.states()).toEqual(['firing']);
+  });
+
+  it('gives a source that is due again one cadence before calling it stale', async () => {
+    const s = await setup({ kind: 'stale' }, { lastSuccessAt: at(-600), nextRunAt: T0, cadence: 300 });
+    await runStaleTick(depsFor(t), at(4));
+    expect(await s.states()).toEqual([]);
+    await runStaleTick(depsFor(t), at(5));
+    expect(await s.states()).toEqual(['firing']);
+  });
+
+  it('calls a failing source stale however long it now waits', async () => {
+    const s = await setup({ kind: 'stale' }, { lastSuccessAt: at(-600), nextRunAt: T0 });
+    await runFetchTick(depsFor(t, async () => Promise.reject(new SourceError('permission denied'))), T0);
+    await runStaleTick(depsFor(t), T0);
+    expect(await s.states()).toEqual(['firing']);
+  });
+
+  it('raises nothing for a source paused while it was being fetched', async () => {
+    const s = await setup();
+    await runFetchTick(
+      depsFor(t, async () => {
+        await s.w.run(`UPDATE metric_sources SET paused_reason = 'paused', next_run_at = NULL WHERE metric_id = $1`, [
+          s.m.id,
+        ]);
+        return [point(T0, 600)];
+      }),
+      T0,
+    );
+    expect(await s.w.points(s.m.id)).toHaveLength(1);
+    expect(await s.states()).toEqual([]);
+    expect(await s.keys()).toEqual([]);
+  });
+
+  it('leaves out a rule that is being deleted during the evaluation', async () => {
+    const s = await setup();
+    await s.w.store(s.m.id, point(T0, 600));
+    let commit!: () => void;
+    let deleted!: () => void;
+    const held = new Promise<void>((resolve) => (commit = resolve));
+    const gone = new Promise<void>((resolve) => (deleted = resolve));
+    const deleting = t.db.asOrg(s.w.org, async (tx) => {
+      await tx.query('DELETE FROM rules WHERE id = $1', [s.ruleId]);
+      deleted();
+      await held;
+    });
+    await gone;
+    const evaluating = evaluate(s.w, s.m.id, T0);
+    await sleep(300);
+    commit();
+    await Promise.all([deleting, evaluating]);
+    expect(await s.states()).toEqual([]);
   });
 });

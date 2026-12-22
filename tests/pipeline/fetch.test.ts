@@ -2,7 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SourceError } from '../../src/contracts/connector.ts';
 import { log } from '../../src/lib/log.ts';
-import { runFetchTick } from '../../src/pipeline/fetch.ts';
+import { fetchesDone, runFetchTick } from '../../src/pipeline/fetch.ts';
 import { createTestDb, ownerQuery, type TestDb } from '../helpers/db.ts';
 import { at, depsFor, fakeSource, point, quiet, T0, world, type World } from './world.ts';
 
@@ -354,7 +354,7 @@ describe('failures', () => {
     expect((await w.source(m.id)).last_error).toBe('Fetch failed');
   });
 
-  it('gives up on a source that never answers, before its lease ends', async () => {
+  it('gives up on a source that has not answered after 60 seconds', async () => {
     const w = await world(t);
     const m = await w.metric();
     const fake = fakeSource(() => new Promise<never>(() => {}));
@@ -362,7 +362,7 @@ describe('failures', () => {
     try {
       const tick = runFetchTick(depsFor(t, fake.fetch), T0);
       await vi.waitFor(() => expect(fake.calls).toHaveLength(1), { timeout: 5000 });
-      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
       await tick;
     } finally {
       vi.useRealTimers();
@@ -387,5 +387,68 @@ describe('rollups', () => {
       { day: '2026-12-09', avg: 2, sum: 2, last: 2, min: 2, max: 2, count: 1 },
       { day: '2026-12-10', avg: 4, sum: 8, last: 5, min: 3, max: 5, count: 2 },
     ]);
+  });
+});
+
+describe('a fetch tick started while another still runs', () => {
+  it('counts the limits across both, and fetchesDone waits for them', async () => {
+    const w = await world(t);
+    for (let i = 0; i < 6; i++) await w.metric();
+    const hang = gate();
+    const fake = fakeSource(async () => {
+      await hang.wait;
+      return [];
+    });
+    const deps = depsFor(t, fake.fetch);
+    const ticks = [runFetchTick(deps, T0)];
+    let done = false;
+    let waiting: Promise<void> | undefined;
+    try {
+      await until(() => fake.calls.length === 4);
+      ticks.push(runFetchTick(deps, T0));
+      waiting = fetchesDone().then(() => void (done = true));
+      await sleep(200);
+      expect(fake.calls).toHaveLength(4);
+      expect(done).toBe(false);
+    } finally {
+      hang.open();
+      await Promise.all([...ticks, waiting]);
+    }
+    expect(done).toBe(true);
+  });
+});
+
+describe('backing off', () => {
+  it('waits longer after each failure, counted from when the fetch ended', async () => {
+    const w = await world(t);
+    const m = await w.metric({ cadence: 60 });
+    const deps = depsFor(t, async () => {
+      await sleep(200);
+      throw new SourceError('down');
+    });
+    let now = T0;
+    for (let failure = 1; failure <= 12; failure++) {
+      await runFetchTick(deps, now);
+      const next = (await w.source(m.id)).next_run_at!;
+      const wait = next.getTime() - now.getTime() - Math.min(failure, 10) * 60_000;
+      expect(wait).toBeGreaterThanOrEqual(190); // the time the fetch took
+      expect(wait).toBeLessThan(30_000);
+      now = next;
+    }
+  });
+});
+
+describe('old points', () => {
+  it('rolls up a day past the raw limit once, and never recomputes it', async () => {
+    const w = await world(t);
+    const m = await w.metric();
+    const fake = fakeSource(() => [point('2026-01-05T10:00Z', 4)]);
+    const deps = depsFor(t, fake.fetch);
+    const rollups = () => w.run('SELECT day, sum, count FROM rollups_daily WHERE metric_id = $1', [m.id]);
+    await runFetchTick(deps, T0);
+    expect(await rollups()).toEqual([{ day: '2026-01-05', sum: 4, count: 1 }]);
+    fake.handle = () => [point('2026-01-05T11:00Z', 9)];
+    await runFetchTick(deps, at(1));
+    expect(await rollups()).toEqual([{ day: '2026-01-05', sum: 4, count: 1 }]);
   });
 });

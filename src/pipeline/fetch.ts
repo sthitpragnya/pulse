@@ -11,8 +11,8 @@ const PER_ORG = 8;
 const OVERALL = 20;
 const LEASE_MS = 5 * 60_000;
 // Shorter than the lease, so a hung source frees its slot before anyone claims it again.
-const TIMEOUT_MS = 4 * 60_000;
-const RETRY_MS = 10 * 60_000;
+const TIMEOUT_MS = 60_000;
+const RETRY_SECONDS = 10 * 60;
 const WINDOW_MS = 7 * 24 * 3_600_000;
 const FAILURES_BEFORE_NOTICE = 3;
 
@@ -32,11 +32,26 @@ function hasRoom(source: Due) {
   return running.size < OVERALL && org < PER_ORG && connection < PER_CONNECTION;
 }
 
+const ticks = new Set<Promise<void>>();
+
 /**
- * Fetches the due sources there is room for, and resolves when those are done. Call it often and without waiting
- * for the last one: the rest is picked up by the next tick.
+ * Fetches the due sources there is room for, and resolves when those are done. Start it often and without waiting
+ * for the last one (R68): the limits count across ticks, and the rest is picked up later.
  */
-export async function runFetchTick(deps: AppDeps, now: Date): Promise<void> {
+export function runFetchTick(deps: AppDeps, now: Date): Promise<void> {
+  const run = tick(deps, now);
+  ticks.add(run);
+  const done = () => void ticks.delete(run);
+  run.then(done, done);
+  return run;
+}
+
+/** For shutdown: resolves when the ticks now running have ended. Start no new one first. */
+export async function fetchesDone(): Promise<void> {
+  await Promise.allSettled(ticks);
+}
+
+async function tick(deps: AppDeps, now: Date) {
   const due = await deps.db.asPlatform((tx) =>
     tx.query<Due>(
       `SELECT id, org_id AS org, connection_id AS connection FROM metric_sources
@@ -102,6 +117,7 @@ async function fetchOne(deps: AppDeps, source: Due, now: Date) {
   if (!c) return;
   const earliest = now.getTime() - WINDOW_MS;
   const from = c.lastSuccessAt ? Math.max(c.lastSuccessAt.getTime() - c.cadence * 1000, earliest) : earliest;
+  const started = performance.now();
   try {
     const points = await withTimeout(deps.fetchSource(c.org, c.id, { from: new Date(from), to: now }));
     await deps.db.asOrg(c.org, (tx) => store(tx, c, points, now));
@@ -109,7 +125,8 @@ async function fetchOne(deps: AppDeps, source: Due, now: Date) {
     // Only a SourceError's reason is safe to keep: anything else may quote a response or a secret (R57).
     if (!(error instanceof SourceError)) log.error('fetch failed', { orgId: c.org, sourceId: c.id, error });
     const reason = error instanceof SourceError ? error.reason : 'Fetch failed';
-    await deps.db.asOrg(c.org, (tx) => fail(tx, c, reason, now));
+    const ended = new Date(now.getTime() + Math.round(performance.now() - started));
+    await deps.db.asOrg(c.org, (tx) => fail(tx, c, reason, ended, now));
   }
 }
 
@@ -130,19 +147,19 @@ async function write(tx: Tx, metricId: string, points: Point[], now: Date) {
   const times = points.map((p) => p.ts);
   // The last of two values for one timestamp wins.
   await tx.query(
-    `INSERT INTO datapoints (org_id, metric_id, ts, value)
-     SELECT DISTINCT ON (t.ts) app.current_org(), $1::uuid, t.ts, t.value
+    `INSERT INTO datapoints (org_id, metric_id, ts, value, created_at)
+     SELECT DISTINCT ON (t.ts) app.current_org(), $1::uuid, t.ts, t.value, $4::timestamptz
      FROM unnest($2::timestamptz[], $3::float8[]) WITH ORDINALITY AS t(ts, value, n)
      ORDER BY t.ts, t.n DESC
-     ON CONFLICT (metric_id, ts) DO UPDATE SET value = excluded.value`,
-    [metricId, times, points.map((p) => p.value)],
+     ON CONFLICT (metric_id, ts) DO UPDATE SET value = excluded.value, created_at = excluded.created_at`,
+    [metricId, times, points.map((p) => p.value), now],
   );
-  // The days just touched, in the metric's zone. One that retention may have started to delete keeps its rollup.
+  // The days just touched, in the metric's zone. One that retention may have started to delete keeps the rollup it has.
   await tx.query(
     `WITH touched AS (
        SELECT DISTINCT m.org_id, m.id, m.time_zone, date_trunc('day', t.ts, m.time_zone) AS start
        FROM metrics m, unnest($2::timestamptz[]) AS t(ts)
-       WHERE m.id = $1 AND date_trunc('day', t.ts, m.time_zone) >= $3::timestamptz - make_interval(days => $4)
+       WHERE m.id = $1
      )
      INSERT INTO rollups_daily (org_id, metric_id, day, avg, sum, last, min, max, count)
      SELECT t.org_id, t.id, (t.start AT TIME ZONE t.time_zone)::date, avg(d.value), sum(d.value),
@@ -151,18 +168,22 @@ async function write(tx: Tx, metricId: string, points: Point[], now: Date) {
        AND d.ts < ((t.start AT TIME ZONE t.time_zone) + interval '1 day') AT TIME ZONE t.time_zone
      GROUP BY t.org_id, t.id, t.time_zone, t.start
      ON CONFLICT (metric_id, day) DO UPDATE SET avg = excluded.avg, sum = excluded.sum, last = excluded.last,
-       min = excluded.min, max = excluded.max, count = excluded.count`,
+       min = excluded.min, max = excluded.max, count = excluded.count
+     WHERE rollups_daily.day::timestamp AT TIME ZONE (SELECT time_zone FROM metrics WHERE id = $1)
+       >= $3::timestamptz - make_interval(days => $4)`,
     [metricId, times, now, RAW_RETENTION_DAYS],
   );
 }
 
-async function fail(tx: Tx, c: Claim, reason: string, now: Date) {
+// The wait grows with each failure, so broken sources do not keep taking the slots from healthy ones.
+async function fail(tx: Tx, c: Claim, reason: string, ended: Date, now: Date) {
   if (!(await stillOurs(tx, c))) return;
   const [row] = await tx.query<{ failures: number }>(
     `UPDATE metric_sources SET lease_until = NULL, last_error = $2, consecutive_failures = consecutive_failures + 1,
-       next_run_at = CASE WHEN next_run_at IS NOT NULL THEN $3::timestamptz END
+       next_run_at = CASE WHEN next_run_at IS NOT NULL THEN
+         $3::timestamptz + make_interval(secs => greatest($4::int, least(consecutive_failures + 1, 10) * 60)) END
      WHERE id = $1 RETURNING consecutive_failures AS failures`,
-    [c.id, reason, new Date(now.getTime() + Math.min(c.cadence * 1000, RETRY_MS))],
+    [c.id, reason, ended, Math.min(c.cadence, RETRY_SECONDS)],
   );
   if (row!.failures === FAILURES_BEFORE_NOTICE) await notifyFailing(tx, c.id, c.metricId, c.lastSuccessAt, now);
 }

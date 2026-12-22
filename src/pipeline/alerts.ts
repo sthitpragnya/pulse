@@ -18,14 +18,16 @@ async function owners(tx: Tx, metricId: string): Promise<string[]> {
   return rows.map((r) => r.id);
 }
 
-/** Who a rule speaks to today: a personal rule its person while they have access, a default rule the owners. */
+const firedKey = (alertId: string, personId: string) => `alert:${alertId}:fired:${personId}`;
+
+/** Who a rule speaks to today: a personal rule its person while they have level 2, a default rule the owners. */
 async function recipients(tx: Tx, rule: Rule): Promise<string[]> {
   if (!rule.personId) return owners(tx, rule.metricId);
   const [row] = await tx.query<{ level: number }>('SELECT app.effective_level($1, $2) AS level', [
     rule.personId,
     rule.metricId,
   ]);
-  return row!.level ? [rule.personId] : [];
+  return row!.level >= 2 ? [rule.personId] : [];
 }
 
 export async function fireAlert(tx: Tx, rule: Rule, value: number | null, now: Date) {
@@ -35,31 +37,49 @@ export async function fireAlert(tx: Tx, rule: Rule, value: number | null, now: D
     [rule.id, now, value],
   );
   for (const person of await recipients(tx, rule)) {
-    // Cooldown runs from the last message that really went out, per rule and person.
+    // Cooldown runs from the last message sent or on its way, per rule and person. Found by dedupe_key: it is indexed.
     const [last] = await tx.query<{ at: Date | null }>(
-      `SELECT max(claimed_at) AS at FROM outbox
-       WHERE person_id = $1 AND kind = 'alert_fired' AND status = 'sent' AND payload->>'ruleId' = $2`,
+      `SELECT max(coalesce(o.claimed_at, o.not_before)) AS at FROM alerts a
+       JOIN outbox o ON o.dedupe_key = 'alert:' || a.id || ':fired:' || $1::text
+       WHERE a.rule_id = $2 AND o.status IN ('pending', 'sending', 'sent')`,
       [person, rule.id],
     );
     const notBefore = new Date(Math.max(now.getTime(), (last!.at?.getTime() ?? -Infinity) + COOLDOWN_MS));
     const payload = { alertId: alert!.id, ruleId: rule.id, metricId: rule.metricId };
-    await queue(tx, 'alert_fired', person, payload, `alert:${alert!.id}:fired:${person}`, notBefore);
+    await queue(tx, 'alert_fired', person, payload, firedKey(alert!.id, person), notBefore);
   }
 }
 
-export async function resolveAlert(tx: Tx, rule: Rule, alertId: string, now: Date) {
+async function close(tx: Tx, alertId: string, now: Date) {
   await tx.query(`UPDATE alerts SET state = 'resolved', resolved_at = $2 WHERE id = $1`, [alertId, now]);
+}
+
+/** For a personal rule whose person no longer qualifies: no "resolved", and nothing still waiting goes out. */
+export async function closeQuietly(tx: Tx, alertId: string, personId: string, now: Date) {
+  await close(tx, alertId, now);
+  await tx.query(`UPDATE outbox SET status = 'skipped' WHERE dedupe_key = $1 AND status = 'pending'`, [
+    firedKey(alertId, personId),
+  ]);
+}
+
+export async function resolveAlert(tx: Tx, rule: Rule, alertId: string, now: Date) {
+  await close(tx, alertId, now);
+  // Every person's possible key: equality on dedupe_key uses its index, and whoever was told is among them.
+  const keys = await tx.query<{ key: string }>(`SELECT 'alert:' || $1::text || ':fired:' || id AS key FROM persons`, [
+    alertId,
+  ]);
+  const fired = keys.map((k) => k.key);
   // A message still held back is now old news.
   await tx.query(
     `UPDATE outbox SET status = 'skipped'
-     WHERE kind = 'alert_fired' AND payload->>'alertId' = $1 AND status = 'pending' AND not_before > $2`,
-    [alertId, now],
+     WHERE dedupe_key = ANY($1::text[]) AND status = 'pending' AND not_before > $2`,
+    [fired, now],
   );
   // "Resolved" goes only to those who were, or are about to be, told it fired.
   const told = await tx.query<{ person: string }>(
     `SELECT person_id AS person FROM outbox
-     WHERE kind = 'alert_fired' AND payload->>'alertId' = $1 AND status IN ('pending', 'sending', 'sent')`,
-    [alertId],
+     WHERE dedupe_key = ANY($1::text[]) AND status IN ('pending', 'sending', 'sent')`,
+    [fired],
   );
   const allowed = new Set(await recipients(tx, rule));
   for (const { person } of told) {
