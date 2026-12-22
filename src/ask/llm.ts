@@ -55,7 +55,8 @@ function azure(ai: NonNullable<Env['ai']>, timeout: number): Llm {
     project: null,
     logLevel: 'off',
     timeout,
-    maxRetries: 1,
+    maxRetries: 0, // a retried call may be billed twice and is counted once (R65)
+    fetchOptions: { redirect: 'error' }, // the prompt goes to the configured endpoint only
   });
   return {
     async call({ system, messages, tools, forceTool }) {

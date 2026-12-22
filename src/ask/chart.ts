@@ -10,7 +10,6 @@ const W = 800;
 const H = 450;
 const LEFT = 90;
 const RIGHT = 780;
-const TOP = 70;
 const BOTTOM = 400;
 const COLORS = ['#2563eb', '#d97706', '#059669', '#dc2626', '#7c3aed', '#4b5563'];
 const MAX_POINTS = 200;
@@ -39,6 +38,20 @@ function label(value: number, unit: string): string {
   }
 }
 
+/** A value short enough for an axis: large ones as "IDR 1.25B". */
+export function shortValue(value: number, unit: string): string {
+  const size = Math.abs(value);
+  if (size < 1e5) return label(value, unit);
+  const options: Intl.NumberFormatOptions = {
+    notation: size < 1e18 ? 'compact' : 'scientific',
+    maximumSignificantDigits: 6, // enough to tell close ticks apart
+  };
+  const suffix = { ms: ' ms', seconds: ' s', days: ' days' }[unit] ?? '';
+  if (unit === 'percent') options.style = 'percent';
+  if (/^currency:[A-Z]{3}$/.test(unit)) Object.assign(options, { style: 'currency', currency: unit.slice(9) });
+  return new Intl.NumberFormat('en-US', options).format(value) + suffix;
+}
+
 const text = (x: number, y: number, body: string, anchor = 'start', size = 12) =>
   `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" font-size="${size}" text-anchor="${anchor}" fill="#111827">${body}</text>`;
 
@@ -46,20 +59,26 @@ export function renderChartSvg(spec: ChartSpec): string {
   const series = spec.series
     .slice(0, COLORS.length)
     .map((s) => ({ label: s.label, points: thin(s.points.filter((p) => Number.isFinite(p.y))) }));
-  let xs = [...new Set(series.flatMap((s) => s.points.map((p) => p.x)))];
+  // Histogram buckets are placed by position: close edges can format to the same label.
+  const key = (p: { x: string }, i: number): string | number => (spec.kind === 'histogram' ? i : p.x);
+  const labels = new Map(series.flatMap((s) => s.points.map((p, i) => [key(p, i), p.x] as const)));
+  const keys = [...labels.keys()];
   // Dates from the tools sort as text; series with gaps would otherwise come out of order.
-  if (spec.kind === 'line' && xs.every((x) => /^\d{4}-/.test(x))) xs.sort();
-  const at = new Map(xs.map((x, i) => [x, i]));
+  if (spec.kind === 'line' && keys.every((k) => /^\d{4}-/.test(String(k)))) keys.sort();
+  // The earlier period comes first, whichever series has it.
+  if (spec.kind === 'bar') keys.sort((a, b) => Number(String(b).startsWith('previous ')) - Number(String(a).startsWith('previous ')));
+  const at = new Map(keys.map((k, i) => [k, i]));
   const ys = series.flatMap((s) => s.points.map((p) => p.y));
+  const top = Math.max(70, 50 + 16 * series.length); // below the legend
 
   const out = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${FONT}">`,
     `<rect width="${W}" height="${H}" fill="#ffffff"/>`,
-    text(20, 28, esc(spec.title, 70), 'start', 18),
+    text(20, 26, esc(spec.title, 90), 'start', 16),
   ];
   series.forEach((s, i) => {
-    const x = 20 + i * 128;
-    out.push(`<rect x="${x}" y="40" width="10" height="10" fill="${COLORS[i]}"/>`, text(x + 14, 50, esc(s.label, 18)));
+    const y = 38 + i * 16; // one row each, so long names stay apart
+    out.push(`<rect x="20" y="${y}" width="10" height="10" fill="${COLORS[i]}"/>`, text(34, y + 9, esc(s.label, 90)));
   });
 
   if (!ys.length) out.push(text(W / 2, H / 2, 'No data', 'middle', 16));
@@ -70,15 +89,15 @@ export function renderChartSvg(spec: ChartSpec): string {
     let hi = ys.reduce((m, y) => Math.max(m, y / scale), -Infinity);
     if (spec.kind !== 'line') [lo, hi] = [Math.min(lo, 0), Math.max(hi, 0)];
     if (hi === lo) [lo, hi] = [lo - 0.5, hi + 0.5];
-    const py = (v: number) => BOTTOM - ((v / scale - lo) / (hi - lo)) * (BOTTOM - TOP);
-    const slot = (RIGHT - LEFT) / xs.length;
-    const px = (x: string) => LEFT + slot * (at.get(x)! + 0.5);
+    const py = (v: number) => BOTTOM - ((v / scale - lo) / (hi - lo)) * (BOTTOM - top);
+    const slot = (RIGHT - LEFT) / keys.length;
+    const px = (k: string | number) => LEFT + slot * (at.get(k)! + 0.5);
 
     for (let i = 0; i <= 4; i++) {
       const v = (lo + ((hi - lo) * i) / 4) * scale;
-      const y = BOTTOM - ((BOTTOM - TOP) * i) / 4;
+      const y = BOTTOM - ((BOTTOM - top) * i) / 4;
       out.push(`<line x1="${LEFT}" y1="${y}" x2="${RIGHT}" y2="${y}" stroke="#e5e7eb"/>`);
-      out.push(text(LEFT - 8, y + 4, esc(label(v, spec.kind === 'histogram' ? 'count' : spec.unit), 14), 'end'));
+      out.push(text(LEFT - 8, y + 4, esc(shortValue(v, spec.kind === 'histogram' ? 'count' : spec.unit), 40), 'end'));
     }
     series.forEach((s, i) => {
       const color = COLORS[i]!;
@@ -93,20 +112,23 @@ export function renderChartSvg(spec: ChartSpec): string {
         }
       } else {
         const width = (slot * 0.8) / series.length;
-        for (const p of s.points) {
-          const x = px(p.x) - slot * 0.4 + width * i;
-          const [top, bottom] = [Math.min(py(p.y), py(0)), Math.max(py(p.y), py(0))];
+        s.points.forEach((p, j) => {
+          const x = px(key(p, j)) - slot * 0.4 + width * i;
+          const [from, to] = [Math.min(py(p.y), py(0)), Math.max(py(p.y), py(0))];
           out.push(
-            `<rect x="${x.toFixed(1)}" y="${top.toFixed(1)}" width="${width.toFixed(1)}" height="${(bottom - top).toFixed(1)}" fill="${color}"/>`,
+            `<rect x="${x.toFixed(1)}" y="${from.toFixed(1)}" width="${width.toFixed(1)}" height="${(to - from).toFixed(1)}" fill="${color}"/>`,
           );
-        }
+        });
       }
     });
-    const shown = spec.kind !== 'line' && xs.length <= 6 ? xs : [...new Set([xs[0]!, xs.at(-1)!])];
-    for (const x of shown) {
-      const only = shown.length === 2 && spec.kind === 'line';
-      const anchor = only ? (x === xs[0] ? 'start' : 'end') : 'middle';
-      out.push(text(only ? (x === xs[0] ? LEFT : RIGHT) : px(x), BOTTOM + 20, esc(x, 20), anchor));
+    const all = spec.kind === 'bar' ? keys.length <= 6 : spec.kind === 'histogram' && keys.length <= 3;
+    const shown = all ? keys : [...new Set([keys[0]!, keys.at(-1)!])];
+    for (const k of shown) {
+      // Two end labels sit against the edges, so they cannot run off the picture.
+      const edge = !all && shown.length === 2;
+      const first = k === keys[0];
+      const x = edge ? (first ? LEFT : RIGHT) : px(k);
+      out.push(text(x, BOTTOM + 20, esc(labels.get(k)!, 40), edge ? (first ? 'start' : 'end') : 'middle'));
     }
   }
   out.push('</svg>');

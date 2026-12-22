@@ -93,6 +93,44 @@ describe.each(KINDS)('%s chart', (kind) => {
   });
 });
 
+const rects = (svg: string) => [...svg.matchAll(/<rect x="([\d.]+)" y="[\d.]+" width="[\d.]+" height/g)];
+const texts = (svg: string) => [...svg.matchAll(/>([^<]*)<\/text>/g)].map((m) => m[1]!);
+
+describe('readability', () => {
+  it('shortens large axis values instead of cutting them', () => {
+    const svg = renderChartSvg(spec('line', [{ label: 'a', points: points(1.25e9, 2.5e9) }], 'Revenue', 'currency:IDR'));
+    const ticks = texts(svg).filter((t) => t.startsWith('IDR'));
+    expect(ticks).toHaveLength(5);
+    expect(new Set(ticks).size).toBe(5);
+    for (const tick of ticks) expect(tick).toMatch(/^IDR\D[\d.]+B$/);
+  });
+
+  it('keeps histogram buckets with the same label apart', () => {
+    const same = [3, 5, 2, 4].map((y, i) => ({ x: i < 2 ? '100 ms' : `10${i} ms`, y }));
+    const svg = renderChartSvg(spec('histogram', [{ label: 'a', points: same }]));
+    const bars = rects(svg).slice(-4).map((m) => m[1]);
+    expect(new Set(bars).size).toBe(4);
+    expect(texts(svg)).toContain('103 ms');
+  });
+
+  it('keeps long names apart in the legend', () => {
+    const names = ['Checkout latency for Europe', 'Checkout latency for Asia'];
+    const svg = renderChartSvg(spec('line', names.map((label) => ({ label, points: points(1, 2) }))));
+    for (const name of names) expect(texts(svg)).toContain(name);
+  });
+
+  it('puts the previous period first even when the first series lacks it', () => {
+    const now = { x: 'last 7d', y: 2 };
+    const svg = renderChartSvg(
+      spec('bar', [
+        { label: 'a', points: [now] },
+        { label: 'b', points: [{ x: 'previous last 7d', y: 1 }, now] },
+      ]),
+    );
+    expect(texts(svg).slice(-2)).toEqual(['previous last 7d', 'last 7d']);
+  });
+});
+
 describe('fonts', () => {
   it('bundles a font and its licence', () => {
     const files = readdirSync(new URL('../../src/ask/fonts/', import.meta.url));

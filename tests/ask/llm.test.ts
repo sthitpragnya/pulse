@@ -5,7 +5,7 @@ import { createLlm } from '../../src/ask/llm.ts';
 
 const KEY = 'test-key-not-real';
 let seen: { url: string; headers: IncomingHttpHeaders; body: Record<string, unknown> }[] = [];
-let answer: { status: number; body: unknown } | 'silence';
+let answer: { status: number; body: unknown; location?: string } | 'silence';
 
 const server = createServer((req, res) => {
   let body = '';
@@ -13,7 +13,10 @@ const server = createServer((req, res) => {
   req.on('end', () => {
     seen.push({ url: req.url!, headers: req.headers, body: JSON.parse(body) });
     if (answer === 'silence') return;
-    res.writeHead(answer.status, { 'content-type': 'application/json', 'x-should-retry': 'false' });
+    res.writeHead(answer.status, {
+      'content-type': 'application/json',
+      ...(answer.location && { location: answer.location }),
+    });
     res.end(JSON.stringify(answer.body));
   });
 });
@@ -90,6 +93,22 @@ describe('createLlm', () => {
 
   it('gives up after its timeout', async () => {
     answer = 'silence';
+    seen = [];
     await expect(createLlm(ai(), { timeoutMs: 200 })!.call(request)).rejects.toThrow(/failed/);
+    expect(seen).toHaveLength(1); // no retry (R65)
+  });
+
+  it('does not retry a server error', async () => {
+    answer = { status: 500, body: {} };
+    seen = [];
+    await expect(createLlm(ai())!.call(request)).rejects.toThrow(/failed/);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('does not follow a redirect', async () => {
+    answer = { status: 307, body: {}, location: `${endpoint}elsewhere` };
+    seen = [];
+    await expect(createLlm(ai())!.call(request)).rejects.toThrow(/failed/);
+    expect(seen.map((r) => r.url)).toEqual(['/openai/v1/chat/completions']);
   });
 });

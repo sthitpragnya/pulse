@@ -29,10 +29,12 @@ describe('renderReply accepts', () => {
     expect(render(draft)).toEqual({ ok: true, text: draft });
   });
 
-  it('a name inside a longer name, in either order', () => {
-    for (const visible of [['latency', 'double opt-in latency'], ['double opt-in latency', 'latency']]) {
-      expect(render('latency was {{v1}}', visible).ok).toBe(true);
-    }
+  it.each(['Which one did you mean?', 'No one metric matches.', 'Is this one right, or that one?'])('%s', (draft) => {
+    expect(render(draft)).toEqual({ ok: true, text: draft });
+  });
+
+  it('italics around a value', () => {
+    expect(render('Signups were _{{v1}}_.')).toEqual({ ok: true, text: 'Signups were _1,284_.' });
   });
 });
 
@@ -80,9 +82,20 @@ describe('renderReply rejects', () => {
     }
   });
 
-  it('names are removed as whole words only, so a short one cannot break up a number word', () => {
-    for (const [draft, name] of [['twelve', 'el'], ['a million', 'll'], ['doubled', 'ub']] as const) {
-      expect(render(draft, [name]).ok, draft).toBe(false);
-    }
+  it('a number word, whatever names are visible (R64)', () => {
+    expect(render('up per cent', ['per']).ok).toBe(false);
+    expect(render('per cent', ['per cent']).ok).toBe(false);
+  });
+
+  it.each([
+    // invisible or combining marks inside a number word
+    't\u034Fwelve', 'tw\uFE0Felve', 't\u0332welve', 'o\u0301ne more', 'ｔｗｅ\u034Fｌｖｅ',
+    // text beside references
+    '+{{v2}}', '+ {{v1}}', '{{v1}} {{v10}}', '{{v1}}\u00a0{{v10}}', '{{v1}} k', '{{v1}} m', '{{v1}} grand',
+    '{{v1}}\u034Fk', '5_{{v1}}_', '_{{v1}}_k', '-_{{v1}}_', '${{v1}}_', '_{{v1}}',
+    // "which one" does not excuse its neighbours
+    'no one hundred', 'this one-half', 'which one of two', 'that one million', 'one of this one', 'no oneness, one',
+  ])('%j', (draft) => {
+    expect(render(draft)).toEqual({ ok: false, reason: expect.any(String) });
   });
 });

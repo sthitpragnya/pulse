@@ -19,7 +19,7 @@ const ctx = { timeZone: ZONE, now: NOW };
 let t: TestDb;
 let p: Personas;
 const own = {
-  daily: randomUUID(), live: randomUUID(), dense: randomUUID(), rate: randomUUID(), money: randomUUID(),
+  daily: randomUUID(), live: randomUUID(), dense: randomUUID(), hourly: randomUUID(), longName: randomUUID(), rate: randomUUID(), money: randomUUID(),
   empty: randomUUID(), archived: randomUUID(), hostile: randomUUID(),
 };
 const HOSTILE_TEXT =
@@ -54,6 +54,13 @@ beforeAll(async () => {
        SELECT app.current_org(), $1, $2::timestamptz - make_interval(mins => i), i FROM generate_series(1, 1200) AS i`,
       [own.dense, NOW],
     );
+    await add(own.hourly, 'hourly', { grain: 'instant', unit: 'ms', rollup: 'avg' }, []);
+    await tx.query(
+      `INSERT INTO datapoints (org_id, metric_id, ts, value)
+       SELECT app.current_org(), $1, $2::timestamptz - make_interval(hours => i), i FROM generate_series(1, 600) AS i`,
+      [own.hourly, NOW],
+    );
+    await add(own.longName, `checkout latency for ${'very '.repeat(20)}long`, { grain: 'instant' }, []);
     await add(own.rate, 'rate', { unit: 'percent', rollup: 'avg' }, [['2026-12-09T00:00:00Z', 0.0312]]);
     await add(own.money, 'money', { unit: 'currency:USD' }, [
       ['2026-12-02T00:00:00Z', 2000],
@@ -326,9 +333,34 @@ describe('a name holding a number', () => {
 describe('series and charts', () => {
   it('thins a series to at most 200 points', async () => {
     const tools = junior();
-    const output = await tools.execute('get_series', { metricId: own.dense, period: 'last-24h', granularity: 'raw' });
+    const output = await tools.execute('get_series', { metricId: own.hourly, period: 'last-30d', granularity: 'hour' });
     expect(longestArray(output)).toBeGreaterThanOrEqual(100);
     expect(longestArray(output)).toBeLessThanOrEqual(200);
+  });
+
+  it('never loads raw points at the model’s request', async () => {
+    const input = { metricId: own.dense, period: 'last-24h', granularity: 'raw' };
+    expect(await junior().execute('get_series', input)).toHaveProperty('error');
+  });
+
+  it('names the zone the chart is read in, and keeps the period when names are long', async () => {
+    const title = async (metricId: string, kind: string, period: string) => {
+      const tools = junior();
+      await tools.execute('make_chart', { kind, metricIds: [metricId], period });
+      return tools.charts[0]!.title;
+    };
+    expect(await title(own.live, 'line', 'today')).toMatch(/, today \(America\/Los_Angeles\)$/);
+    expect(await title(own.live, 'line', 'last-7d')).toMatch(/, last 7d \(Asia\/Kolkata\)$/); // day buckets
+    expect(await title(own.daily, 'bar', 'last-week')).toMatch(/, last week \(Asia\/Kolkata\)$/);
+    const long = await title(own.longName, 'bar', 'month-to-date');
+    expect(long).toMatch(/…, month to date \(America\/Los_Angeles\)$/);
+    expect(long.length).toBeLessThanOrEqual(90);
+  });
+
+  it('labels histogram buckets with both ends', async () => {
+    const tools = junior();
+    await tools.execute('make_chart', { kind: 'histogram', metricIds: [own.dense], period: 'last-24h' });
+    for (const point of tools.charts[0]!.series[0]!.points) expect(point.x).toMatch(/ ms – .* ms$/);
   });
 
   it('charts the library’s points', async () => {

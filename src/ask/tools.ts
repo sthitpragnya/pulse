@@ -8,19 +8,20 @@ import { log } from '../lib/log.ts';
 import { formatValue } from '../metrics/format.ts';
 import { comparisonPeriod, type PeriodName, periodTimeZone, resolvePeriod } from '../metrics/periods.ts';
 import { compare, findMetrics, getMetric, getSeries, type MetricSummary, stats } from '../metrics/query.ts';
-import { thin } from './chart.ts';
+import { shortValue, thin } from './chart.ts';
 import { PERIODS } from './exact.ts';
 import { type Ref, speaksNumbers } from './guard.ts';
 import type { ToolDef } from './llm.ts';
 
 const MAX_FOUND = 20;
 const MAX_CHARTED = 5;
+const MAX_TITLE = 90;
 const NOT_FOUND = { error: 'metric not found' };
 
 const period = z.enum(PERIODS);
 const inputs = {
   find_metrics: z.strictObject({ text: z.string().min(1).max(500) }),
-  get_series: z.strictObject({ metricId: pathId, period, granularity: z.enum(['raw', 'hour', 'day']).optional() }),
+  get_series: z.strictObject({ metricId: pathId, period, granularity: z.enum(['hour', 'day']).optional() }),
   compare: z.strictObject({ metricId: pathId, period, comparison: z.enum(['previous', 'same-day-last-month']) }),
   stats: z.strictObject({ metricId: pathId, period }),
   make_chart: z.strictObject({
@@ -86,13 +87,17 @@ export function createTools(
   }
 
   /** The thinned points of a series, each with its time as a sortable reading. */
-  async function series(tx: Tx, metric: MetricSummary, name: PeriodName, granularity?: 'raw' | 'hour' | 'day') {
+  async function series(tx: Tx, metric: MetricSummary, name: PeriodName, granularity?: 'hour' | 'day') {
     const { zone, current } = resolve(metric, name);
     const short = name === 'last-24h' || name === 'today' || name === 'yesterday';
     const by = granularity ?? (metric.grain === 'instant' && short ? 'hour' : 'day');
     const points = thin((await getSeries(tx, metric.id, current, by)) ?? []);
     const at = (ts: Date) => stamp(ts, by === 'day' ? metric.timeZone : zone, by === 'day');
-    return { label: current.label, points: points.map((p) => ({ x: at(new Date(p.ts)), y: p.value })) };
+    return {
+      label: current.label,
+      zone: by === 'day' ? metric.timeZone : zone, // the one the times are read in
+      points: points.map((p) => ({ x: at(new Date(p.ts)), y: p.value })),
+    };
   }
 
   const handlers: { [N in Name]: (tx: Tx, input: z.infer<(typeof inputs)[N]>) => Promise<unknown> } = {
@@ -160,11 +165,16 @@ export function createTools(
       if (kind === 'histogram' && metrics.length > 1) return { error: 'a histogram takes one metric' };
 
       const drawn: ChartSpec['series'] = [];
+      const zones = new Set<string>();
       for (const metric of metrics) {
         const { zone, current } = resolve(metric, name);
+        if (kind !== 'line') zones.add(zone);
         let points: { x: string; y: number }[] = [];
-        if (kind === 'line') points = (await series(tx, metric, name)).points;
-        else if (kind === 'bar') {
+        if (kind === 'line') {
+          const line = await series(tx, metric, name);
+          points = line.points;
+          zones.add(line.zone);
+        } else if (kind === 'bar') {
           const earlier = comparisonPeriod(current, name, 'previous', zone);
           const result = await compare(tx, metric.id, current, earlier);
           points = [
@@ -173,11 +183,16 @@ export function createTools(
           ].filter((p): p is { x: string; y: number } => typeof p.y === 'number');
         } else {
           const s = await stats(tx, metric.id, current);
-          points = (s?.buckets ?? []).map((b) => ({ x: formatValue(b.from, unit), y: b.count }));
+          points = (s?.buckets ?? []).map((b) => ({ x: `${shortValue(b.from, unit)} – ${shortValue(b.to, unit)}`, y: b.count }));
         }
         drawn.push({ label: metric.name, points });
       }
-      const title = `${metrics.map((m) => m.name).join(', ')}, ${name.replaceAll('-', ' ')}`;
+      // The names are cut, never the period and zone after them.
+      const zone = zones.size === 1 ? [...zones][0]! : 'several time zones';
+      const suffix = `, ${name.replaceAll('-', ' ')} (${zone})`;
+      const joined = metrics.map((m) => m.name).join(', ');
+      const room = MAX_TITLE - suffix.length;
+      const title = (joined.length > room ? `${joined.slice(0, room - 1)}…` : joined) + suffix;
       charts.push({ kind, title, unit: kind === 'histogram' ? 'count' : unit, series: drawn });
       return { drawn: kind, metrics: metrics.map(named), hasData: drawn.some((s) => s.points.length > 0) };
     },

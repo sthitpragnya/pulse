@@ -11,9 +11,18 @@ const OTHER =
   'percent|percentage|per cent';
 const NUMERIC = new RegExp(`[\\p{N}%‰‱]|(?<!\\p{L})(?:(?:${UNITS})(?:s|th|ths|fold)?|${OTHER})(?!\\p{L})`, 'iu');
 
-/** True for a name that holds a number in any form: it is never let through as plain text, only as a reference. */
-// Both forms: normalising finds full-width words, but turns a numeral such as "Ⅻ" into letters.
-export const speaksNumbers = (text: string) => NUMERIC.test(text) || NUMERIC.test(text.normalize('NFKC'));
+/** Accents, underlines and invisible joiners would otherwise split a number word. */
+const HIDDEN = /[\p{M}\p{Default_Ignorable_Code_Point}]/gu;
+
+/** True for text that holds a number in any form. Such a metric name reaches a reply only as a reference (R64). */
+// Both forms: decomposing finds full-width and accented words, but turns a numeral such as "Ⅻ" into letters.
+export const speaksNumbers = (text: string) =>
+  [text, text.normalize('NFKD')].some((form) => NUMERIC.test(form.replace(HIDDEN, '')));
+
+/** Phrases where "one" counts nothing. A hyphen after it ("this one-half") is not one of them. */
+const NOT_A_COUNT = /(?<![\p{L}\p{N}])(?:which|no|this|that)[ \t]+one(?![\p{L}\p{N}\p{Pd}])/giu;
+/** Slack italics around a single value. */
+const ITALIC_REF = /(?<![\p{L}\p{N}_])_(\{\{v[0-9]{1,6}\}\})_(?![\p{L}\p{N}_])/gu;
 
 const MAX_DRAFT = 4000;
 const REF = /\{\{(v[0-9]{1,6})\}\}/g;
@@ -23,29 +32,28 @@ const TOUCHING = [
   /[\p{L}\p{N}_\p{Sc}]\{\{|\}\}[\p{L}\p{N}_\p{Sc}]/u, // 5{{v1}}, {{v1}}k, ${{v1}}
   /\}\}[.,](?:\p{N}|\{\{)|\p{N}[.,]\{\{/u,
   /(?:^|[\s(])[\p{Pd}−]\{\{/u, // a minus sign
+  /\+\s*\{\{/, // the value carries its own sign
+  /\}\}[^\S\n]+\{\{/, // "1 284"
+  /\}\}\s+(?:k|m|grand)(?!\p{L})/iu,
 ];
 
 export function renderReply(
   draft: string,
   refs: Ref[],
-  names: string[],
+  _names: string[], // no name is exempt (R64)
 ): { ok: true; text: string } | { ok: false; reason: string } {
   const no = (reason: string) => ({ ok: false as const, reason });
   if (draft.length > MAX_DRAFT) return no('too long');
   if (/\p{Cf}/u.test(draft)) return no('invisible characters');
-  if (TOUCHING.some((pattern) => pattern.test(draft))) return no('text joined to a reference');
+  const seen = draft.replace(HIDDEN, '').replace(ITALIC_REF, '$1');
+  if (TOUCHING.some((pattern) => pattern.test(seen))) return no('text joined to a reference');
 
   const values = new Map(refs.map((r) => [r.id, r.display]));
   if ([...draft.matchAll(REF)].some((m) => !values.has(m[1]!))) return no('unknown reference');
-  let rest = draft.replace(REF, ' ');
+  const rest = draft.replace(REF, ' ');
   if (/[{}]/.test(rest)) return no('broken reference');
 
-  // Longest first, so a name inside a longer one does not break it up.
-  for (const name of names.filter((n) => n && !speaksNumbers(n)).sort((a, b) => b.length - a.length)) {
-    const literal = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    rest = rest.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])`, 'gu'), ' ');
-  }
-  if (speaksNumbers(rest)) return no('a number not taken from a reference');
+  if (speaksNumbers(rest.replace(NOT_A_COUNT, ' '))) return no('a number not taken from a reference');
   // One pass, so a value that looks like a reference is not expanded again.
   return { ok: true, text: draft.replace(REF, (_, id: string) => values.get(id)!) };
 }

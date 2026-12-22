@@ -15,6 +15,14 @@ describe('parseExact', () => {
     });
   });
 
+  it('reads the command words in any case', () => {
+    expect(parseExact('Signups Last-Week VS Previous')).toEqual({
+      metricText: 'Signups',
+      period: 'last-week',
+      comparison: 'previous',
+    });
+  });
+
   it.each([
     'last-24h', 'today', 'yesterday', 'last-7d', 'last-30d', 'this-week', 'last-week', 'month-to-date', 'last-month',
   ])('knows %s', (period) => {
