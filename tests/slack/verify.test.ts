@@ -117,8 +117,10 @@ describe('events', () => {
     f.newToken(team);
     f.expectSuccess(await f.install(t, o, team));
     // Slack redelivers with the same event id; so does somebody replaying a captured request.
+    f.slack.calls.length = 0;
     expect((await f.post(t, '/slack/events', body)).status).toBe(200);
     await new Promise((r) => setTimeout(r, 500));
+    expect(f.slack.of('auth.test')).toEqual([]); // not even looked into
     expect((await f.workspaces(t, o))[0]!.removed_at).toBeNull();
   });
 

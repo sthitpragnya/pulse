@@ -5,6 +5,7 @@ import { audit, requireAdmin } from '../contracts/access.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { Tx } from '../lib/db.ts';
 import { decryptJson, encryptJson } from '../lib/crypto.ts';
+import { log } from '../lib/log.ts';
 
 export const SCOPES = [
   'chat:write', 'im:write', 'im:history', 'app_mentions:read', 'commands', 'users:read', 'users:read.email', 'files:write',
@@ -84,7 +85,10 @@ export async function revokeIfDead(deps: AppDeps, w: Workspace, reason: string):
   try {
     await attempt(botClient(w).auth.test());
   } catch (error) {
-    if (isRevoked(error)) await revoke(deps, w, reason);
+    // invalid_auth counts only here: this very token was just tested, after Slack said the app was removed.
+    const { code } = error as SlackError;
+    if (isRevoked(error) || code === 'invalid_auth') await revoke(deps, w, reason);
+    else log.error('slack uninstall check failed', { code });
   }
 }
 

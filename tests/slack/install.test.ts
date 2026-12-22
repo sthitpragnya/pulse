@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolvePerson } from '../../src/slack/identity.ts';
 import { liveWorkspace, revoke } from '../../src/slack/install.ts';
+import { log } from '../../src/lib/log.ts';
 import { createMessenger } from '../../src/slack/messenger.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
 import { testApp } from '../helpers/app.ts';
@@ -346,8 +347,20 @@ describe('an uninstall event is confirmed with Slack', () => {
     const o = await f.newOrg(t);
     const team = await f.installed(t, o);
     f.slack.failing.set('auth.test', failure);
+    const logged = vi.spyOn(log, 'error').mockImplementation(() => {});
     await deliverLate(team);
     expect((await f.workspaces(t, o))[0]!.removed_at).toBeNull();
+    expect(logged).toHaveBeenCalledWith('slack uninstall check failed', { code: expect.any(String) });
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('xoxb');
+    logged.mockRestore();
+  });
+
+  it('removes the install when Slack no longer knows the token', async () => {
+    const o = await f.newOrg(t);
+    const team = await f.installed(t, o);
+    f.slack.revoked.set(f.tokenOf(team), 'invalid_auth');
+    await f.post(t, '/slack/events', f.uninstallEvent(team));
+    await vi.waitFor(async () => expect((await f.workspaces(t, o))[0]!.removed_at).not.toBeNull());
   });
 
   it('answers Slack before asking', async () => {
