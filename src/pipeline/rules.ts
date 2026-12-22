@@ -32,7 +32,7 @@ async function instant(tx: Tx, rule: StoredRule, source: Source | undefined): Pr
     `WITH recent AS (SELECT ts FROM datapoints WHERE metric_id = $1 ORDER BY ts DESC LIMIT 11),
      latest AS (
        SELECT max(ts) AS ts, 3 * greatest(make_interval(secs => $5), CASE WHEN count(spacing) > 1
-           THEN percentile_disc(0.5) WITHIN GROUP (ORDER BY spacing) END) AS gap
+           THEN percentile_disc(0.25) WITHIN GROUP (ORDER BY spacing) END) AS gap
        FROM (SELECT ts, ts - lag(ts) OVER (ORDER BY ts) AS spacing FROM recent) r
      ), p AS (
        SELECT d.ts, d.value, CASE $2 WHEN '>' THEN d.value > $3 WHEN '<' THEN d.value < $3

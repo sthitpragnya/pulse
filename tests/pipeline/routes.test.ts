@@ -297,6 +297,26 @@ describe('following and rules', () => {
     expect((await s.alert('POST /api/metrics/:id/rules', s.id, stale)).status).toBe(200);
   });
 
+  it('waits for a grain change that is under way before accepting forMinutes', async () => {
+    const s = await setup({ grain: 'instant' });
+    let commit!: () => void;
+    let changed!: () => void;
+    const held = new Promise<void>((resolve) => (commit = resolve));
+    const under = new Promise<void>((resolve) => (changed = resolve));
+    const changing = t.db.asOrg(s.w.org, async (tx) => {
+      await tx.query(`UPDATE metrics SET grain = 'day' WHERE id = $1`, [s.m.id]);
+      changed();
+      await held;
+    });
+    await under;
+    const post = s.owner('POST /api/metrics/:id/rules', s.id, { ...rule, forMinutes: 5, personal: false });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    commit();
+    await changing;
+    expect((await post).status).toBe(400);
+    expect(await s.rulesInDb()).toEqual([]);
+  });
+
   it('accepts forMinutes on an instant metric, and refuses a broken body', async () => {
     const s = await setup({ grain: 'instant' });
     const ok = await s.owner('POST /api/metrics/:id/rules', s.id, { ...rule, forMinutes: 5, personal: false });

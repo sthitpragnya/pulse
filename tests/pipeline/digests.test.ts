@@ -166,6 +166,31 @@ describe('what a digest says', () => {
     for (const row of await rows(w)) expect(JSON.stringify(row.payload)).not.toMatch(/Signups|Logins|1300|1,300/);
   });
 
+  it('uses the last finished week for a week metric', async () => {
+    const w = await world(t);
+    const m = await metric(w, 'Signups', { owners: [w.owner], grain: 'week' });
+    // Mondays. The week of 12-07 is still running on the 10th.
+    await w.store(
+      m.id,
+      point('2026-11-23T00:00Z', 1000),
+      point('2026-11-30T00:00Z', 1500),
+      point('2026-12-07T00:00Z', 77),
+    );
+    const { all, line } = await send(w);
+    expect(line('Signups')).toContain('1,500 (+50% vs previous week)');
+    expect(line('Signups')).not.toContain('early figure');
+    expect(all).not.toMatch(/\b77\b/);
+  });
+
+  it('marks a day last read before it had settled as an early figure', async () => {
+    const w = await world(t);
+    const m = await metric(w, 'Signups', { owners: [w.owner] });
+    await w.store(m.id, point('2026-12-09T00:00Z', 90));
+    await w.run(`UPDATE datapoints SET created_at = '2026-12-09T23:00Z' WHERE metric_id = $1`, [m.id]);
+    const { line } = await send(w);
+    expect(line('Signups')).toContain('early figure');
+  });
+
   it('marks a day that has not settled as an early figure', async () => {
     const w = await world(t);
     const m = await metric(w, 'Signups', { owners: [w.owner], settle: 12 * 60 });

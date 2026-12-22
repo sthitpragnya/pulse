@@ -1,11 +1,14 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { metricLink } from '../../src/contracts/paths.ts';
 import { deliverDue } from '../../src/pipeline/deliver.ts';
 import { queueDigests } from '../../src/pipeline/digests.ts';
 import { render } from '../../src/pipeline/render.ts';
 import { runFetchTick } from '../../src/pipeline/fetch.ts';
 import { SourceError } from '../../src/contracts/connector.ts';
+import { randomUUID } from 'node:crypto';
+import { testApp } from '../helpers/app.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
+import { createAccount } from '../helpers/seed.ts';
 import { alerting, drop, env, fakeMessenger, revoke, rows, sendDeps, spyDb, type Query } from './delivery.ts';
 import { at, depsFor, quiet, T0, world, type World } from './world.ts';
 
@@ -283,5 +286,54 @@ describe('a failing source', () => {
     expect(f.calls).toEqual([]);
     expect((await only(w, 'source_failing')).status).toBe('skipped');
     expect(log.filter((q) => /last_error/.test(q.sql))).toEqual([]);
+  });
+});
+
+describe('a send that hangs', () => {
+  it('does not hold up the others, and is retried after its timeout', async () => {
+    const all = [await fired(), await fired(), await fired()];
+    const f = fake();
+    const ok = f.fake.handle;
+    const stuck = all[0]!.w.owner;
+    f.fake.handle = (person) => (person === stuck ? new Promise<never>(() => {}) : ok(person));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const run = f.run(T0);
+      await vi.waitFor(
+        async () => {
+          for (const { w } of all.slice(1)) expect((await only(w, 'alert_fired')).status).toBe('sent');
+          expect(f.to(stuck)).toHaveLength(1);
+        },
+        { timeout: 5000 },
+      );
+      await vi.advanceTimersByTimeAsync(20_000);
+      await run;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await only(all[0]!.w, 'alert_fired')).toMatchObject({ status: 'pending', attempts: 1, not_before: at(1) });
+  });
+});
+
+describe('an invited owner', () => {
+  it('gets messages only once active', async () => {
+    const w = await world(t);
+    const [invited] = await w.run<{ id: string }>('INSERT INTO persons (org_id, email) VALUES ($1, $2) RETURNING id', [
+      w.org,
+      `invited-${w.org}@pipeline.test`,
+    ]);
+    const m = await alerting(t, w);
+    const { app } = testApp({ db: t.db, as: { accountId: randomUUID(), personId: w.owner, orgId: w.org } });
+    const res = await app.request(`/api/metrics/${m.id}/owners/${invited!.id}`, { method: 'PUT' });
+    expect(res.status).toBe(200);
+
+    await m.fire();
+    expect(await rows(w, invited!.id)).toEqual([]);
+
+    const account = await createAccount(t.db, `joined-${w.org}@pipeline.test`);
+    await w.run(`UPDATE persons SET status = 'active', account_id = $2 WHERE id = $1`, [invited!.id, account]);
+    await m.resolve(at(1));
+    await m.fire(at(2));
+    expect(await rows(w, invited!.id)).toMatchObject([{ kind: 'alert_fired', status: 'pending' }]);
   });
 });

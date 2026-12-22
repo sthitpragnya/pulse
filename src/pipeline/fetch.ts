@@ -2,8 +2,8 @@ import { type Grain, type Point, SourceError } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { Tx } from '../lib/db.ts';
 import { log } from '../lib/log.ts';
-import { RAW_RETENTION_DAYS } from '../metrics/query.ts';
 import { notifyFailing } from './alerts.ts';
+import { rollUp } from './retention.ts';
 import { evaluateRules } from './rules.ts';
 
 const PER_CONNECTION = 4;
@@ -101,10 +101,10 @@ async function claim(deps: AppDeps, source: Due, now: Date): Promise<Claim | nul
   return row ? { ...source, ...row, lease } : null;
 }
 
-async function withTimeout<T>(promise: Promise<T>): Promise<T> {
+export async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new SourceError('Timed out')), TIMEOUT_MS);
+    timer = setTimeout(() => reject(new SourceError('Timed out')), ms);
   });
   try {
     return await Promise.race([promise, timeout]);
@@ -139,7 +139,10 @@ async function fetchOne(deps: AppDeps, source: Due, now: Date) {
   if (!c) return;
   const started = performance.now();
   try {
-    const points = await withTimeout(deps.fetchSource(c.org, c.id, { from: windowStart(c, now), to: now }));
+    const points = await withTimeout(
+      deps.fetchSource(c.org, c.id, { from: windowStart(c, now), to: now }),
+      TIMEOUT_MS,
+    );
     await deps.db.asOrg(c.org, (tx) => store(tx, c, points, now));
   } catch (error) {
     // Only a SourceError's reason is safe to keep: anything else may quote a response or a secret (R57).
@@ -174,25 +177,7 @@ async function write(tx: Tx, metricId: string, points: Point[], now: Date) {
      ON CONFLICT (metric_id, ts) DO UPDATE SET value = excluded.value, created_at = excluded.created_at`,
     [metricId, times, points.map((p) => p.value), now],
   );
-  // The days just touched, in the metric's zone. One that retention may have started to delete keeps the rollup it has.
-  await tx.query(
-    `WITH touched AS (
-       SELECT DISTINCT m.org_id, m.id, m.time_zone, date_trunc('day', t.ts, m.time_zone) AS start
-       FROM metrics m, unnest($2::timestamptz[]) AS t(ts)
-       WHERE m.id = $1
-     )
-     INSERT INTO rollups_daily (org_id, metric_id, day, avg, sum, last, min, max, count)
-     SELECT t.org_id, t.id, (t.start AT TIME ZONE t.time_zone)::date, avg(d.value), sum(d.value),
-       (array_agg(d.value ORDER BY d.ts DESC))[1], min(d.value), max(d.value), count(*)
-     FROM touched t JOIN datapoints d ON d.metric_id = t.id AND d.ts >= t.start
-       AND d.ts < ((t.start AT TIME ZONE t.time_zone) + interval '1 day') AT TIME ZONE t.time_zone
-     GROUP BY t.org_id, t.id, t.time_zone, t.start
-     ON CONFLICT (metric_id, day) DO UPDATE SET avg = excluded.avg, sum = excluded.sum, last = excluded.last,
-       min = excluded.min, max = excluded.max, count = excluded.count
-     WHERE rollups_daily.day::timestamp AT TIME ZONE (SELECT time_zone FROM metrics WHERE id = $1)
-       >= $3::timestamptz - make_interval(days => $4)`,
-    [metricId, times, now, RAW_RETENTION_DAYS],
-  );
+  await rollUp(tx, metricId, times, now);
 }
 
 // The wait grows with each failure, so broken sources do not keep taking the slots from healthy ones.
