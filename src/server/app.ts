@@ -1,0 +1,18 @@
+import { Hono } from 'hono';
+import { routes as access } from '../access/routes.ts';
+import { routes as ask } from '../ask/routes.ts';
+import { routes as connectors } from '../connectors/routes.ts';
+import type { Db } from '../lib/db.ts';
+import type { Env } from '../lib/env.ts';
+import type { Mailer } from '../lib/mailer.ts';
+import { routes as pipeline } from '../pipeline/routes.ts';
+import { routes as slack } from '../slack/routes.ts';
+
+export type AppDeps = { db: Db; env: Env; mailer: Mailer };
+
+export function createApp(deps: AppDeps): Hono {
+  const app = new Hono();
+  app.get('/healthz', (c) => c.json({ ok: true }));
+  for (const routes of [access, connectors, pipeline, slack, ask]) app.route('/', routes(deps));
+  return app;
+}
