@@ -230,6 +230,11 @@ later ruling changed an earlier one, only the current rule is written here.
   request takes an optional `timeZone`. A date or time without an offset is read in that zone. A whole number is read as
   Unix time, in seconds or milliseconds. A day or week metric on a connector that cannot tell its own zone needs a
   `timeZone`; without one the answer is `invalid`, never a silent UTC.
+- **R92 (Connectors).** A connector that knows its own zone decides the metric's zone; a different `timeZone` in a request is
+  `invalid`. When a fetch finds that the source's zone is no longer the metric's, it stores nothing and fails with a
+  reason that says to save the metric again. Saving, or moving the metric to another connection, takes the new zone and
+  moves the stored points to the same local date and time in it, in one transaction, so no day doubles or shifts.
+- **R93 (Connectors).** A connector may list the grains it supports; others are `invalid`. Google Analytics supports `day` only.
 - **R75 (Connectors).** `createFetchSource` moves the window's start back to the start of its local week, day or, for an
   instant metric, hour, so that a tool that groups by period never replaces a full count with part of one. The preview
   of a day or week metric starts with the last full period.
@@ -269,8 +274,9 @@ later ruling changed an earlier one, only the current rule is written here.
 - **R72 (Connectors, GA4).** Zero is a real value, so that an alert fires when sign-ups or clicks stop. A day counts as
   reported when Google shows any event at all for it. On a reported day an event without a row is 0, and a ratio is 0
   when only its numerator is missing; a ratio whose denominator is zero gives no point. A day that is not reported gives
-  no point, and neither does a missing row in a report Google marks as thresholded. An event Google has not seen in the
-  last 90 days is a `SourceError` that names the event, so a mistyped name never shows as 0.
+  no point, and neither does a missing row in a report Google marks as thresholded, sampled or with data lost to "(other)". An
+  event Google has not seen in the last 365 days is a `SourceError` that names the event and says that a new event can take
+  48 hours, so a mistyped name never shows as 0.
 - **R56 (Task 17).** `docker-compose.yml` runs Postgres with `fsync=off`, for local development only. Production never uses
   that file for its database.
 
