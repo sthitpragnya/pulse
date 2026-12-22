@@ -45,7 +45,9 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
 
   app.post('/auth/accept-invite', origin, async (c) => {
     const { token, name, password } = await parseBody(c, api['POST /auth/accept-invite'].request);
-    await count(db, tokenKeys(callerAddress(c, env.proxyHops)));
+    // Before counting: a weak password is not a try at the token (R69). Also before any hash.
+    if (password) checkStrength(password);
+    const forget = await count(db, tokenKeys(callerAddress(c, env.proxyHops)));
     const invite = await invitation(token);
     const current = await currentSession(db, env, c);
     const [found] = await db.asPlatform((tx) =>
@@ -63,7 +65,6 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
       account = found;
     } else {
       if (!name || !password) throw new ApiError('invalid');
-      checkStrength(password);
       const hash = await hashPassword(password);
       account = await db.asPlatform(async (tx) => {
         // Of two requests only one gets a row: the other finds the account confirmed.
@@ -95,7 +96,10 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
       if (!person) throw new NotFound();
       await audit(tx, person.id, 'person.join', person.id, { name: account.name });
     });
-    await db.asPlatform((tx) => startSession(tx, env, c, account.id, invite.id));
+    await db.asPlatform(async (tx) => {
+      await forget(tx); // only failed tries count
+      await startSession(tx, env, c, account.id, invite.id);
+    });
     return reply(c, 'POST /auth/accept-invite', {});
   });
 

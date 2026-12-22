@@ -158,11 +158,21 @@ describe('common passwords (R84)', () => {
 
   it.each([
     'Liverpool2024!', 'Charlie12345!', 'PasswordPassword1!', '2024-september-!', 'Wednesday!2024', 'master-7391-5582-0047',
+    'P4ssw0rd2024!', '@dmin1234567', 'Pa$$w0rd2024!', 'W3lcome2024!', '!!!!!!!!!!!!', '202420242024', 'abababababab-ab',
   ])('refuses the common word in %s', async (password) => {
     expect((await w.signup(uniqueEmail(), password)).status).toBe(400);
   });
 
-  it.each(['my password is a heron', 'correct horse battery staple', 'summer winter spring autumn', 'the admin eats 7 plums'])(
+  it('says what to do instead', async () => {
+    expect((await answer(await w.signup(uniqueEmail(), 'Liverpool2024!')))[1]).toMatchObject({
+      message: expect.stringContaining('three or more unrelated words'),
+    });
+  });
+
+  it.each([
+    'my password is a heron', 'correct horse battery staple', 'summer winter spring autumn', 'the admin eats 7 plums',
+    'зелёная лампа тихо поёт', 'नीला हाथी चाय पीता है', '青い象はお茶をゆっくり飲みます',
+  ])(
     'keeps the passphrase %s',
     async (password) => {
       expect((await w.signup(uniqueEmail(), password)).status).toBe(200);
@@ -332,6 +342,37 @@ it('takes an invitation back off the count when its mail fails', async () => {
   down.mockRestore();
   vi.restoreAllMocks();
   expect(await invite()).toBe(200);
+});
+
+describe('tries that succeed or name a weak password (R69)', () => {
+  const tried = async () => (await w.sql("SELECT 1 FROM auth_attempts WHERE kind = 'token_ip'")).length;
+
+  it('let a whole office of 35 join from one address, each refused a password first', async () => {
+    const admin = await w.org();
+    const office = w.browser().ip;
+    for (let i = 0; i < 35; i++) {
+      const email = uniqueEmail();
+      expect((await admin.b.post('/api/admin/people', { email })).status).toBe(200);
+      const token = await w.mail.token(email, '/invite');
+      const b = w.browser(office);
+      const accept = async (password: string) => (await b.post('/auth/accept-invite', { token, name: 'N', password })).status;
+      expect(await accept('Liverpool2024!'), `person ${i}`).toBe(400);
+      expect(await accept(PASSWORD), `person ${i}`).toBe(200);
+    }
+    expect(await tried()).toBe(0);
+  });
+
+  it('are not counted at confirm and reset either', async () => {
+    const email = uniqueEmail();
+    await w.signup(email);
+    const b = w.browser();
+    expect((await b.post('/auth/verify', { token: await w.mail.token(email, '/verify'), password: PASSWORD })).status).toBe(200);
+    await forgot(email);
+    const token = await w.mail.token(email, '/reset');
+    for (let i = 0; i < 35; i++) expect((await b.post('/auth/reset', { token, password: 'Liverpool2024!' })).status).toBe(400);
+    expect((await b.post('/auth/reset', { token, password: OTHER_PASSWORD })).status).toBe(200);
+    expect(await tried()).toBe(0);
+  });
 });
 
 describe('old rows', () => {

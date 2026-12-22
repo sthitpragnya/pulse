@@ -60,13 +60,14 @@ export function accountRoutes(app: Hono, deps: AppDeps) {
 
   app.post('/auth/verify', origin, async (c) => {
     const { token, password } = await parseBody(c, api['POST /auth/verify'].request);
-    await count(db, tokenKeys(callerAddress(c, env.proxyHops)));
+    const forget = await count(db, tokenKeys(callerAddress(c, env.proxyHops)));
     const account = await liveToken(db, token, 'verify');
     // The link alone is not enough: somebody else may have chosen the password (R52).
     if (!account || !(await verifyPassword(password, account.password_hash, false))) throw new ApiError('invalid');
     await db.asPlatform(async (tx) => {
       const accountId = await useToken(tx, token, 'verify');
       await tx.query('UPDATE accounts SET email_verified_at = coalesce(email_verified_at, now()) WHERE id = $1', [accountId]);
+      await forget(tx); // only failed tries count (R69)
     });
     return reply(c, 'POST /auth/verify', {});
   });
@@ -127,7 +128,7 @@ export function accountRoutes(app: Hono, deps: AppDeps) {
   app.post('/auth/reset', origin, async (c) => {
     const { token, password } = await parseBody(c, api['POST /auth/reset'].request);
     checkStrength(password);
-    await count(db, tokenKeys(callerAddress(c, env.proxyHops)));
+    const forget = await count(db, tokenKeys(callerAddress(c, env.proxyHops)));
     // A made-up token costs no hash.
     if (!(await liveToken(db, token, 'reset'))) throw new ApiError('invalid');
     const hash = await hashPassword(password);
@@ -143,6 +144,7 @@ export function accountRoutes(app: Hono, deps: AppDeps) {
         [accountId, hash],
       );
       await clearLogins(tx, account!.email);
+      await forget(tx); // only failed tries count (R69)
       await tx.query('DELETE FROM sessions WHERE account_id = $1', [accountId]);
       await tx.query('DELETE FROM account_tokens WHERE account_id = $1 AND used_at IS NULL', [accountId]);
     });

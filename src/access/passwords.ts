@@ -55,21 +55,36 @@ const WORDS = new Set([
   ...'monday tuesday wednesday thursday friday saturday sunday trustno pulse login'.split(' '),
 ]);
 
+const LOOK_ALIKES: Record<string, string> = { '@': 'a', '4': 'a', '8': 'b', '3': 'e', '!': 'i', '0': 'o', $: 's', '5': 's', '7': 't' };
+// A 1 stands for an i or an l.
+const readings = (text: string) => [text, ...['i', 'l'].map((one) => text.replace(/[@483!0$571]/g, (c) => LOOK_ALIKES[c] ?? one))];
+
+function isRepeatedWord(text: string) {
+  for (let n = 1; n <= text.length; n++) {
+    const word = text.slice(0, n);
+    if (WORDS.has(word) && word.repeat(text.length / n) === text) return true;
+  }
+  return false;
+}
+
 /** A common word, or one repeated, with only digits and symbols around it. */
 function isCommonWord(password: string) {
-  const core = password.replace(/^\P{L}+|\P{L}+$/gu, '');
-  // @ and 0 also read as the letters they stand in for.
-  return [core, core.replaceAll('@', 'a').replaceAll('0', 'o')].some((text) => {
-    for (let n = 1; n <= text.length; n++) {
-      const word = text.slice(0, n);
-      if (WORDS.has(word) && word.repeat(text.length / n) === text) return true;
+  const start = password.search(/\p{L}/u);
+  if (start < 0) return false;
+  const end = password.replace(/\P{L}+$/u, '').length;
+  // A word can begin or end in a look-alike (@dmin), so up to 3 characters either side are tried as part of it.
+  for (let i = start; i >= Math.max(0, start - 3); i--) {
+    for (let j = end; j <= Math.min(password.length, end + 3); j++) {
+      if (readings(password.slice(i, j)).some(isRepeatedWord)) return true;
     }
-    return false;
-  });
+  }
+  return false;
 }
 
 /** Where a password is set; the schema has already checked its length (R23, R84). */
 export function checkStrength(password: string) {
   const p = password.toLowerCase();
-  if (LISTED.has(p) || isCommonWord(p)) throw new ApiError('invalid', 'That password is too common. Choose another.');
+  if (new Set(p).size < 5 || LISTED.has(p) || isCommonWord(p)) {
+    throw new ApiError('invalid', 'That password is too easy to guess. Use three or more unrelated words.');
+  }
 }
