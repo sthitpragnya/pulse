@@ -64,6 +64,8 @@ later ruling changed an earlier one, only the current rule is written here.
   sign-in.
 - **R44.** Attempts are counted in `auth_attempts` (`kind`, `key_hash`, `created_at`; no `org_id`). The key is a hash,
   never the plain email or address.
+- **R51.** Accepting an invitation as an unverified account first clears that account's old password and sessions, as
+  Google sign-in does, so nobody can plant an account in advance.
 - **R49.** `requirePerson` and `requireAccount` check the request origin; Access also checks it on its own public `POST`
   routes.
 
