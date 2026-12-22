@@ -241,6 +241,10 @@ later ruling changed an earlier one, only the current rule is written here.
   names the periods it has, and never answers for another one. When several visible metrics share the name in an exact
   command, the reply asks which one; equal labels carry the slug. Once a question is understood, a failing model gives
   the template answer, not `AI is off`.
+- **R86 (Ask).** A draft is refused when its own text holds a web address or a bare domain. The value of a single point
+  counts only together with a reference to that point's time. When a draft cites more than one value or more than one
+  metric, the server adds its own line per metric below it, built like the template answer, so that swapped values show.
+  The prompt forbids giving causes; words cannot be checked, which stays a known limit.
 - **R79 (Ask).** A request the provider clearly refused (any 4xx status) was not billed, so its booking is released. A
   timeout, a dropped connection or a 5xx stays booked at the highest cost (R65).
 - **R80 (Access, Web).** `reasons[].via` is the finished sentence, such as `via Engineering group` or
