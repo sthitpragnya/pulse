@@ -913,6 +913,42 @@ describe('through the routes', () => {
     expect(await stored(id, 'Asia/Kolkata')).toEqual(readings);
   });
 
+  it('moves points when a metric leaves Google for a connection in another zone (R94)', async () => {
+    const { id } = await withPoints('America/Los_Angeles');
+    const generic = await send('POST', '/api/admin/connections', { kind: 'generic', name: 'G', credentials: { token: 'x' } });
+    const config = {
+      method: 'GET', url: 'https://tool.test', headers: [], valuePath: 'a', timestampPath: 'at', combine: 'sum',
+    };
+    const moved = await send('PATCH', `/api/admin/metrics/${id}`, {
+      connectionId: generic.json.connection.id,
+      config,
+      timeZone: 'America/New_York',
+    });
+    expect(moved.status, JSON.stringify(moved.json)).toBe(200);
+    expect(await stored(id, 'America/New_York')).toEqual(readings);
+  });
+
+  it('says on the metric that the zone was not checked, and why', async () => {
+    const { google, id } = await withPoints('America/Los_Angeles');
+    google.answer = { status: 403, body: errors[403] };
+    const saved = await send('PATCH', `/api/admin/metrics/${id}`, { name: 'Unchecked' });
+    expect(saved.json.metric.lastError).toMatch(/time zone was not checked.*viewer access/i);
+    const other = await property('Asia/Kolkata');
+    other.google.answer = { status: 403, body: errors[403] };
+    const move = await send('PATCH', `/api/admin/metrics/${id}`, { connectionId: other.connectionId });
+    expect(move).toMatchObject({ status: 400, json: { message: expect.stringMatching(/time zone.*viewer access/i) } });
+  });
+
+  it('waits 10 seconds for the zone and no longer', async () => {
+    const { google, id } = await withPoints('America/Los_Angeles');
+    routed.fetch = () => new Promise(() => {});
+    const started = Date.now();
+    const saved = await send('PATCH', `/api/admin/metrics/${id}`, { name: 'Slow' });
+    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(saved.json.metric.lastError).toMatch(/time zone was not checked.*too long/i);
+    routed.fetch = google.fetch;
+  });
+
   it('can still be renamed while Google is unreachable', async () => {
     const { google, id } = await withPoints('America/Los_Angeles');
     google.answer = { status: 500, body: errors[500] };
