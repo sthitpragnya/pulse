@@ -207,6 +207,10 @@ later ruling changed an earlier one, only the current rule is written here.
   visible names are removed before the check.
 - **R65 (Ask).** A call to the model is never retried automatically. A call that fails or times out is booked against the
   monthly limit at its highest possible cost, since the provider may still bill it.
+- **R71 (Ask).** An exact command never calls the model, whether AI is on or off. It counts towards the hourly limit, and
+  still answers once the organization's monthly cap is reached. The highest possible cost of each model call is booked
+  before the call, under a lock per organization, and corrected to the real cost afterwards; a process that dies
+  mid-call leaves the booking in place.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
 - **R56 (Task 17).** `docker-compose.yml` runs Postgres with `fsync=off`, for local development only. Production never uses
   that file for its database.
