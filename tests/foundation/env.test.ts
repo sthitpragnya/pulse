@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { parseEnv } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadEnv } from '../../src/lib/env.ts';
 import { log } from '../../src/lib/log.ts';
@@ -142,6 +144,15 @@ describe('AI prices', () => {
     for (const bad of ['free', '-1']) {
       expect(() => loadEnv({ ...base, ...GROUPS[2]!.vars, [name]: bad })).toThrow(new RegExp(name));
     }
+  });
+});
+
+describe('.env.example', () => {
+  it('starts as copied, once the master key is filled in', () => {
+    const copied = parseEnv(readFileSync(new URL('../../.env.example', import.meta.url), 'utf8'));
+    expect(copied.PULSE_MASTER_KEY).toBe(''); // a template holds no secret
+    const env = loadEnv({ ...copied, PULSE_MASTER_KEY: base.PULSE_MASTER_KEY });
+    expect(env).toMatchObject({ google: null, slack: null, ai: null, signupAllowlist: [] });
   });
 });
 

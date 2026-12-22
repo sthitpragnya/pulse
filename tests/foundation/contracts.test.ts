@@ -323,11 +323,14 @@ describe('value and change say their period (R33)', () => {
 describe('audit page (R33)', () => {
   const { request } = api['GET /api/admin/audit'];
 
-  it('takes a cursor of time and id, and an action filter', () => {
-    const query = { before: '2026-12-22T00:00:00.000Z', beforeId: randomUUID(), action: 'grant.create' };
+  it('takes an opaque cursor, and an action filter (R37)', () => {
+    const query = { cursor: `2026-12-22T00:00:00.123456Z_${randomUUID()}`, action: 'grant.create' };
     expect(request.parse({ ...query, limit: '50' })).toEqual({ ...query, limit: 50 });
     expect(request.parse({})).toEqual({});
-    expect(request.safeParse({ ...query, beforeId: 'nope' }).success).toBe(false);
+    expect(request.safeParse({ before: '2026-12-22T00:00:00.000Z' }).success).toBe(false);
+    const { response } = api['GET /api/admin/audit'];
+    expect(response.safeParse({ entries: [], nextCursor: null }).success).toBe(true);
+    expect(response.safeParse({ entries: [] }).success).toBe(false);
   });
 });
 
@@ -356,5 +359,27 @@ describe('text that the database would refuse (R33)', () => {
     const id = randomUUID();
     expect(pathId.parse(id)).toBe(id);
     for (const bad of ['', 'nope', `${id}x`, undefined]) expect(pathId.safeParse(bad).success).toBe(false);
+  });
+});
+
+describe('rules in the metric PATCH (R35)', () => {
+  const patch = api['PATCH /api/admin/metrics/:id'].request;
+  const rule = { kind: 'stale', staleMinutes: 60 };
+
+  it('takes the id of the rule to update in place, or none for a new one', () => {
+    const rules = [{ ...rule, id: randomUUID() }, rule, { kind: 'threshold', op: '<', threshold: 1, forMinutes: 0, id: randomUUID() }];
+    expect(patch.parse({ rules })).toEqual({ rules });
+    expect(patch.safeParse({ rules: [{ ...rule, id: 'nope' }] }).success).toBe(false);
+  });
+
+  it('takes no id when the metric is created', () => {
+    const create = api['POST /api/admin/metrics'].request.shape.rules;
+    expect(create.safeParse([rule]).success).toBe(true);
+    expect(create.safeParse([{ ...rule, id: randomUUID() }]).success).toBe(false);
+  });
+
+  it('returns each rule with its id', () => {
+    const { properties } = JSON.parse(JSON.stringify(z.toJSONSchema(api['GET /api/admin/metrics'].response, { io: 'output' })));
+    for (const variant of properties.metrics.items.properties.rules.items.oneOf) expect(variant.required).toContain('id');
   });
 });

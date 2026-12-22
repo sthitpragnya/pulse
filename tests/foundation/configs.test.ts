@@ -292,3 +292,39 @@ describe('generic body edge cases (R33)', () => {
     expect(ok({ body: '{"a":'.repeat(3000) + '1' + '}'.repeat(3000) })).toEqual(expect.any(Boolean));
   });
 });
+
+describe('keys in a source link (R34)', () => {
+  const patch = api['PATCH /api/admin/metrics/:id'].request;
+  const accepts = (sourceUrl: string) => patch.safeParse({ sourceUrl }).success;
+
+  it.each([
+    'api_key', 'apiKey', 'API-KEY', 'access_token', 'auth_token', 'token', 'client_secret', 'secret', 'password', 'pwd',
+    'sig', 'signature',
+  ])('refuses %s in the query or the fragment', (name) => {
+    for (const tail of [`?a=1&${name}=${KEY}`, `#${name}=${KEY}`, `#/d/1?a=1&${name}=${KEY}`]) {
+      expect(accepts(`https://grafana.example/x${tail}`), tail).toBe(false);
+    }
+  });
+
+  it.each([
+    'https://grafana.example/d/abc/latency?orgId=1&from=now-6h&to=now&var-service=api&viewPanel=2',
+    'https://analytics.google.com/analytics/web/#/p123456/reports/intelligenthome?params=_u..nav%3Dmaui',
+    'https://app.example.com/dash?key=latency&code=eu&tokens=used&secretariat=1#section-2',
+  ])('accepts %s', (url) => expect(accepts(url)).toBe(true));
+});
+
+describe('scheme words before a reference (R36)', () => {
+  const header = (value: string) => ok({ headers: [{ name: 'Authorization', value }] });
+
+  it.each(['Bearer', 'Basic', 'Token', 'ApiKey', 'GenieKey', 'Token token='])('accepts %j', (scheme) => {
+    const gap = scheme.endsWith('=') ? '' : ' ';
+    expect(header(`${scheme}${gap}{{secret:a}}`)).toBe(true);
+    expect(header(`${scheme}${gap}${KEY}`)).toBe(false);
+    expect(header(`${scheme}${gap}{{secret:a}}${KEY}`)).toBe(false);
+  });
+
+  it('takes one reference and no unknown scheme', () => {
+    expect(header('{{secret:a}}{{secret:b}}')).toBe(false);
+    expect(header('Secret {{secret:a}}')).toBe(false);
+  });
+});

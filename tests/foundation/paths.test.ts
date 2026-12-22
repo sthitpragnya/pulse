@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inviteLink, metricLink, resetLink, verifyLink } from '../../src/contracts/paths.ts';
+import { inviteLink, metricLink, resetLink, signInErrorLink, toolsErrorLink, verifyLink } from '../../src/contracts/paths.ts';
 
 const base = 'https://pulse.example.com';
 const token = 'Ab-_9+/=&?# %';
@@ -31,4 +31,9 @@ describe('links (R29)', () => {
     expect(url.pathname).toContain(id);
     expect(url.pathname).not.toContain('//');
   });
+});
+
+it('reports a failed redirect flow on the sign-in or tools page (R37)', () => {
+  expect(signInErrorLink(base, 'forbidden')).toBe(`${base}/login#error=forbidden`);
+  expect(toolsErrorLink(base, 'conflict')).toBe(`${base}/admin/tools#error=conflict`);
 });

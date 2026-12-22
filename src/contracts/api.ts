@@ -101,6 +101,21 @@ const rule = z.discriminatedUnion('kind', [
   obj({ ...stale, id, personal: z.boolean() }),
 ]);
 
+// A link is shown to every viewer, so a pasted API address must not carry its key along (R34). Whole names only,
+// so that dashboard links keep working.
+const KEY_IN_LINK = /^(api[-_]?key|access[-_]?token|auth[-_]?token|token|client[-_]?secret|secret|password|pwd|sig|signature)$/i;
+function plainLink(text: string) {
+  if (text.includes('\0') || !URL.canParse(text)) return false;
+  const u = new URL(text);
+  const fragment = new URLSearchParams(u.hash.slice(1).replaceAll('?', '&'));
+  return !u.username && !u.password && ![...u.searchParams.keys(), ...fragment.keys()].some((k) => KEY_IN_LINK.test(k));
+}
+// A default rule in a metric PATCH.
+const ruleChange = z.discriminatedUnion('kind', [
+  obj({ ...threshold, id: id.optional() }),
+  obj({ ...stale, id: id.optional() }),
+]);
+
 const adminMetric = obj({
   ...metricSummary.shape,
   description,
@@ -127,17 +142,14 @@ const metricInput = obj({
   timeZone: timeZone.optional(),
   settleMinutes: z.number().int().min(0).optional(),
   synonyms: synonyms.optional(),
-  // Shown to every viewer, so no user or password in it.
-  sourceUrl: z
-    .url({ protocol: /^https?$/ })
-    .refine((s) => !s.includes('\0') && (!URL.canParse(s) || (!new URL(s).username && !new URL(s).password)))
-    .nullable()
-    .optional(),
+  sourceUrl: z.url({ protocol: /^https?$/ }).refine(plainLink, 'A link without a user, password or key').nullable().optional(),
   labelIds: z.array(id).optional(),
   connectionId: id,
   config: metricConfig,
   cadenceSeconds: z.number().int().min(60),
-  ownerIds: z.array(id).optional(), // become Own grants
+  // People holding a direct personal Own grant on this metric, never those who own it through a group or label (R35).
+  // A grant an admin gives themselves is audited with detail `self_grant: true`.
+  ownerIds: z.array(id).optional(),
   rules: z.array(ruleInput).optional(), // the metric's default rules
 });
 
@@ -225,10 +237,12 @@ export const api = {
   'POST /api/admin/labels': route(obj({ name, restricted: z.boolean() }), obj({ label })),
   'PATCH /api/admin/labels/:id': route(obj({ name: name.optional(), restricted: z.boolean().optional() }), obj({ label })),
   'DELETE /api/admin/labels/:id': route(empty, empty),
-  // Older than (before, beforeId); entries of one transaction share their time.
+  // `cursor` is the last answer's nextCursor, opaque to Web. It holds the entry's time at the database's full
+  // precision and its id: entries of one transaction share their time.
   'GET /api/admin/audit': route(
-    obj({ ...page.shape, beforeId: id.optional(), action: str.max(100).optional() }),
+    obj({ cursor: str.max(200).optional(), limit: page.shape.limit, action: str.max(100).optional() }),
     obj({
+      nextCursor: text.nullable(), // null on the last page
       // detail is the stored JSON as text.
       entries: z.array(obj({ id, actorId: id, actorName: text.nullable(), action: text, target: text, detail: text, at: time })),
     }),
@@ -282,7 +296,14 @@ export const api = {
   ),
   'GET /api/admin/metrics': route(empty, obj({ metrics: z.array(adminMetric) })),
   'POST /api/admin/metrics': route(metricInput, obj({ metric: adminMetric })),
-  'PATCH /api/admin/metrics/:id': route(metricInput.partial(), obj({ metric: adminMetric })),
+  // A field left out changes nothing. ownerIds: adds and removes direct personal Own grants to match, and touches no
+  // group or label grant. rules: one with an id is updated in place and keeps its alerts, one without is created, and
+  // existing default rules left out are deleted. An id that is not a default rule of this metric is not_found.
+  // Send back each rule's id from the response, without its `personal`.
+  'PATCH /api/admin/metrics/:id': route(
+    obj({ ...metricInput.partial().shape, rules: z.array(ruleChange).optional() }),
+    obj({ metric: adminMetric }),
+  ),
   'DELETE /api/admin/metrics/:id': route(empty, empty),
 
   // Pipeline

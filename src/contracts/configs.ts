@@ -13,10 +13,9 @@ const SENSITIVE = /auth(?!or(?!i))|cookie|key|token|secret|credential|passw|pwd/
 const SENSITIVE_NAME = /^(x[-_])?(sig|signature|code)$/i;
 const sensitive = (name: string) => SENSITIVE.test(name) || SENSITIVE_NAME.test(name);
 
-/** Nothing but a secret reference, after an optional scheme: nothing pasted beside it. */
-const onlyReference = (value: string) =>
-  SECRET_REF.test(value) &&
-  value.trim().replace(/^(bearer|basic|token)\s+/i, '').replace(new RegExp(SECRET_REF, 'g'), '').trim() === '';
+/** One secret reference after an optional known scheme (R36): nothing pasted beside it. */
+const ONE_REFERENCE = /^((bearer|basic|token|apikey|geniekey)\s+|token\s+token=)?\{\{secret:[A-Za-z0-9_-]{1,64}\}\}$/i;
+const onlyReference = (value: string) => ONE_REFERENCE.test(value.trim());
 
 const parse = (text: string): unknown => {
   try {
