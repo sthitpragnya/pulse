@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { renderChartSvg } from '../../src/ask/chart.ts';
+import { edgeLabels, renderChartSvg } from '../../src/ask/chart.ts';
 import { parseExact } from '../../src/ask/exact.ts';
 import { renderReply } from '../../src/ask/guard.ts';
 import type { Llm } from '../../src/ask/llm.ts';
@@ -355,6 +355,16 @@ describe('series and charts', () => {
     const long = await title(own.longName, 'bar', 'month-to-date');
     expect(long).toMatch(/…, month to date \(America\/Los_Angeles\)$/);
     expect(long.length).toBeLessThanOrEqual(90);
+  });
+
+  it('tells the edges of a very narrow histogram apart', () => {
+    for (const [edges, unit] of [
+      [[100, 100.2, 100.4], 'ms'],
+      [[0.5, 0.500001, 0.500002], 'percent'],
+      [[2e9, 2e9 + 1, 2e9 + 2], 'currency:USD'],
+    ] as const) {
+      expect(new Set(edgeLabels([...edges], unit)).size, unit).toBe(3);
+    }
   });
 
   it('labels histogram buckets with both ends', async () => {

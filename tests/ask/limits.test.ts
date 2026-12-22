@@ -141,6 +141,49 @@ describe('a call that fails or times out (R65)', () => {
   });
 });
 
+describe('an exact command (R71)', () => {
+  it('never calls the model, and still answers at the monthly cap', async () => {
+    const w = await world(t);
+    const model = ordinary(w);
+    expect((await model.say(w.p.junior, 'signups last-week')).kind).toBe('answer');
+    await w.past(1, w.p.rev, '1 minute', 20);
+    expect((await model.say(w.p.junior, 'signups last-week')).kind).toBe('answer');
+    expect(model.calls).toHaveLength(0);
+  });
+
+  it('counts towards the hourly limit', async () => {
+    const w = await world(t);
+    await w.past(29, w.p.junior);
+    const model = ordinary(w);
+    expect((await model.say(w.p.junior, 'signups last-week')).kind).toBe('answer');
+    expect((await model.say(w.p.junior, 'signups last-week')).kind).toBe('refused');
+  });
+
+  it('is not a sentence that merely ends in a period', async () => {
+    const w = await world(t);
+    const model = ordinary(w);
+    await model.say(w.p.junior, 'how did signups do today');
+    expect(model.forced()).toHaveLength(1);
+  });
+});
+
+describe('a process that dies mid-call (R71)', () => {
+  it('leaves the highest possible cost booked, and it counts towards the cap', async () => {
+    const w = await world(t);
+    await w.settings({ ai_monthly_cap_usd: 1 });
+    let reached!: () => void;
+    const called = new Promise<void>((resolve) => (reached = resolve));
+    void w.ask({ before: () => (reached(), new Promise(() => {})) }).say(w.p.junior, 'never finishes');
+    await called;
+    const { cost_usd } = await w.row();
+    expect(cost_usd).toBeGreaterThanOrEqual(1);
+    expect(cost_usd).toBeLessThan(1.5);
+    const model = ordinary(w);
+    expect((await model.say(w.p.junior, 'signups?')).kind).toBe('refused');
+    expect(model.calls).toHaveLength(0);
+  });
+});
+
 const AI_OFF = 'AI is off. Try: signups last-week';
 const down = () => {
   throw new Error('the AI provider call failed with status 500');

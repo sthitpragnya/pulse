@@ -39,17 +39,26 @@ function label(value: number, unit: string): string {
 }
 
 /** A value short enough for an axis: large ones as "IDR 1.25B". */
-export function shortValue(value: number, unit: string): string {
+export function shortValue(value: number, unit: string, digits?: number): string {
   const size = Math.abs(value);
-  if (size < 1e5) return label(value, unit);
+  if (size < 1e5 && !digits) return label(value, unit);
   const options: Intl.NumberFormatOptions = {
-    notation: size < 1e18 ? 'compact' : 'scientific',
-    maximumSignificantDigits: 6, // enough to tell close ticks apart
+    notation: size < 1e5 ? 'standard' : size < 1e18 ? 'compact' : 'scientific',
+    maximumSignificantDigits: digits ?? 6, // enough to tell close ticks apart
   };
   const suffix = { ms: ' ms', seconds: ' s', days: ' days' }[unit] ?? '';
   if (unit === 'percent') options.style = 'percent';
   if (/^currency:[A-Z]{3}$/.test(unit)) Object.assign(options, { style: 'currency', currency: unit.slice(9) });
   return new Intl.NumberFormat('en-US', options).format(value) + suffix;
+}
+
+/** Histogram edges, with as many digits as it takes for different edges to read differently. */
+export function edgeLabels(edges: number[], unit: string): string[] {
+  let labels = edges.map((v) => shortValue(v, unit));
+  for (let digits = 4; digits <= 15 && new Set(labels).size < new Set(edges).size; digits++) {
+    labels = edges.map((v) => shortValue(v, unit, digits));
+  }
+  return labels;
 }
 
 const text = (x: number, y: number, body: string, anchor = 'start', size = 12) =>

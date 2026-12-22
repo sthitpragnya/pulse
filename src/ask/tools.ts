@@ -8,9 +8,9 @@ import { log } from '../lib/log.ts';
 import { formatValue } from '../metrics/format.ts';
 import { comparisonPeriod, type PeriodName, periodTimeZone, resolvePeriod } from '../metrics/periods.ts';
 import { compare, findMetrics, getMetric, getSeries, type MetricSummary, stats } from '../metrics/query.ts';
-import { shortValue, thin } from './chart.ts';
+import { edgeLabels, thin } from './chart.ts';
 import { PERIODS } from './exact.ts';
-import { type Ref, speaksNumbers } from './guard.ts';
+import type { Ref } from './guard.ts';
 import type { ToolDef } from './llm.ts';
 
 const MAX_FOUND = 20;
@@ -63,6 +63,7 @@ export function createTools(
   const refs: Ref[] = [];
   const charts: ChartSpec[] = [];
   const names: string[] = [];
+  const ids = new Set<string>(); // every metric shown to the model
   const nameRefs = new Map<string, string>();
 
   const ref = (display: string) => {
@@ -72,10 +73,10 @@ export function createTools(
   };
   const value = (v: number | null, unit: string) => (v === null ? null : ref(formatValue(v, unit)));
 
-  /** What the model is told about a metric. A name holding a number gets a reference, the only way to write it. */
+  /** What the model is told about a metric. A name holding a number can be written only by its reference (R64). */
   function named({ id, name }: MetricSummary) {
     if (!names.includes(name)) names.push(name);
-    if (!speaksNumbers(name)) return { id, name };
+    ids.add(id);
     let nameRef = nameRefs.get(name);
     if (!nameRef) nameRefs.set(name, (nameRef = ref(name).ref));
     return { id, name, nameRef };
@@ -183,7 +184,10 @@ export function createTools(
           ].filter((p): p is { x: string; y: number } => typeof p.y === 'number');
         } else {
           const s = await stats(tx, metric.id, current);
-          points = (s?.buckets ?? []).map((b) => ({ x: `${shortValue(b.from, unit)} – ${shortValue(b.to, unit)}`, y: b.count }));
+          const buckets = s?.buckets ?? [];
+          const edges = edgeLabels(buckets.length ? [buckets[0]!.from, ...buckets.map((b) => b.to)] : [], unit);
+          // One bucket means every value was the same.
+          points = buckets.map((b, i) => ({ x: b.from === b.to ? edges[i]! : `${edges[i]} – ${edges[i + 1]}`, y: b.count }));
         }
         drawn.push({ label: metric.name, points });
       }
@@ -211,5 +215,5 @@ export function createTools(
     }
   }
 
-  return { defs: DEFS, execute, refs, charts, names };
+  return { defs: DEFS, execute, refs, charts, names, ids };
 }

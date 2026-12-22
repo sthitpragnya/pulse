@@ -19,7 +19,7 @@ export interface Llm {
 }
 
 const TIMEOUT_MS = 30_000;
-const MAX_OUTPUT_TOKENS = 2000; // bounds what one call can cost
+export const MAX_OUTPUT_TOKENS = 2000; // bounds what one call can cost
 
 function wire(m: LlmMessage): OpenAI.ChatCompletionMessageParam {
   if (m.role === 'tool') return { role: 'tool', tool_call_id: m.toolCallId, content: m.content };
