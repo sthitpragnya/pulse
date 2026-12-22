@@ -383,3 +383,9 @@ describe('rules in the metric PATCH (R35)', () => {
     for (const variant of properties.metrics.items.properties.rules.items.oneOf) expect(variant.required).toContain('id');
   });
 });
+
+it('takes no invitation token on the Google sign-in address (R42)', () => {
+  const { request } = api['GET /auth/google'];
+  expect(request.parse({})).toEqual({});
+  expect(request.safeParse({ invite: 'abc' }).success).toBe(false);
+});

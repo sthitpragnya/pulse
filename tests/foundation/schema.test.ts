@@ -40,7 +40,7 @@ const ALL_TABLES = [
 ];
 
 describe('catalog', () => {
-  it('gives every table an org_id, except the account tables', async () => {
+  it('gives every table an org_id, except the account and sign-in attempt tables', async () => {
     const tenant = await orgTables(t.ownerUrl);
     expect(tenant.map(shortName)).toEqual(expect.arrayContaining(ALL_TABLES));
     const { rows } = await ownerQuery(
@@ -51,7 +51,7 @@ describe('catalog', () => {
     );
     const names = new Set(tenant.map((x) => x.name));
     expect(rows.filter((r) => !names.has(r.name)).map((r) => r.relname).sort()).toEqual([
-      'account_tokens', 'accounts', 'schema_migrations', 'sessions',
+      'account_tokens', 'accounts', 'auth_attempts', 'schema_migrations', 'sessions',
     ]);
   });
 
@@ -234,6 +234,7 @@ const COLUMNS: Record<string, string> = {
   account_tokens: 'id token_hash account_id purpose expires_at used_at created_at',
   sessions: 'id token_hash account_id person_id expires_at created_at',
   schema_migrations: 'name applied_at',
+  auth_attempts: 'kind key_hash created_at',
   orgs: 'id name created_at',
   persons:
     'id org_id account_id email name status is_admin invite_token_hash invite_expires_at time_zone digest_time created_at',
@@ -298,6 +299,8 @@ const RIGHTS: Record<string, Rights> = {
   // R2 and R11: the account tables, and elsewhere only what routes work.
   pulse_platform: {
     ...each('accounts account_tokens sessions', all),
+    // Counted and pruned, never edited (R44).
+    auth_attempts: { SELECT: '*', INSERT: '*', DELETE: true },
     orgs: { SELECT: 'id' },
     persons: { SELECT: 'id org_id account_id email status invite_token_hash invite_expires_at time_zone digest_time' },
     metrics: { SELECT: 'id org_id' },
@@ -596,5 +599,93 @@ describe('time zones (R17)', () => {
   it.each(['UTC', 'Asia/Kolkata', 'America/New_York'])('accepts %s', async (zone) => {
     await asOrg('UPDATE persons SET time_zone = $2 WHERE id = $1', [p.junior, zone]);
     await add('metrics', metric(zone));
+  });
+});
+
+describe('sign-in attempts (R44)', () => {
+  const insertOne = 'INSERT INTO auth_attempts (kind, key_hash) VALUES ($1, $2)';
+
+  it('are written, counted and pruned by the platform', async () => {
+    const key = `hash-${p.tag}`;
+    const rows = await t.db.asPlatform(async (tx) => {
+      await tx.query(insertOne, ['login', key]);
+      await tx.query(insertOne, ['login', key]);
+      return tx.query(
+        `SELECT count(*)::int AS n, bool_and(created_at > now() - interval '1 minute') AS fresh
+         FROM auth_attempts WHERE kind = $1 AND key_hash = $2`,
+        ['login', key],
+      );
+    });
+    expect(rows).toEqual([{ n: 2, fresh: true }]);
+    await t.db.asPlatform((tx) => tx.query('DELETE FROM auth_attempts WHERE key_hash = $1', [key]));
+    expect(await t.db.asPlatform((tx) => tx.query('SELECT 1 FROM auth_attempts WHERE key_hash = $1', [key]))).toEqual([]);
+  });
+
+  it('cannot be changed, and no other role can touch them', async () => {
+    const statements = ['SELECT * FROM auth_attempts', 'DELETE FROM auth_attempts', "UPDATE auth_attempts SET kind = 'x'"];
+    for (const sql of [...statements, "INSERT INTO auth_attempts (kind, key_hash) VALUES ('login', 'h')"]) {
+      for (const run of [() => asOrg(sql), () => asPerson(p.priya, sql)]) {
+        expect((await refused(run())).code, sql).toBe('42501');
+      }
+    }
+    const update = t.db.asPlatform((tx) => tx.query(statements[2]!));
+    expect((await refused(update)).code).toBe('42501');
+  });
+
+  it('has an index for the lookup', async () => {
+    const { rows } = await ownerQuery(t.ownerUrl, `SELECT indexdef FROM pg_indexes WHERE tablename = 'auth_attempts'`);
+    expect(rows.map((r) => r.indexdef).join('\n')).toMatch(/\((kind, key_hash|key_hash, kind)\b/);
+  });
+});
+
+describe('a removed Slack workspace (R47)', () => {
+  const install = (org: string, installer: string) =>
+    t.db.asOrg(org, (tx) =>
+      insert(tx, 'slack_workspaces', { org_id: org, team_id: p.team, bot_token_encrypted: Buffer.from('x'), installed_by: installer }),
+    );
+  const uninstall = () =>
+    t.db.asOrg(p.org, async (tx) => {
+      await tx.query('UPDATE slack_workspaces SET removed_at = now(), bot_token_encrypted = NULL WHERE team_id = $1', [p.team]);
+      await tx.query('DELETE FROM slack_identities WHERE team_id = $1', [p.team]);
+    });
+  const rows = (org: string) =>
+    t.db.asOrg(org, (tx) =>
+      tx.query('SELECT org_id, removed_at IS NULL AS live FROM slack_workspaces WHERE team_id = $1', [p.team]),
+    );
+  const identity = (org: string) =>
+    t.db.asOrg(org, (tx) => insert(tx, 'slack_identities', { org_id: org, team_id: p.team, slack_user_id: `U${p.tag}` }));
+  const identities = (org: string) =>
+    t.db.asOrg(org, (tx) => tx.query('SELECT org_id FROM slack_identities WHERE team_id = $1', [p.team]));
+
+  it('cannot be installed elsewhere while still installed', async () => {
+    expect((await refused(install(p.otherOrg, p.outsider))).code).toBe('23505');
+  });
+
+  it('can be installed for a second organization, which neither sees nor affects the first', async () => {
+    await uninstall();
+    expect(await identities(p.org)).toEqual([]);
+    await install(p.otherOrg, p.outsider);
+    await identity(p.otherOrg); // the same Slack user id as the first organization had
+
+    expect(await rows(p.org)).toEqual([{ org_id: p.org, live: false }]);
+    expect(await rows(p.otherOrg)).toEqual([{ org_id: p.otherOrg, live: true }]);
+    expect(await identities(p.org)).toEqual([]);
+    for (const [me, them] of [[p.org, p.otherOrg], [p.otherOrg, p.org]]) {
+      for (const sql of [
+        'UPDATE slack_workspaces SET removed_at = now() WHERE org_id = $1 RETURNING id',
+        'DELETE FROM slack_workspaces WHERE org_id = $1 RETURNING id',
+        'DELETE FROM slack_identities WHERE org_id = $1 RETURNING id',
+      ]) {
+        expect(await t.db.asOrg(me!, (tx) => tx.query(sql, [them])), sql).toEqual([]);
+      }
+    }
+    expect(await identities(p.otherOrg)).toEqual([{ org_id: p.otherOrg }]);
+
+    // The first cannot take it back while the second has it.
+    const revive = asOrg('UPDATE slack_workspaces SET removed_at = NULL, bot_token_encrypted = $2 WHERE team_id = $1', [
+      p.team,
+      Buffer.from('x'),
+    ]);
+    expect((await refused(revive)).code).toBe('23505');
   });
 });

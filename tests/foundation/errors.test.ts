@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { ApiError, Forbidden, NotFound, parseRequest } from '../../src/contracts/access.ts';
+import { ApiError, Forbidden, NotFound, parseBody, parseRequest, reply } from '../../src/contracts/access.ts';
 import { api } from '../../src/contracts/api.ts';
 import { testApp } from '../helpers/app.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
@@ -89,5 +89,99 @@ describe('parseRequest (R30)', () => {
     const answer = await thrown(() => parseRequest(login, { email: 'hunter2-leak', password: 'x', 'hunter2-leak': 1 }));
     expect(answer.status).toBe(400);
     expect(JSON.stringify(answer.body)).not.toContain('hunter2-leak');
+  });
+});
+
+/** Everything written to the log while `run` runs. */
+async function logged<T>(run: () => Promise<T>) {
+  let out = '';
+  const take = (...args: unknown[]) => void (out += `${args.join(' ')}\n`);
+  const spies = [vi.spyOn(console, 'log').mockImplementation(take), vi.spyOn(console, 'error').mockImplementation(take)];
+  try {
+    return { result: await run(), out };
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+}
+
+it("logs ApiError('internal') (R48)", async () => {
+  const { result, out } = await logged(() =>
+    thrown(() => {
+      throw new ApiError('internal');
+    }),
+  );
+  expect(result).toEqual({ status: 500, body: { error: 'internal' } });
+  expect(out).toContain('"level":"error"');
+});
+
+describe('reply (R43)', () => {
+  const send = (route: Parameters<typeof reply>[1], data: unknown) =>
+    logged(async () => {
+      const { app } = testApp();
+      app.get('/test', (c) => reply(c, route, data));
+      const res = await app.request('/test');
+      return { status: res.status, type: res.headers.get('content-type'), body: await res.text() };
+    });
+  const workspace = {
+    id: '5f0c1d9e-1111-4222-8333-944455556666',
+    teamId: 'T1',
+    installedBy: 'Priya',
+    createdAt: new Date('2026-12-22T10:11:12.345Z'),
+    removedAt: null,
+  };
+  const me = { email: 'a@b.test', name: 'A', person: null, orgs: [], slackLinked: false };
+
+  it('sends a matching body, with dates as the contract writes them', async () => {
+    const { result } = await send('GET /api/admin/slack', { workspaces: [workspace] });
+    expect(result.status).toBe(200);
+    expect(result.type).toContain('application/json');
+    expect(JSON.parse(result.body)).toEqual({ workspaces: [{ ...workspace, createdAt: '2026-12-22T10:11:12.345Z' }] });
+  });
+
+  it.each([
+    ['an extra field', 'GET /api/admin/slack', { workspaces: [{ ...workspace, botToken: 'xoxb-must-not-leak' }] }],
+    ['an extra top-level field', 'GET /api/me', { ...me, passwordHash: 'must-not-leak' }],
+    ['a wrong field', 'GET /api/me', { ...me, slackLinked: 'must-not-leak' }],
+    ['a missing field', 'GET /api/me', { email: 'must-not-leak' }],
+  ] as const)('answers a fixed 500 for %s, and no value gets out', async (_name, route, data) => {
+    const { result, out } = await send(route, data);
+    expect(result.status).toBe(500);
+    expect(JSON.parse(result.body)).toEqual({ error: 'internal' });
+    expect(out).toContain(route);
+    expect(out).not.toContain('must-not-leak');
+  });
+
+  it('names the field that is wrong in the log', async () => {
+    const { out } = await send('GET /api/me', { ...me, slackLinked: 'must-not-leak' });
+    expect(out).toContain('slackLinked');
+  });
+});
+
+describe('parseBody (R46)', () => {
+  const post = (body: string) =>
+    logged(async () => {
+      const { app } = testApp();
+      app.post('/test', async (c) => c.json(await parseBody(c, api['POST /auth/login'].request)));
+      const res = await app.request('/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      return { status: res.status, body: (await res.json()) as unknown };
+    });
+
+  it('gives the route the validated body', async () => {
+    const { result } = await post('{"email":" A@B.test ","password":"x"}');
+    expect(result).toEqual({ status: 200, body: { email: 'a@b.test', password: 'x' } });
+  });
+
+  it.each(['{"password":hunter2-secret}', '{"email":"a@b.test","password":"hunter2-secret"', 'hunter2-secret', ''])(
+    'answers invalid for the broken body %j and logs nothing of it',
+    async (body) => {
+      const { result, out } = await post(body);
+      expect(result).toEqual({ status: 400, body: { error: 'invalid' } });
+      expect(out).not.toContain('hunter');
+    },
+  );
+
+  it('answers invalid for JSON the schema refuses', async () => {
+    const { result } = await post('{"email":"nope","password":"x"}');
+    expect(result).toEqual({ status: 400, body: { error: 'invalid' } });
   });
 });

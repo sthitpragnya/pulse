@@ -328,3 +328,24 @@ describe('scheme words before a reference (R36)', () => {
     expect(header('Secret {{secret:a}}')).toBe(false);
   });
 });
+
+describe('more key names refused in a source link (R50)', () => {
+  const patch = api['PATCH /api/admin/metrics/:id'].request;
+  const accepts = (sourceUrl: string) => patch.safeParse({ sourceUrl }).success;
+
+  it.each(['application_key', 'APPLICATION_KEY', 'auth', 'Auth', 'X-Amz-Signature', 'x-amz-signature'])(
+    'refuses %s in the query and the fragment',
+    (name) => {
+      expect(accepts(`https://example.com/d?a=1&${name}=${KEY}`)).toBe(false);
+      expect(accepts(`https://example.com/d#${name}=${KEY}`)).toBe(false);
+      expect(accepts(`https://example.com/d#/view?${name}=${KEY}`)).toBe(false);
+    },
+  );
+
+  it('still takes ordinary links', () => {
+    for (const query of ['authuser=0', 'author=a', 'application=web', 'keyword=x', 'X-Amz-Date=20261222', 'orgId=2']) {
+      expect(accepts(`https://example.com/d?${query}`), query).toBe(true);
+      expect(accepts(`https://example.com/d#${query}`), query).toBe(true);
+    }
+  });
+});

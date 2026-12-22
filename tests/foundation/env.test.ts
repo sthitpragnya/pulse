@@ -51,9 +51,9 @@ describe('loadEnv', () => {
 const prod = { ...base, ...https, NODE_ENV: 'production' };
 
 describe('base URL (R28)', () => {
-  it('defaults to the local web port in development and test', () => {
+  it('defaults to the Vite port, where the pages are, in development and test (R41)', () => {
     for (const NODE_ENV of ['development', 'test']) {
-      expect(loadEnv({ ...base, NODE_ENV }).baseUrl).toBe('http://localhost:3100');
+      expect(loadEnv({ ...base, NODE_ENV }).baseUrl).toBe('http://localhost:5180');
     }
     expect(loadEnv({ ...base, PULSE_BASE_URL: 'http://localhost:4000' }).baseUrl).toBe('http://localhost:4000');
   });
