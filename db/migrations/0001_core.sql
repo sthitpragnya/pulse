@@ -167,7 +167,7 @@ CREATE INDEX ON grants (label_id);
 CREATE TABLE audit_log (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   org_id uuid NOT NULL,
-  actor_person_id uuid NOT NULL,
+  actor_person_id uuid, -- null when nobody in Pulse did it, such as an uninstall inside Slack
   action text NOT NULL,
   target text NOT NULL,
   detail jsonb NOT NULL DEFAULT '{}',

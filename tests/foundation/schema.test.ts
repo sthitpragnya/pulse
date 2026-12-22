@@ -257,7 +257,7 @@ const COLUMNS: Record<string, string> = {
   subscriptions: 'id org_id person_id metric_id created_at',
   outbox:
     'id org_id kind person_id payload dedupe_key not_before status attempts claimed_at slack_channel slack_ts created_at',
-  slack_workspaces: 'id org_id team_id bot_token_encrypted installed_by removed_at created_at',
+  slack_workspaces: 'id org_id team_id name bot_token_encrypted installed_by removed_at created_at',
   slack_identities: 'id org_id team_id slack_user_id person_id checked_at link_prompted_at created_at',
   slack_events: 'event_id org_id received_at created_at',
   ask_log:

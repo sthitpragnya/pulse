@@ -39,6 +39,19 @@ export const apiError = obj({
   message: text.optional(), // safe to show
 });
 
+/** Everything the audit log records (R58). `detail.name` holds the thing's name at the time, for the Audit screen. */
+export const auditAction = z.enum([
+  'org.create',
+  'person.invite', 'person.join', 'person.remove', 'invite.cancel', 'admin.add', 'admin.remove',
+  'group.create', 'group.update', 'group.delete',
+  'grant.add', 'grant.remove',
+  'label.create', 'label.update', 'label.delete',
+  'connection.create', 'connection.update', 'connection.remove',
+  'metric.create', 'metric.update', 'metric.archive', 'metric.preview',
+  'slack.install', 'slack.uninstall',
+  'settings.update',
+]);
+
 export const periodName = z.enum([
   'last-24h', 'today', 'yesterday', 'last-7d', 'last-30d', 'this-week', 'last-week', 'month-to-date', 'last-month',
 ]);
@@ -199,6 +212,9 @@ export const api = {
   'POST /auth/signup': route(obj({ email, name, password }), empty),
   // The link alone is not enough: somebody else may have chosen the password (R52).
   'POST /auth/verify': route(obj({ token, password: givenPassword }), empty),
+  // For the page that accepts an invitation. not_found when unknown, expired or used (R59).
+  'POST /auth/invite': route(obj({ token }), obj({ orgName: text, email: text })),
+  'GET /auth/options': route(empty, obj({ google: z.boolean() })), // is Google sign-in set up?
   'POST /auth/login': route(obj({ email, password: givenPassword }), empty),
   'POST /auth/logout': route(empty, empty),
   'POST /auth/forgot': route(obj({ email }), empty),
@@ -244,11 +260,11 @@ export const api = {
   // `cursor` is the last answer's nextCursor, opaque to Web. It holds the entry's time at the database's full
   // precision and its id: entries of one transaction share their time.
   'GET /api/admin/audit': route(
-    obj({ cursor: str.max(200).optional(), limit: page.shape.limit, action: str.max(100).optional() }),
+    obj({ cursor: str.max(200).optional(), limit: page.shape.limit, action: auditAction.optional() }),
     obj({
       nextCursor: text.nullable(), // null on the last page
       // detail is the stored JSON as text.
-      entries: z.array(obj({ id, actorId: id, actorName: text.nullable(), action: text, target: text, detail: text, at: time })),
+      entries: z.array(obj({ id, actorId: id.nullable(), actorName: text.nullable(), action: auditAction, target: text, detail: text, at: time })),
     }),
   ),
   // An empty request reads the current settings.
@@ -359,7 +375,8 @@ export const api = {
   'GET /api/admin/slack': route(
     empty,
     obj({
-      workspaces: z.array(obj({ id, teamId: text, installedBy: text, createdAt: time, removedAt: time.nullable() })),
+      configured: z.boolean(), // is there a Slack app to install?
+      workspaces: z.array(obj({ id, teamId: text, name: text.nullable(), installedBy: text, createdAt: time, removedAt: time.nullable() })),
     }),
   ),
 

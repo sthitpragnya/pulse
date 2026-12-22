@@ -171,6 +171,15 @@ later ruling changed an earlier one, only the current rule is written here.
 
 - **R54 (Slack).** Reinstalling in the same organization updates the existing install. Only a workspace that is installed
   for another organization is reported as linked elsewhere.
+- **R58 (all).** Audit actions come only from `auditAction` in `src/contracts/api.ts`. `detail.name` holds the name of the
+  person, group, label, metric or connection at the time; a grant also stores who got it, on what and the level.
+  The actor is null only for something done outside Pulse, such as an uninstall inside Slack, with `detail.source`.
+- **R59 (Access).** `POST /auth/invite` returns the organization's name and the invited email for a valid token, and
+  not_found otherwise. `GET /auth/options` says whether Google sign-in is set up. Signing up again with an unconfirmed
+  email replaces its name and password and sends a new link; the old link stops working.
+- **R60 (Access, Task 17).** The caller's address is the socket's, or, with `env.proxyHops` = n above 0, the nth entry from
+  the right of `X-Forwarded-For`. Azure needs it set, or everyone would share one sign-in limit.
+- **R61 (Slack).** An install stores the workspace's name; `GET /api/admin/slack` returns it, and whether a Slack app is set up.
 - **R57 (Connectors, Pipeline).** `FetchSource` throws `SourceError` (`src/contracts/connector.ts`) when the reason may be
   shown. Pipeline stores that `reason` in `last_error`; for any other error it stores `Fetch failed` and logs the error.
   The route that creates or edits a rule refuses `for_minutes` on day and week metrics.

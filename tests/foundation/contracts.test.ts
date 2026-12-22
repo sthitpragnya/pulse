@@ -1,9 +1,10 @@
 import { SourceError } from '../../src/contracts/connector.ts';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { audit, Forbidden, NotFound, requireAdmin, requireLevel } from '../../src/contracts/access.ts';
-import { api, pathId } from '../../src/contracts/api.ts';
+import { api, auditAction, pathId } from '../../src/contracts/api.ts';
 import type { AppDeps } from '../../src/contracts/deps.ts';
 import { createApp } from '../../src/server/app.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
@@ -64,24 +65,24 @@ describe('audit', () => {
     );
 
   it('writes the organization of the transaction by itself (R5)', async () => {
-    await t.db.asOrg(p.org, (tx) => audit(tx, p.priya, 'test.detail', 'thing', { level: 2 }));
-    await t.db.asOrg(p.org, (tx) => audit(tx, p.priya, 'test.plain', 'thing'));
+    await t.db.asOrg(p.org, (tx) => audit(tx, p.priya, 'group.create', 'thing', { level: 2 }));
+    await t.db.asOrg(p.org, (tx) => audit(tx, p.priya, 'group.update', 'thing'));
     const base = { org_id: p.org, actor_person_id: p.priya, target: 'thing' };
-    expect(await rows('test.detail')).toEqual([{ ...base, detail: { level: 2 } }]);
-    expect(await rows('test.plain')).toEqual([{ ...base, detail: {} }]);
+    expect(await rows('group.create')).toEqual([{ ...base, detail: { level: 2 } }]);
+    expect(await rows('group.update')).toEqual([{ ...base, detail: {} }]);
   });
 
   it('rolls back with its transaction', async () => {
     const attempt = t.db.asOrg(p.org, async (tx) => {
-      await audit(tx, p.priya, 'test.rollback', 'thing');
+      await audit(tx, p.priya, 'group.delete', 'thing');
       throw new Error('undo');
     });
     await expect(attempt).rejects.toThrow('undo');
-    expect(await rows('test.rollback')).toEqual([]);
+    expect(await rows('group.delete')).toEqual([]);
   });
 
   it('refuses an actor of another organization', async () => {
-    await expect(t.db.asOrg(p.org, (tx) => audit(tx, p.outsider, 'test.foreign', 'thing'))).rejects.toThrow(/foreign key/);
+    await expect(t.db.asOrg(p.org, (tx) => audit(tx, p.outsider, 'label.create', 'thing'))).rejects.toThrow(/foreign key/);
   });
 });
 
@@ -125,6 +126,8 @@ const crud = (path: string, verbs = ['GET', 'POST', 'PATCH:id', 'DELETE:id']) =>
 
 const ROUTES = [
   ...['signup', 'verify', 'login', 'logout', 'forgot', 'reset', 'accept-invite', 'switch-org'].map((r) => `POST /auth/${r}`),
+  'POST /auth/invite',
+  'GET /auth/options',
   'GET /auth/google',
   'GET /auth/google/callback',
   'POST /api/orgs',
@@ -330,8 +333,9 @@ describe('audit page (R33)', () => {
   const { request } = api['GET /api/admin/audit'];
 
   it('takes an opaque cursor, and an action filter (R37)', () => {
-    const query = { cursor: `2026-12-22T00:00:00.123456Z_${randomUUID()}`, action: 'grant.create' };
+    const query = { cursor: `2026-12-22T00:00:00.123456Z_${randomUUID()}`, action: 'grant.add' };
     expect(request.parse({ ...query, limit: '50' })).toEqual({ ...query, limit: 50 });
+    expect(request.safeParse({ action: 'grant.create' }).success).toBe(false); // not on the list (R58)
     expect(request.parse({})).toEqual({});
     expect(request.safeParse({ before: '2026-12-22T00:00:00.000Z' }).success).toBe(false);
     const { response } = api['GET /api/admin/audit'];
@@ -352,7 +356,7 @@ describe('text that the database would refuse (R33)', () => {
     ['PATCH /api/metrics/:id', (s) => ({ description: s })],
     ['PATCH /api/metrics/:id', (s) => ({ synonyms: [s] })],
     ['GET /api/metrics', (s) => ({ q: s })],
-    ['GET /api/admin/audit', (s) => ({ action: s })],
+    ['GET /api/admin/audit', (s) => ({ cursor: s })],
     ['POST /api/admin/connections', (s) => ({ kind: 'generic', name: s, credentials: {} })],
     ['PATCH /api/admin/metrics/:id', (s) => ({ name: s })],
     ['POST /api/ask', (s) => ({ question: s, metricId: uuid })],
@@ -399,4 +403,17 @@ it('takes no invitation token on the Google sign-in address (R42)', () => {
 it('caps the reason a connector may show (R57)', () => {
   expect(new SourceError('permission denied').reason).toBe('permission denied');
   expect(new SourceError('x'.repeat(5000)).reason).toHaveLength(200);
+});
+
+it('knows every audit action the database writes itself (R58)', () => {
+  const sql = readFileSync(new URL('../../db/migrations/0002_access.sql', import.meta.url), 'utf8');
+  const written = [...sql.matchAll(/v_person, '([a-z]+\.[a-z]+)'/g)].map((m) => m[1]);
+  expect(written).toEqual(['org.create']);
+  for (const action of written) expect(auditAction.safeParse(action).success).toBe(true);
+});
+
+it('records what happened outside Pulse without naming a person (R58)', async () => {
+  await t.db.asOrg(p.org, (tx) => audit(tx, null, 'slack.uninstall', 'T1', { source: 'slack' }));
+  const rows = await t.db.asOrg(p.org, (tx) => tx.query("SELECT actor_person_id FROM audit_log WHERE action = 'slack.uninstall'"));
+  expect(rows).toEqual([{ actor_person_id: null }]);
 });

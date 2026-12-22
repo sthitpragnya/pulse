@@ -193,3 +193,10 @@ describe('log', () => {
     expect(out).not.toMatch(/leak-/);
   });
 });
+
+it('trusts proxies only when told how many (R60)', () => {
+  const hops = (value?: string) => loadEnv({ ...base, PULSE_PROXY_HOPS: value }).proxyHops;
+  expect(hops()).toBe(0);
+  expect(hops('1')).toBe(1);
+  for (const bad of ['', '-1', '1.5', '9', 'yes']) expect(() => hops(bad)).toThrow('PULSE_PROXY_HOPS');
+});

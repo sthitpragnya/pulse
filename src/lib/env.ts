@@ -56,6 +56,12 @@ function aiSettings(source: NodeJS.ProcessEnv) {
   };
 }
 
+/** How many proxies of ours sit in front. 0: the caller's address is the socket's, and X-Forwarded-For is ignored. */
+function proxyHops(value = '0'): number {
+  if (!/^[0-5]$/.test(value)) throw new Error('PULSE_PROXY_HOPS must be a whole number from 0 to 5');
+  return Number(value);
+}
+
 export function loadEnv(source: NodeJS.ProcessEnv = process.env) {
   const production = !isDev(source.NODE_ENV);
   const databaseUrl = source.DATABASE_URL;
@@ -71,6 +77,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env) {
     databaseUrl,
     devLogin,
     allowPrivateHosts,
+    proxyHops: proxyHops(source.PULSE_PROXY_HOPS),
     baseUrl: baseUrl(source.PULSE_BASE_URL, production),
     signupAllowlist: (source.PULSE_SIGNUP_ALLOWLIST ?? '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
     google: settings(source, { clientId: 'PULSE_GOOGLE_CLIENT_ID', clientSecret: 'PULSE_GOOGLE_CLIENT_SECRET' }),

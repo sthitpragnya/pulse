@@ -2,11 +2,12 @@ import type { Context } from 'hono';
 import type { z } from 'zod';
 import type { Tx } from '../lib/db.ts';
 import { log } from '../lib/log.ts';
-import { api, type apiError } from './api.ts';
+import { api, type apiError, type auditAction } from './api.ts';
 
 export type Level = 0 | 1 | 2 | 3;
 
 export type ErrorCode = z.infer<typeof apiError>['error'];
+export type AuditAction = z.infer<typeof auditAction>;
 
 /** app.ts turns these into `{ error: code, message? }`. `message` reaches the client, so it must be safe to show. */
 export class ApiError extends Error {
@@ -72,8 +73,8 @@ export async function requireAdmin(tx: Tx, personId: string): Promise<void> {
   if (!row!.admin) throw new Forbidden();
 }
 
-/** Only in asOrg. actorId is the signed-in person, never request input (R18). */
-export async function audit(tx: Tx, actorId: string, action: string, target: string, detail: object = {}): Promise<void> {
+/** Only in asOrg. actorId is the signed-in person, never request input (R18); null when nobody in Pulse did it. */
+export async function audit(tx: Tx, actorId: string | null, action: AuditAction, target: string, detail: object = {}): Promise<void> {
   await tx.query(
     'INSERT INTO audit_log (org_id, actor_person_id, action, target, detail) VALUES (app.current_org(), $1, $2, $3, $4)',
     [actorId, action, target, JSON.stringify(detail)],

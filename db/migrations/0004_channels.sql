@@ -2,6 +2,7 @@ CREATE TABLE slack_workspaces (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   org_id uuid NOT NULL,
   team_id text NOT NULL,
+  name text, -- as Slack gave it at install
   bot_token_encrypted bytea, -- null once wiped from a removed workspace
   installed_by uuid NOT NULL,
   removed_at timestamptz,
