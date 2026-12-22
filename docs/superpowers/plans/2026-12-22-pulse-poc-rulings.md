@@ -162,6 +162,9 @@ later ruling changed an earlier one, only the current rule is written here.
 
 **Connectors (Tasks 6 and 7)**
 - `lastError`, `statusReason` and a preview's `reason` never contain response bodies.
+- **R63.** A preview through the generic connector also returns `sample`: at most the first 4,000 characters of the
+  tool's reply, with every secret masked. It is null for other connectors and when no reply came. It is never stored,
+  logged or audited.
 - Warn before a restricted label is detached from a metric (also Tasks 5 and 15).
 
 **Pipeline (Tasks 8 and 9)**

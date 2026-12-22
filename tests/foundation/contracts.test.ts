@@ -417,3 +417,11 @@ it('records what happened outside Pulse without naming a person (R58)', async ()
   const rows = await t.db.asOrg(p.org, (tx) => tx.query("SELECT actor_person_id FROM audit_log WHERE action = 'slack.uninstall'"));
   expect(rows).toEqual([{ actor_person_id: null }]);
 });
+
+it('shows a short sample of the reply in a preview, whether or not a number was found (R63)', () => {
+  const { response } = api['POST /api/admin/preview'];
+  expect(response.safeParse({ ok: true, points: [], sample: '{"n":1}' }).success).toBe(true);
+  expect(response.safeParse({ ok: false, reason: 'No number at "n"', sample: '{}' }).success).toBe(true);
+  expect(response.safeParse({ ok: true, points: [], sample: null }).success).toBe(true); // no raw reply to show
+  expect(response.safeParse({ ok: true, points: [], sample: 'x'.repeat(4001) }).success).toBe(false);
+});

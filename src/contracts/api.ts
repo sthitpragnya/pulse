@@ -205,6 +205,9 @@ const askReply: z.ZodType<AskReply> = z.discriminatedUnion('kind', [
   obj({ kind: z.literal('refused'), text }),
 ]);
 
+/** The start of the tool's own reply, secrets masked, so an admin can find the path to the number (R63). */
+const sample = z.string().max(4000).nullable();
+
 const route = <Q extends z.ZodType, R extends z.ZodType>(request: Q, response: R) => ({ request, response });
 
 export const api = {
@@ -310,8 +313,8 @@ export const api = {
   'POST /api/admin/preview': route(
     obj({ connectionId: id, config: metricConfig, grain, rollup }),
     z.discriminatedUnion('ok', [
-      obj({ ok: z.literal(true), points: z.array(obj({ ts: time, value: z.number() })) }),
-      failure,
+      obj({ ok: z.literal(true), points: z.array(obj({ ts: time, value: z.number() })), sample }),
+      obj({ ...failure.shape, sample }),
     ]),
   ),
   'GET /api/admin/metrics': route(empty, obj({ metrics: z.array(adminMetric) })),
