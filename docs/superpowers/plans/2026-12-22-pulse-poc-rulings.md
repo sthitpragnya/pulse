@@ -212,6 +212,11 @@ later ruling changed an earlier one, only the current rule is written here.
   before the call, under a lock per organization, and corrected to the real cost afterwards; a process that dies
   mid-call leaves the booking in place.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
+- **R72 (Connectors, GA4).** Zero is a real value, so that an alert fires when sign-ups or clicks stop. A day counts as
+  reported when Google shows any event at all for it. On a reported day an event without a row is 0, and a ratio is 0
+  when only its numerator is missing; a ratio whose denominator is zero gives no point. A day that is not reported gives
+  no point, and neither does a missing row in a report Google marks as thresholded. An event Google has not seen in the
+  last 90 days is a `SourceError` that names the event, so a mistyped name never shows as 0.
 - **R56 (Task 17).** `docker-compose.yml` runs Postgres with `fsync=off`, for local development only. Production never uses
   that file for its database.
 
