@@ -311,6 +311,10 @@ later ruling changed an earlier one, only the current rule is written here.
   A generic connection that has never been tried says `Not tried yet`.
 - **R109 (Pipeline).** A rule's minutes are at most one year (525,600). A person may always remove their own alert, whatever
   level they have left.
+- **R110 (Web).** An admin form never undoes what another admin changed meanwhile: right before a save that deletes history or
+  widens access it reads the current state again, and asks again when the consequences have changed. After each save the form
+  holds the saved state. Putting a restricted label on a metric only narrows access, so it needs no question: the form says
+  beside the label which groups lose access, and that everyone does.
 - **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
   owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
