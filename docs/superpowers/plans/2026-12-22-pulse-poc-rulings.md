@@ -105,8 +105,9 @@ later ruling changed an earlier one, only the current rule is written here.
 
 - **R17, R19.** Stored time zones must be ones Postgres knows. `canonicalTimeZone` returns the current name for old ones
   that Node and browsers still report, and null for an unknown zone; call it before saving.
-- **R22.** A period for a `day` or `week` metric is resolved in the metric's zone, for an `instant` metric in the person's:
-  use `periodTimeZone`.
+- **R22.** A period is resolved in the metric's zone, whatever its grain, so that everybody and every path (Home, digest,
+  Ask, Slack, page) gives the same value for the same words. A person's own zone decides only when their digest arrives and
+  how a moment is written. When the two zones differ, an answer about a named day says the zone.
 - **R26.** `same-day-last-month` keeps the length of `last-7d`, `last-30d`, `this-week` and `last-week`: the end moves back
   a month and the wall-clock length stays.
 - **R62.** `today` and `last-24h` compared with a month earlier end at the same time of day, on the month's last day when
@@ -169,7 +170,6 @@ later ruling changed an earlier one, only the current rule is written here.
 
 **Pipeline (Tasks 8 and 9)**
 - `render` reads `last_error` in `asOrg`, after checking the recipient's level.
-- The log drops an error's `cause`; this must be fixed before the first live connection.
 
 **Web (Tasks 14 and 15)**
 - Special-case the `generic` connector: its secret names are free-form, so it has no fixed credential fields.
@@ -292,6 +292,10 @@ later ruling changed an earlier one, only the current rule is written here.
   records the grants that go with it. Audit times are when the change was made, not when its request began.
 - **R98 (Connectors, Web).** An admin's metric carries `hasOwner`, true when anyone can own it, through a grant of their own,
   a group or a label, as `app.metric_owners` says. Lists ask for all metrics in one query.
+- **R99 (all).** A metric that had an owner never loses the last one through a request about owners or grants to people: all
+  three routes answer 409 `conflict`. Every route that adds or removes an owner writes the same audit entries, in Access's
+  shape.
+- **R100 (Slack, Ask).** Access is checked again right before a delayed answer is posted.
 - **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
   owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
