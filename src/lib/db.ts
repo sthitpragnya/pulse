@@ -18,8 +18,45 @@ export const hhmm = (time: string): string => time.slice(0, 5);
 
 type Role = 'pulse_user' | 'pulse_org' | 'pulse_platform';
 
+// R103. The places add up to the pool, so whoever has one never waits for a connection. asPlatform has places of its
+// own because it may run inside asOrg; nothing else may nest, or a full share would wait for itself.
+const PER_ORG = 12; // with 9, corrections of Ask's bookings wait so long that a burst of questions reaches the monthly cap
+const ALL_ORGS = 30;
+const PLATFORM = 10;
+const WAIT_MS = 10_000;
+
+/** No place became free in time: too much is going on at once. */
+export class Busy extends Error {}
+
+/** Runs `fn` when fewer than `max` run under this key, first come, first served. */
+function createShares() {
+  const shares = new Map<string, { used: number; waiting: (() => void)[] }>();
+  return async function within<T>(key: string, max: number, fn: () => Promise<T>): Promise<T> {
+    const share = shares.get(key) ?? { used: 0, waiting: [] };
+    shares.set(key, share);
+    if (share.used < max) share.used++;
+    else
+      await new Promise<void>((resolve, reject) => {
+        const go = () => (clearTimeout(timer), resolve());
+        const timer = setTimeout(() => {
+          share.waiting.splice(share.waiting.indexOf(go), 1);
+          reject(new Busy('no database connection became free'));
+        }, WAIT_MS);
+        share.waiting.push(go);
+      });
+    try {
+      return await fn();
+    } finally {
+      const next = share.waiting.shift();
+      if (next) next(); // it takes over this place
+      else if (--share.used === 0) shares.delete(key);
+    }
+  };
+}
+
 export function createDb(url: string): Db {
-  const pool = new pg.Pool({ connectionString: url, connectionTimeoutMillis: 10_000 });
+  const pool = new pg.Pool({ connectionString: url, max: ALL_ORGS + PLATFORM, connectionTimeoutMillis: 10_000 });
+  const within = createShares();
   // Without a listener a dropped connection ends the process.
   pool.on('error', (error) => log.error('idle database connection failed', { error }));
   const ignore = () => {}; // the next query on the connection reports the failure
@@ -56,10 +93,23 @@ export function createDb(url: string): Db {
     }
   }
 
+  const asPlatform: Db['asPlatform'] = (fn) => within('platform', PLATFORM, () => run('pulse_platform', null, fn));
+  const inOrg = <T>(org: string, fn: () => Promise<T>) => within(org, PER_ORG, () => within('orgs', ALL_ORGS, fn));
+
+  const orgs = new Map<string, string>(); // by person, who never changes organization
+  async function orgOf(personId: string): Promise<string> {
+    const known = orgs.get(personId);
+    if (known) return known;
+    const [person] = await asPlatform((tx) => tx.query<{ org: string }>('SELECT org_id AS org FROM persons WHERE id = $1', [personId]));
+    if (person) orgs.set(personId, person.org);
+    return person?.org ?? personId;
+  }
+
   return {
-    asPerson: (personId, fn) => run('pulse_user', ['pulse.person_id', personId], fn),
-    asOrg: (orgId, fn) => run('pulse_org', ['pulse.org_id', orgId], fn),
-    asPlatform: (fn) => run('pulse_platform', null, fn),
+    asPerson: async (personId, fn) =>
+      inOrg(await orgOf(personId), () => run('pulse_user', ['pulse.person_id', personId], fn)),
+    asOrg: (orgId, fn) => inOrg(orgId, () => run('pulse_org', ['pulse.org_id', orgId], fn)),
+    asPlatform,
     close: () => pool.end(),
   };
 }

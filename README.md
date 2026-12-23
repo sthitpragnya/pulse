@@ -3,9 +3,9 @@
 Pulse connects the tools your teams already use and sends every metric to the people who own or follow it, on Slack.
 Anyone can ask for a number in plain language, and nobody sees a metric they were not given access to.
 
-> **Status: proof of concept, in development.** The parts below are built and tested, but they are not yet connected into
-> one running app, and there are no screens. Google, Slack, the AI model and email have only been simulated so far.
-> Do not use it with real data yet.
+> **Status: proof of concept, in development.** The parts below are built, tested and run together as a web server and a
+> worker, but there are no screens yet. Google, Slack, the AI model and email have only been simulated so far, and the web
+> server does not start in production, as there is no mail service. Do not use it with real data yet.
 
 ## What it does
 
@@ -38,7 +38,7 @@ npm run migrate
 npm run dev                     # web on http://localhost:5180, server on port 3100
 ```
 
-This starts the processes, but most requests fail until the parts are connected.
+This starts the web server, the worker and Vite. The API answers, but the page is empty until the screens are built.
 
 `PULSE_MASTER_KEY` encrypts the stored credentials of connected tools. If you lose it, they cannot be read again.
 
@@ -66,6 +66,7 @@ Leave a whole group out to turn that feature off. A group that is only partly se
 | `npm run check` | Type check and all tests. Postgres must be running. |
 | `npm run build` | Builds the web app into `dist/web` |
 | `npm run migrate` | Applies new database migrations |
+| `npm run seed-demo` | Fills an empty development database with an invented organization. To sign in to it, set `PULSE_DEV_LOGIN=1` in `.env`. |
 | `npm run start:web`, `npm run start:worker` | Start one process |
 
 ## Where things are

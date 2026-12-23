@@ -2,8 +2,8 @@ import { type Grain, type Point, SourceError } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { Tx } from '../lib/db.ts';
 import { log } from '../lib/log.ts';
+import { rollUp } from '../metrics/rollups.ts';
 import { notifyFailing } from './alerts.ts';
-import { rollUp } from './retention.ts';
 import { evaluateRules } from './rules.ts';
 
 const PER_CONNECTION = 4;

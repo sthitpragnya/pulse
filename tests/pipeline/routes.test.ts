@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { api } from '../../src/contracts/api.ts';
 import { evaluateRules } from '../../src/pipeline/rules.ts';
-import { rebuildRollups, rollUp } from '../../src/pipeline/retention.ts';
+import { rebuildRollups, rollUp } from '../../src/metrics/rollups.ts';
 import { spyDb, type Query } from './delivery.ts';
 import { testApp } from '../helpers/app.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';

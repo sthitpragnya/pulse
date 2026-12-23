@@ -128,8 +128,10 @@ export function createTools(
     const last = current.to.getTime() - ((metric.grain === 'week' ? 7 : 1) * 24 + 1) * 3_600_000;
     return {
       label: mark(current.label),
+      // An hour is a moment, so it is told in the reader's zone; a day is the metric's (R102).
+      hourly: by === 'hour',
       points: points.map((p) => ({
-        x: stamp(p.ts, metric.timeZone, by === 'day'),
+        x: stamp(p.ts, by === 'day' ? metric.timeZone : ctx.timeZone, by === 'day'),
         y: p.value,
         early: early && p.ts.getTime() >= last,
       })),
@@ -146,6 +148,7 @@ export function createTools(
       const metric = await getMetric(tx, input.metricId);
       if (!metric) return NOT_FOUND;
       const line = await series(tx, metric, input.period, input.granularity);
+      const zone = line.hourly && ctx.timeZone !== metric.timeZone ? ` (${ctx.timeZone})` : '';
       const about = named(metric);
       const period = periodRef(line.label, input.period);
       return {
@@ -153,9 +156,10 @@ export function createTools(
         period,
         // A point is not the period's value: its own time goes beside it (R86).
         points: line.points.map((p) => {
-          const time = ref(p.x);
+          const x = p.x + zone;
+          const time = ref(x);
           const needs = [about.nameRef, period.ref, time.ref];
-          return { time, value: value(p.y, metric.unit, { period: input.period, needs, metric: label(metric), part: markEarly(p.x, p.early) }) };
+          return { time, value: value(p.y, metric.unit, { period: input.period, needs, metric: label(metric), part: markEarly(x, p.early) }) };
         }),
       };
     },
@@ -227,14 +231,18 @@ export function createTools(
       const drawn: ChartSpec['series'] = [];
       const zones = new Set(metrics.map((m) => m.timeZone));
       let early = false;
+      let hourly = false;
       let said = name.replaceAll('-', ' ');
       for (const metric of metrics) {
         const { current, early: unfinished } = await periodOf(tx, metric, name, ctx);
         early ||= unfinished;
         if (zones.size === 1) said = current.label;
         let points: { x: string; y: number }[] = [];
-        if (kind === 'line') points = (await series(tx, metric, name)).points.map(({ x, y }) => ({ x, y }));
-        else if (kind === 'bar') {
+        if (kind === 'line') {
+          const line = await series(tx, metric, name);
+          hourly ||= line.hourly;
+          points = line.points.map(({ x, y }) => ({ x, y }));
+        } else if (kind === 'bar') {
           const earlier = comparisonPeriod(current, name, 'previous', metric.timeZone);
           const result = await compare(tx, metric.id, current, earlier);
           points = [
@@ -251,7 +259,7 @@ export function createTools(
         drawn.push({ label: label(metric), points });
       }
       // The names are cut, never the period and zone after them.
-      const zone = zones.size === 1 ? [...zones][0]! : 'several time zones';
+      const zone = hourly ? ctx.timeZone : zones.size === 1 ? [...zones][0]! : 'several time zones';
       const suffix = `, ${markEarly(name.replaceAll('-', ' '), early)} (${zone})`;
       const joined = metrics.map(label).join(', ');
       const room = MAX_TITLE - suffix.length;

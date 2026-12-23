@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { metricLink } from '../../src/contracts/paths.ts';
 import { deliverDue } from '../../src/pipeline/deliver.ts';
 import { queueDigests } from '../../src/pipeline/digests.ts';
-import { rollUp } from '../../src/pipeline/retention.ts';
+import { rollUp } from '../../src/metrics/rollups.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
 import { insert } from '../helpers/seed.ts';
 import { drop, env, fakeMessenger, rows, sendDeps, settings } from './delivery.ts';

@@ -6,6 +6,8 @@ import { render } from './render.ts';
 
 const AT_ONCE = 8;
 const SEND_TIMEOUT_MS = 20_000;
+// No send starts later than this in a run, so that the next one soon looks again for alerts, which go first.
+const START_MS = 15_000;
 // After the 1st, 2nd and 3rd failed attempt; the 4th is the last.
 const RETRY_MINUTES = [1, 5, 15];
 const ATTEMPTS = RETRY_MINUTES.length + 1;
@@ -162,7 +164,7 @@ async function deliverAll(deps: AppDeps, now: Date) {
   let next = 0;
   const blocked = new Set<string>();
   const lane = async () => {
-    while (next < due.length) {
+    while (next < due.length && performance.now() - started < START_MS) {
       const row = due[next++]!;
       if (blocked.has(row.org)) continue;
       // Claims are dated when made, not when the run began, or a long run's claims would look abandoned.

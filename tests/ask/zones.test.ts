@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createAsk } from '../../src/ask/answer.ts';
-import { rollUp } from '../../src/pipeline/retention.ts';
+import { rollUp } from '../../src/metrics/rollups.ts';
 import { render } from '../../src/pipeline/render.ts';
 import { testApp } from '../helpers/app.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';

@@ -348,7 +348,7 @@ describe('series and charts', () => {
       await tools.execute('make_chart', { kind, metricIds: [metricId], period });
       return tools.charts[0]!.title;
     };
-    expect(await title(own.live, 'line', 'today')).toMatch(/, today \(Asia\/Kolkata\)$/);
+    expect(await title(own.live, 'line', 'today')).toMatch(/, today \(America\/Los_Angeles\)$/); // hours, in the reader’s zone (R102)
     expect(await title(own.live, 'line', 'last-7d')).toMatch(/, last 7d \(Asia\/Kolkata\)$/); // day buckets
     expect(await title(own.daily, 'bar', 'last-week')).toMatch(/, last week \(Asia\/Kolkata\)$/);
     const long = await title(own.longName, 'bar', 'month-to-date');

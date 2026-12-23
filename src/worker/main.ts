@@ -1,14 +1,19 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { loadEnv } from '../lib/env.ts';
 import { log } from '../lib/log.ts';
+import { buildDeps } from '../server/deps.ts';
+import { createWorker } from './run.ts';
 
-const stop = new AbortController();
-for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => stop.abort());
-
-loadEnv();
+const worker = createWorker(buildDeps(loadEnv()));
+const tick = () => void worker.tick(new Date());
+const timer = setInterval(tick, 15_000);
+tick();
 log.info('worker started');
-while (!stop.signal.aborted) {
-  // Jobs arrive in later tasks and run here.
-  await sleep(1000, undefined, { signal: stop.signal }).catch(() => {}); // rejects only on abort
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.once(signal, async () => {
+    clearInterval(timer);
+    await worker.stop();
+    log.info('worker stopped');
+    process.exit(0); // whatever still runs has had its time
+  });
 }
-log.info('worker stopped');

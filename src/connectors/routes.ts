@@ -20,6 +20,7 @@ import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import type { Tx } from '../lib/db.ts';
 import { canonicalTimeZone, resolvePeriod } from '../metrics/periods.ts';
+import { rebuildRollups } from '../metrics/rollups.ts';
 import { mask } from './generic.ts';
 import {
   connectorCtx,
@@ -623,6 +624,7 @@ export function routes(deps: AppDeps): Hono {
       if (needsZone) requireZone(grain, zone);
 
       if (restarts) await restart(tx, id);
+      else if (rezoned) await rebuildRollups(tx, id, new Date()); // its points stay, their days do not (R95)
       // Read again at once, unless it is paused or archived.
       if (outdated)
         await tx.query(

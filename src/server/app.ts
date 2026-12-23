@@ -1,3 +1,4 @@
+import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { routes as access } from '../access/routes.ts';
@@ -5,6 +6,7 @@ import { routes as ask } from '../ask/routes.ts';
 import { routes as connectors } from '../connectors/routes.ts';
 import { ApiError, type ErrorCode } from '../contracts/access.ts';
 import type { AppDeps } from '../contracts/deps.ts';
+import { Busy } from '../lib/db.ts';
 import { log } from '../lib/log.ts';
 import { routes as pipeline } from '../pipeline/routes.ts';
 import { routes as slack } from '../slack/routes.ts';
@@ -22,10 +24,12 @@ const STATUS = {
   internal: 500,
 } as const satisfies Record<ErrorCode, number>;
 
-export function createApp(deps: AppDeps): Hono {
+/** `webDir`: the built pages. Without it there are none, as in development, where Vite serves them. */
+export function createApp(deps: AppDeps, webDir?: string): Hono {
   const app = new Hono();
   // Hono's default prints the raw error, which can carry row values or request headers.
-  app.onError((error, c) => {
+  app.onError((thrown, c) => {
+    const error = thrown instanceof Busy ? new ApiError('rate_limited', 'Too much is going on at once. Please try again.') : thrown;
     if (error instanceof ApiError) {
       if (error.code === 'internal') log.error('request failed', { error });
       return c.json({ error: error.code, ...(error.shown && { message: error.shown }) }, STATUS[error.code]);
@@ -40,5 +44,11 @@ export function createApp(deps: AppDeps): Hono {
   app.notFound((c) => c.json({ error: 'not_found' }, 404));
   app.get('/healthz', (c) => c.json({ ok: true }));
   for (const routes of [access, connectors, pipeline, slack, ask]) app.route('/', routes(deps));
+  if (webDir) {
+    const page = serveStatic({ root: webDir, path: 'index.html' });
+    app.get('*', serveStatic({ root: webDir }), (c, next) =>
+      /^\/(api|auth|slack|assets)(\/|$)/.test(c.req.path) ? next() : page(c, next),
+    );
+  }
   return app;
 }
