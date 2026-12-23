@@ -28,6 +28,7 @@ export function SignOut() {
 function Digest({ me, refresh }: { me: Me; refresh: () => void }) {
   const action = useAction();
   const [saved, setSaved] = useState<string>();
+  const [was, setWas] = useState<{ digestTime: string; timeZone: string }>(me.person);
   return (
     <section className="sec">
       <h2>Daily digest</h2>
@@ -36,7 +37,11 @@ function Digest({ me, refresh }: { me: Me; refresh: () => void }) {
         send={({ digestTime, timeZone }) => {
           setSaved(undefined);
           void action.run(async () => {
-            const now = await call('PATCH /api/me/settings', { digestTime: digestTime!, timeZone: timeZone! });
+            const now = await call('PATCH /api/me/settings', {
+              ...(digestTime !== was.digestTime && { digestTime }),
+              ...(timeZone !== was.timeZone && { timeZone }),
+            });
+            setWas(now);
             setSaved(`Saved.${me.slackLinked ? ` Next digest ${nextDigest(now)}.` : ''}`);
             refresh();
           });

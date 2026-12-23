@@ -1,6 +1,6 @@
 // What an owner may change on the metric page (PRD 3 and 8), and what must not outlive a session or an access.
 import type { Page } from '@playwright/test';
-import { act, checkScreen, type Company, expect, heading, main, refuse, test } from './fixtures.ts';
+import { act, checkScreen, type Company, expect, heading, main, refuse, tabTo, test } from './fixtures.ts';
 
 const owner = (page: Page, name: string) => page.getByRole('group', { name: 'Owners' }).getByRole('checkbox', { name });
 const save = (page: Page) => page.getByRole('button', { name: 'Save changes' });
@@ -85,6 +85,71 @@ test.describe('an owner edits the metric', () => {
     await owner(page, 'Dev').uncheck();
     await save(page).click();
     await expect(page.getByRole('status').filter({ hasText: /Still an owner through a group or label.*Dev/ })).toBeVisible();
+  });
+
+  test('only what was changed is sent, so another owner\'s words stay', async ({ page, co }) => {
+    await edit(page, co);
+    await co.sql("UPDATE metrics SET description = 'Newer words', synonyms = '{joiners}' WHERE id = $1", [co.metrics.signups]);
+    await owner(page, 'Dev').check();
+    await save(page).click();
+    await expect(main(page)).toContainText('Newer words');
+    expect(await co.sql('SELECT description, synonyms FROM metrics WHERE id = $1', [co.metrics.signups])).toEqual([
+      { description: 'Newer words', synonyms: ['joiners'] },
+    ]);
+    expect(await owners(co)).toEqual(['Dev', 'Maya']);
+  });
+
+  test('a save that stops half-way names what was saved', async ({ page, co }) => {
+    await edit(page, co);
+    await page.getByLabel('What it means').fill('Accounts created, once each.');
+    await owner(page, 'Dev').check();
+    await co.sql("UPDATE persons SET status = 'removed' WHERE id = $1", [co.people.dev]);
+    await save(page).click();
+    await expect(page.getByRole('alert')).toContainText('Saved: what it means. Not saved: Dev as an owner.');
+    await expect(page.getByRole('alert')).not.toContainText(/nothing was saved/i);
+    await expect(main(page)).toContainText('Accounts created, once each.');
+  });
+
+  test('an owner is found among hundreds, by keyboard', async ({ page, co, db }) => {
+    const accounts = await db.asPlatform((tx) =>
+      tx.query<{ id: string }>(`INSERT INTO accounts (email, name) SELECT $1 || n, 'x' FROM generate_series(1, 500) n RETURNING id`, [`${co.tag}-`]),
+    );
+    await co.sql(
+      `INSERT INTO persons (org_id, account_id, email, name, status)
+       SELECT app.current_org(), id, 'p' || n || '@crowd.test', 'Person ' || n, 'active' FROM unnest($1::uuid[]) WITH ORDINALITY a(id, n)`,
+      [accounts.map((a) => a.id)],
+    );
+    await edit(page, co);
+    const all = page.getByRole('group', { name: 'Owners' }).getByRole('checkbox');
+    expect(await all.count()).toBeLessThanOrEqual(10);
+    await checkScreen(page);
+    const search = page.getByLabel('Find a person');
+    await tabTo(page, search);
+    await page.keyboard.type('PERSON 499');
+    await expect(all).toHaveCount(2); // Maya stays: she is an owner
+    await page.keyboard.press('Enter'); // does not send the form
+    await tabTo(page, owner(page, 'Person 499'));
+    await page.keyboard.press('Space');
+    await search.fill('p77@crowd');
+    await expect(all).toHaveCount(3); // and so does whoever was just chosen
+    await search.fill('nobody at all');
+    await expect(page.getByText('Nobody else matches')).toBeVisible();
+    await save(page).click();
+    await expect(main(page)).toContainText(/Owners:\s*Maya, Person 499/);
+  });
+
+  test('the focus is never lost: after Cancel, and after a refusal', async ({ page, co }) => {
+    await edit(page, co);
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await expect(heading(page, 'Signups')).toBeFocused();
+    await page.getByRole('button', { name: 'Edit metric' }).click();
+    await owner(page, 'Maya').uncheck();
+    await owner(page, 'Dev').check();
+    await refuse(page, /\/owners\/[^/]+$/, 409, { error: 'conflict', message: 'Another change is still running.' }, 'PUT');
+    await save(page).click();
+    await page.getByRole('button', { name: 'Stop owning it and save' }).click();
+    await expect(page.getByRole('alert')).toContainText('still running');
+    await expect(save(page)).toBeFocused();
   });
 
   test('an ownership that ended meanwhile is explained, and the form is gone', async ({ page, co }) => {

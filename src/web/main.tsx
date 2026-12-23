@@ -1,10 +1,10 @@
-import { type ComponentType, useEffect } from 'react';
+import { Component, type ComponentType, type ReactNode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { call, session } from './api.ts';
 import { type Account, ADMIN, type Me, Shell } from './components/Shell.tsx';
-import { Head, LoadError, Loading, NotAvailable } from './components/ui.tsx';
-import { useLoad } from './hooks.ts';
-import { joining, onSessionChanged, Redirect, usePath } from './nav.tsx';
+import { Head, Kept, LoadError, Loading, NotAvailable } from './components/ui.tsx';
+import { Checked, useLoad } from './hooks.ts';
+import { joining, onSessionChanged, Redirect, sessionChanged, usePath } from './nav.tsx';
 import { paths } from '../contracts/paths.ts';
 import { AcceptInvite } from './screens/AcceptInvite.tsx';
 import { Ask } from './screens/Ask.tsx';
@@ -43,11 +43,24 @@ async function whoIsHere(signal: AbortSignal): Promise<Account> {
 }
 
 function SignedIn({ path }: { path: string }) {
-  const { data: account, error, again, refresh } = useLoad(whoIsHere, []);
+  const { data, kept, error, again, refresh, retry } = useLoad(whoIsHere, []);
+  const account = data ?? kept;
+  const who = account && (account.person?.id ?? account.email);
   useEffect(() => {
     session.lost = again;
-    return onSessionChanged(again);
+    // The account first: only when it is still the same person does the page read its numbers again (R105).
+    const look = () => void (document.visibilityState === 'visible' && refresh());
+    const timer = setInterval(look, 5 * 60_000);
+    document.addEventListener('visibilitychange', look);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', look);
+    };
   }, []);
+  useEffect(() => {
+    if (who) sessionChanged(who); // a Google sign-in comes back here without a word to the other tabs
+    return onSessionChanged((now) => now !== who && again());
+  }, [who]);
   if (error?.code === 'unauthenticated') return <Redirect to={paths.login} next={path} />;
   if (!account) {
     return (
@@ -62,9 +75,22 @@ function SignedIn({ path }: { path: string }) {
   const me: Me = { ...account, person: account.person };
   return (
     <Shell path={path} me={me} key={me.person.id}>
-      <Screen path={path} me={me} reload={{ refresh, again }} />
+      <Kept load={{ data, error, retry }} title="Pulse" what="your account">
+        <Checked value={account}>
+          <Boundary key={path}><Screen path={path} me={me} reload={{ refresh, again }} /></Boundary>
+        </Checked>
+      </Kept>
     </Shell>
   );
+}
+
+/** Without it, an error while drawing one page would leave the whole window empty. */
+class Boundary extends Component<{ children: ReactNode }, { broken?: true }> {
+  override state: { broken?: true } = {};
+  static getDerivedStateFromError = () => ({ broken: true });
+  override render() {
+    return this.state.broken ? <><Head title="Pulse" /><LoadError what="This page" again={() => location.reload()} /></> : this.props.children;
+  }
 }
 
 function Screen({ path, ...props }: { path: string } & ScreenProps) {

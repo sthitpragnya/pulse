@@ -87,11 +87,13 @@ main{flex:1 1 0;min-width:0;padding:36px clamp(16px,3vw,44px) 48px;display:flex;
 .key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:15px}.key span{display:inline-flex;align-items:center;gap:6px}.key i{width:12px;height:12px;border-radius:3px;flex:none}
 summary{cursor:pointer;color:var(--link);min-height:24px}
 .set{border:0;margin:0;padding:0;min-width:0}.set legend{font-weight:600;font-size:15px;padding:0;margin-bottom:4px}
+.set .form{margin-bottom:8px}
 .cks{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:0 16px}
 dialog{border:1px solid var(--card);border-radius:10px;padding:24px;max-width:480px;width:calc(100% - 32px);color:inherit}
 dialog::backdrop{background:rgba(36,19,41,.55)}
 .text{white-space:pre-line}
 .tight{gap:16px}
+[hidden]{display:none!important}.kept{display:contents}
 .hide{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 @media(max-width:760px){
 .app{flex-direction:column}

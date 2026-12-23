@@ -550,7 +550,7 @@ test.describe('metric page', () => {
     await expect(act(page, /^Edit.*No update for 6 hours/)).toHaveCount(0);
     await page.getByRole('button', { name: 'Add my alert' }).click();
     await page.getByLabel(/^Tell me when/).selectOption('above');
-    await page.getByRole('spinbutton', { name: 'Support tickets opened' }).fill('150');
+    await page.getByRole('textbox', { name: 'Support tickets opened' }).fill('150');
     await page.getByRole('button', { name: 'Save my alert' }).click();
     const mine = main(page).getByText(/Above 150/);
     await expect(mine).toBeVisible();
@@ -567,7 +567,7 @@ test.describe('metric page', () => {
     await page.goto(co.page('ctr'));
     await page.getByRole('button', { name: 'Add my alert' }).click();
     await page.getByLabel(/^Tell me when/).selectOption('below');
-    await page.getByRole('spinbutton', { name: 'Click-through' }).fill('2.5');
+    await page.getByRole('textbox', { name: 'Click-through' }).fill('2.5');
     await page.getByRole('button', { name: 'Save my alert' }).click();
     await expect(main(page)).toContainText('Below 2.5%');
     expect(await co.sql('SELECT threshold FROM rules WHERE person_id = $1', [co.people.maya])).toEqual([{ threshold: 0.025 }]);
@@ -578,7 +578,7 @@ test.describe('metric page', () => {
     await page.goto(co.page('tickets'));
     await refuse(page, /\/rules$/, 409, { error: 'conflict', message: 'Another change is still running. Please try again.' }, 'POST');
     await page.getByRole('button', { name: 'Add my alert' }).click();
-    const number = page.getByRole('spinbutton', { name: 'Support tickets opened' });
+    const number = page.getByRole('textbox', { name: 'Support tickets opened' });
     await number.fill('150');
     await page.getByRole('button', { name: 'Save my alert' }).click();
     await expect(alertBox(page)).toContainText('Another change is still running. Please try again.');
@@ -853,7 +853,7 @@ test.describe('every screen', () => {
     await page.keyboard.press('Enter');
     await tabTo(page, page.getByRole('button', { name: 'Add my alert' }));
     await page.keyboard.press('Enter');
-    await tabTo(page, page.getByRole('spinbutton', { name: 'Activation rate' }));
+    await tabTo(page, page.getByRole('textbox', { name: 'Activation rate' }));
     await page.keyboard.type('40');
     await tabTo(page, page.getByRole('button', { name: 'Save my alert' }));
     await page.keyboard.press('Enter');

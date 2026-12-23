@@ -1,20 +1,32 @@
 import { useRef, useState } from 'react';
 import { call, type Failure, type Reply } from '../api.ts';
-import { Failed, Fire, Form, Submit } from '../components/ui.tsx';
+import { Failed, Field, Fire, Form, Submit } from '../components/ui.tsx';
 import { capital, condition, fromTyped, type Op, toTyped, typedIn } from '../format.ts';
 import { useAction } from '../hooks.ts';
+import { duration } from '../../metrics/format.ts';
 import type { Rule, Shown } from './Metric.tsx';
 
-const Amount = ({ label, name = 'number', ...input }: { label: string; name?: string; defaultValue?: string; min?: number; step?: string }) => (
-  <label className="f">
-    {label}
-    <input type="number" name={name} step="any" required {...input} />
-  </label>
+/** Not type=number, which drops a decimal comma without a word: 1184,5 would be saved as 11845. */
+const Amount = ({ label, defaultValue }: { label: string; defaultValue?: string }) => (
+  <Field
+    label={label}
+    name="number"
+    inputMode="decimal"
+    pattern="-?(\d+(\.\d*)?|\.\d+)(e-\d+)?"
+    title="A plain number, such as 1184.5"
+    maxLength={40}
+    required
+    defaultValue={defaultValue}
+  />
+);
+// shortcut: a year at most, checked here only; the contract could say it for every caller.
+const Minutes = ({ label, ...input }: { label: string; min: number; defaultValue: number | string }) => (
+  <Field label={label} name="minutes" type="number" step="1" max={525_600} required {...input} />
 );
 /** When a value is judged: a day or week once it is over, a reading at once. */
 const judged = (metric: Shown) => (metric.grain === 'instant' ? '' : `finished ${metric.grain}`);
 
-export function AddMyAlert({ metric: m, done, lost }: { metric: Shown; done: (said: string) => void; lost: (e: Failure) => void }) {
+export function AddMyAlert({ metric: m, done, lost }: { metric: Shown; done: (said: string, here: boolean) => void; lost: (e: Failure) => void }) {
   const action = useAction(lost);
   return (
     <section className="tint sec" aria-label="Add my alert">
@@ -27,7 +39,7 @@ export function AddMyAlert({ metric: m, done, lost }: { metric: Shown; done: (sa
               { kind: 'threshold', op: op as Op, threshold: fromTyped(number!, m.unit), forMinutes: 0, personal: true },
               { path: { id: m.id } },
             );
-            done('Your alert is saved.');
+            done('Your alert is saved.', action.here());
           })
         }
       >
@@ -46,7 +58,7 @@ export function AddMyAlert({ metric: m, done, lost }: { metric: Shown; done: (sa
 const KINDS = { '<': 'goes below', '>': 'goes above', '<=': 'is at or below', '>=': 'is at or above', stale: 'has not updated' };
 
 function RuleForm({ metric: m, rule, close, saved, lost }: {
-  metric: Shown; rule: Rule | undefined; close: () => void; saved: () => void; lost: (e: Failure) => void;
+  metric: Shown; rule: Rule | undefined; close: () => void; saved: (here: boolean) => void; lost: (e: Failure) => void;
 }) {
   const action = useAction(lost);
   const [kind, setKind] = useState<Op | 'stale'>(!rule ? '<' : rule.kind === 'stale' ? 'stale' : rule.op);
@@ -58,7 +70,7 @@ function RuleForm({ metric: m, rule, close, saved, lost }: {
         : { kind: 'threshold' as const, op: kind, threshold: fromTyped(number!, m.unit), forMinutes: Number(minutes) };
       if (rule) await call('PATCH /api/metrics/:id/rules/:ruleId', input, { path: { id: m.id, ruleId: rule.id } });
       else await call('POST /api/metrics/:id/rules', { ...input, personal: false }, { path: { id: m.id } });
-      saved();
+      saved(action.here());
     });
   return (
     <Form send={send}>
@@ -70,12 +82,12 @@ function RuleForm({ metric: m, rule, close, saved, lost }: {
           </select>
         </label>
         {kind === 'stale' ? (
-          <Amount key="stale" label="For, in minutes" name="minutes" min={1} step="1" defaultValue={rule?.kind === 'stale' ? String(rule.staleMinutes) : ''} />
+          <Minutes key="stale" label="For, in minutes" min={1} defaultValue={rule?.kind === 'stale' ? rule.staleMinutes : ''} />
         ) : (
           <>
             <Amount key="limit" label={`Number${typedIn(m.unit)}`} defaultValue={limit ? toTyped(limit.threshold, m.unit) : ''} />
             {m.grain === 'instant' && (
-              <Amount label="For at least, in minutes" name="minutes" min={0} step="1" defaultValue={String(limit?.forMinutes ?? 0)} />
+              <Minutes label="For at least, in minutes" min={0} defaultValue={limit?.forMinutes ?? 0} />
             )}
           </>
         )}
@@ -100,14 +112,15 @@ export function Rules({ metric: m, rules, alerts, refresh, lost }: {
     setEditing(undefined);
     heading.current!.focus();
   };
-  const saved = () => {
-    close();
+  const saved = (here: boolean) => {
+    if (here) close();
     refresh();
   };
-  const remove = (rule: Rule) =>
+  const remove = (rule: Rule, button: HTMLElement) =>
     removing.run(async () => {
       await call('DELETE /api/metrics/:id/rules/:ruleId', {}, { path: { id: m.id, ruleId: rule.id } });
-      saved();
+      if (document.activeElement === button) heading.current!.focus();
+      refresh();
     });
   const form = (rule?: Rule) => <RuleForm key={rule?.id ?? 'new'} metric={m} rule={rule} close={close} saved={saved} lost={lost} />;
   // An alert keeps the condition it fired on, so an edited rule is not the one firing (R90).
@@ -119,17 +132,17 @@ export function Rules({ metric: m, rules, alerts, refresh, lost }: {
       {rules.map((rule) => {
         if (editing === rule.id) return form(rule);
         const name = capital(condition(rule, m.unit));
-        const lasting = rule.kind === 'threshold' && rule.forMinutes > 0 && ` for ${rule.forMinutes} minutes`;
+        const lasting = rule.kind === 'threshold' && rule.forMinutes > 0 && ` for ${duration(rule.forMinutes)}`;
         return (
           <div key={rule.id}>
             <p>
               <strong>{name}</strong>{lasting}{rule.kind === 'threshold' && judged(m) && ` on a ${judged(m)}`}.{' '}
               {rule.personal ? 'Goes to you only.' : 'Goes to owners.'} {firing(rule) && <Fire>Firing</Fire>}
             </p>
-            {(rule.personal || m.level === 3) && (
+            {m.level >= (rule.personal ? 2 : 3) && (
               <div className="acts tight">
                 {!rule.personal && <button type="button" className="lnk" aria-label={`Edit rule: ${name}`} onClick={() => setEditing(rule.id)}>Edit</button>}
-                <button type="button" className="lnk" aria-label={`Remove ${rule.personal ? 'my alert' : 'rule'}: ${name}`} onClick={() => remove(rule)}>Remove</button>
+                <button type="button" className="lnk" aria-label={`Remove ${rule.personal ? 'my alert' : 'rule'}: ${name}`} aria-disabled={removing.busy} onClick={(e) => remove(rule, e.currentTarget)}>Remove</button>
               </div>
             )}
           </div>

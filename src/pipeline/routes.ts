@@ -59,7 +59,7 @@ async function withFigures(tx: Tx, metrics: Listed[]) {
 function alerts(tx: Tx, metricIds: string[], firingOnly: boolean) {
   return tx.query(
     `SELECT a.id, m.id AS "metricId", m.name AS "metricName", r.kind, a.state, a.fired_at AS "firedAt",
-       a.resolved_at AS "resolvedAt", a.value,
+       a.resolved_at AS "resolvedAt", a.value, m.unit,
        a.op, a.threshold, a.stale_minutes AS "staleMinutes"
      FROM alerts a JOIN rules r ON r.id = a.rule_id JOIN metrics m ON m.id = r.metric_id
      WHERE (m.id = ANY($1::uuid[]) OR (r.person_id = app.current_person() AND $2))
@@ -154,9 +154,10 @@ export function routes(deps: AppDeps): Hono {
     const id = param(c, 'id');
     const seen = await deps.db.asPerson(c.get('personId'), async (tx) => {
       const m = await visible(tx, id);
-      const { current } = (await withFigures(tx, [m]))[0]!;
+      const [figure] = await withFigures(tx, [m]);
+      if (!figure) throw new NotFound();
       return {
-        metric: { ...current, synonyms: m.synonyms, sourceUrl: m.sourceUrl },
+        metric: { ...figure.current, synonyms: m.synonyms, sourceUrl: m.sourceUrl },
         alerts: await alerts(tx, [id], false),
       };
     });
@@ -184,10 +185,10 @@ export function routes(deps: AppDeps): Hono {
       const now = new Date();
       const period = resolvePeriod(query.period, metric.timeZone, now);
       const [status] = await statuses(tx, [{ id, until: period.to }], now);
-      return {
-        period: { ...period, label: markEarly(period.label, status!.early) },
-        points: await getSeries(tx, id, period, query.granularity),
-      };
+      const points = await getSeries(tx, id, period, query.granularity, now);
+      // Each query looks again, so the access can end between two of them.
+      if (!status || !points) throw new NotFound();
+      return { period: { ...period, label: markEarly(period.label, status.early) }, points };
     });
     return reply(c, 'GET /api/metrics/:id/series', data);
   });

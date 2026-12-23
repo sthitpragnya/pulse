@@ -67,34 +67,47 @@ END`;
 // $6 the metric's rollup.
 const COMBINED = combinedBy('$6');
 
+/**
+ * SQL: these points of the metric $1, each with whether it is still early (R104): the day or week it stands for has not
+ * settled, or was last read before it had. An instant metric's stands for `span`.
+ */
+const withEarly = (points: string, span: string, now: string) => `
+  SELECT p.ts, p.value, ${earlySql('e.until', now)} AS early
+  FROM (${points}) p JOIN metrics m ON m.id = $1 CROSS JOIN LATERAL (
+    SELECT CASE WHEN m.grain = 'instant' AND ${span} < interval '1 day' THEN p.ts + ${span}
+      ELSE ((p.ts AT TIME ZONE m.time_zone)::date + CASE m.grain WHEN 'week' THEN 7 ELSE 1 END)::timestamp AT TIME ZONE m.time_zone
+    END AS until) e
+  ORDER BY p.ts`;
+
 export async function getSeries(
   tx: Tx,
   metricId: string,
   p: Period,
   granularity: 'raw' | 'hour' | 'day',
-): Promise<Point[] | null> {
+  now = new Date(),
+): Promise<(Point & { early: boolean })[] | null> {
   const metric = await getMetric(tx, metricId);
   if (!metric) return null;
   const range = [metricId, p.from, p.to];
   if (granularity === 'raw') {
-    return tx.query<Point>('SELECT ts, value FROM datapoints WHERE metric_id = $1 AND ts >= $2 AND ts < $3 ORDER BY ts', range);
+    const points = 'SELECT ts, value FROM datapoints WHERE metric_id = $1 AND ts >= $2 AND ts < $3';
+    return tx.query(withEarly(points, "interval '0'", '$4::timestamptz'), [...range, now]);
   }
   if (granularity === 'day') {
-    return tx.query<Point>(
-      `${PARTS} SELECT date_trunc('day', ts, $4) AS ts, ${COMBINED} AS value FROM parts GROUP BY 1 ORDER BY 1`,
-      [...range, metric.timeZone, RAW_RETENTION_DAYS, metric.rollup],
+    return tx.query(
+      withEarly(`${PARTS} SELECT date_trunc('day', ts, $4) AS ts, ${COMBINED} AS value FROM parts GROUP BY 1`, "interval '1 day'", '$7::timestamptz'),
+      [...range, metric.timeZone, RAW_RETENTION_DAYS, metric.rollup, now],
     );
   }
   // Hours come from raw points only. Subtracting the minutes keeps both runs of a repeated hour apart.
-  return tx.query<Point>(
-    `WITH parts AS (
-       SELECT ts, value AS sum, 1 AS count, value AS last, value AS max,
-         ts - ((ts AT TIME ZONE $4) - date_trunc('hour', ts AT TIME ZONE $4)) AS hour
-       FROM datapoints WHERE metric_id = $1 AND ts >= $2 AND ts < $3
-     )
-     SELECT hour AS ts, ${combinedBy('$5')} AS value FROM parts GROUP BY hour ORDER BY hour`,
-    [...range, metric.timeZone, metric.rollup],
-  );
+  const hours = `
+    WITH parts AS (
+      SELECT ts, value AS sum, 1 AS count, value AS last, value AS max,
+        ts - ((ts AT TIME ZONE $4) - date_trunc('hour', ts AT TIME ZONE $4)) AS hour
+      FROM datapoints WHERE metric_id = $1 AND ts >= $2 AND ts < $3
+    )
+    SELECT hour AS ts, ${combinedBy('$5')} AS value FROM parts GROUP BY hour`;
+  return tx.query(withEarly(hours, "interval '1 hour'", '$6::timestamptz'), [...range, metric.timeZone, metric.rollup, now]);
 }
 
 export async function summarize(

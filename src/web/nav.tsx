@@ -7,6 +7,7 @@ let moved = false;
 /** The next heading drawn takes the focus: a new page starts there, and so does one whose controls went away. */
 export const focusHeading = () => void (moved = true);
 export function takeFocus(heading: HTMLElement) {
+  if (!heading.checkVisibility()) return; // its page is only kept, for later
   if (moved) heading.focus({ preventScroll: true });
   moved = false;
 }
@@ -38,6 +39,7 @@ export function Link({ to, ...props }: { to: string } & Omit<ComponentProps<'a'>
       onClick={(e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // a new tab or window, as anywhere
         e.preventDefault();
+        dropToken(); // whoever leaves a link's page on purpose is done with the link
         go(to);
       }}
     />
@@ -73,9 +75,10 @@ export const joining = {
 };
 
 const tabs = new BroadcastChannel('pulse');
-/** All tabs share one session: the others must drop what they show when it changes. */
-export const sessionChanged = () => tabs.postMessage('session');
-export const onSessionChanged = (then: () => void) => {
-  tabs.addEventListener('message', then);
-  return () => tabs.removeEventListener('message', then);
+/** All tabs share one session: the others must drop what they show, unless it is the same person's (`who`). */
+export const sessionChanged = (who = '') => tabs.postMessage(who);
+export const onSessionChanged = (then: (who: string) => void) => {
+  const listen = (e: MessageEvent<string>) => then(e.data);
+  tabs.addEventListener('message', listen);
+  return () => tabs.removeEventListener('message', listen);
 };

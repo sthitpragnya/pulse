@@ -1,6 +1,7 @@
 // The small parts every screen is made of.
-import { type ComponentProps, type ReactNode, useEffect, useId, useRef } from 'react';
+import { type ComponentProps, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { type Failure, words } from '../api.ts';
+import { capital, nameOf } from '../format.ts';
 import type { Action } from '../hooks.ts';
 import { focusHeading, Link, takeFocus } from '../nav.tsx';
 import { paths } from '../../contracts/paths.ts';
@@ -50,6 +51,20 @@ export const LoadError = ({ what, again }: { what: string; again: () => void }) 
     <div>
       <button type="button" className="bt2" onClick={() => { focusHeading(); again(); }}>Try again</button>
     </div>
+  </>
+);
+/**
+ * A page that was loaded before. While that cannot be confirmed its numbers are hidden (R105), but the page stays, so that
+ * nothing typed in it is lost.
+ */
+export const Kept = ({ load, title, what, children }: {
+  load: { data?: unknown; error?: Failure | undefined; retry: () => void }; title: string; what: string; children: ReactNode;
+}) => (
+  <>
+    {load.data === undefined && (load.error
+      ? <><Head title={title} /><LoadError what={capital(what)} again={load.retry} /></>
+      : <Loading what={what} />)}
+    <div className="kept" hidden={load.data === undefined}>{children}</div>
   </>
 );
 export const Failed = ({ error, own }: { error: Failure | undefined; own?: Parameters<typeof words>[1] }) =>
@@ -126,6 +141,54 @@ export const Form = ({ send, ...form }: FormProps) => (
   />
 );
 
+type Person = { id: string; name: string | null; email: string };
+const SHORT = 8;
+/** Ticks people, as checkboxes called `name`. Those ticked now or at first are always listed, of the others the first who match. */
+export function People({ legend, name, people, first, children }: {
+  legend: string; name: string; people: Person[]; /** Ids. */ first: string[]; children?: ReactNode;
+}) {
+  const [q, setQ] = useState('');
+  const [ticked, setTicked] = useState(new Set(first));
+  const typed = q.trim().toLowerCase();
+  const fixed = (p: Person) => first.includes(p.id) || ticked.has(p.id);
+  const others = people.filter((p) => !fixed(p));
+  const found = others.filter((p) => `${p.name ?? ''} ${p.email}`.toLowerCase().includes(typed));
+  const listed = new Set(found.slice(0, SHORT));
+  const tick = (id: string) => {
+    const next = new Set(ticked);
+    if (!next.delete(id)) next.add(id);
+    setTicked(next);
+  };
+  return (
+    <fieldset className="set">
+      <legend>{legend}</legend>
+      {(q || others.length > SHORT) && (
+        <div className="form">
+          <Field
+            label="Find a person"
+            type="search"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && e.preventDefault()} // it would send the form around it
+          />
+        </div>
+      )}
+      <div className="cks">
+        {people.filter((p) => fixed(p) || listed.has(p)).map((p) => (
+          <label className="ck" key={p.id}>
+            <input type="checkbox" name={name} value={p.id} checked={ticked.has(p.id)} onChange={() => tick(p.id)} />
+            <span>{nameOf(p)}{p.name && <><br /><span className="mut">{p.email}</span></>}</span>
+          </label>
+        ))}
+      </div>
+      <p role="status" className="mut">
+        {q && !found.length ? 'Nobody else matches.' : found.length > SHORT && `${found.length - SHORT} more. Type a name or email to find them.`}
+      </p>
+      {children}
+    </fieldset>
+  );
+}
+
 /** Asks before something that cannot simply be undone. */
 export function Confirm({ title, children, yes, no, onYes, onNo }: {
   title: string; children: ReactNode; yes: string; no: string; onYes: () => void; onNo: () => void;
@@ -143,7 +206,7 @@ export function Confirm({ title, children, yes, no, onYes, onNo }: {
         <h2 id={id}>{title}</h2>
         {children}
         <div className="acts">
-          <button type="button" className="red" onClick={onYes}>{yes}</button>
+          <button type="button" className="red" onClick={() => { dialog.current!.close(); onYes(); }}>{yes}</button>
           <button type="button" className="bt2" ref={safe} onClick={() => dialog.current!.close()}>{no}</button>
         </div>
       </div>

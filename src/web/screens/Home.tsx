@@ -3,43 +3,36 @@ import type { Me } from '../components/Shell.tsx';
 import { Spark } from '../components/charts.tsx';
 import { Table, Two } from '../components/Table.tsx';
 import { Fire, Head, LoadError, Loading, Stale } from '../components/ui.tsx';
-import { capital, condition, duration, nextDigest, since, updated } from '../format.ts';
+import { capital, condition, nextDigest, since, updated } from '../format.ts';
 import { useLoad } from '../hooks.ts';
 import { Link } from '../nav.tsx';
 import { metricLink, paths } from '../../contracts/paths.ts';
-import { formatValue } from '../../metrics/format.ts';
+import { duration, formatValue } from '../../metrics/format.ts';
 import type { ScreenProps } from '../main.tsx';
 
 type Home = Reply<'GET /api/home'>;
 type Metric = Home['metrics'][number];
 type Alert = Home['alerts'][number];
 
-async function load(signal: AbortSignal) {
-  const { alerts, metrics } = await call('GET /api/home', {}, { signal });
-  // A person's own alert can be on a metric they neither own nor follow, and an alert does not carry its unit.
-  const known: { id: string; unit: string }[] = alerts.every((a) => metrics.some((m) => m.id === a.metricId))
-    ? metrics
-    : (await call('GET /api/metrics', {}, { signal })).metrics;
-  const units = new Map(known.map((m) => [m.id, m.unit]));
-  return { metrics, alerts: alerts.flatMap((a) => (units.has(a.metricId) ? { ...a, unit: units.get(a.metricId)! } : [])) };
-}
-
-function Firing({ alert: a, metric, zone }: { alert: Alert & { unit: string }; metric: Metric | undefined; zone: string }) {
-  const why = metric?.level === 3 ? `You get this alert because you own ${a.metricName}.`
-    : metric ? `You see this because you follow ${a.metricName}.`
-    : 'You get this alert because you set it.';
+function Firing({ alert: a, metric, zone }: { alert: Alert; metric: Metric | undefined; zone: string }) {
+  const name = <bdi>{a.metricName}</bdi>;
   return (
     <div className="alert">
       <div>
         <Fire>Firing since {since(a.firedAt, zone)}</Fire>
         <strong>
+          {name}
           {a.kind === 'stale'
-            ? `${a.metricName} has not updated for ${duration(a.staleMinutes!)}`
-            : `${a.metricName} is ${a.value === null ? '' : `${formatValue(a.value, a.unit)}, `}${condition(a, a.unit)}`}
+            ? ` has not updated for ${duration(a.staleMinutes!)}`
+            : ` is ${a.value === null ? '' : `${formatValue(a.value, a.unit)}, `}${condition(a, a.unit)}`}
         </strong>
-        <div>{why}</div>
+        <div>
+          {metric?.level === 3 ? <>You get this alert because you own {name}.</>
+          : metric ? <>You see this because you follow {name}.</>
+          : 'You get this alert because you set it.'}
+        </div>
       </div>
-      <Link className="btn" to={metricLink('', a.metricId)}>Open {a.metricName}</Link>
+      <Link className="btn" to={metricLink('', a.metricId)}>Open {name}</Link>
     </div>
   );
 }
@@ -78,7 +71,7 @@ const Mine = ({ metrics, alerts, me }: { metrics: Metric[]; alerts: Alert[]; me:
 );
 
 export function Home({ me }: ScreenProps) {
-  const { data, error, again } = useLoad(load, []);
+  const { data, error, again } = useLoad((signal) => call('GET /api/home', {}, { signal }), []);
   const { person } = me;
   return (
     <>

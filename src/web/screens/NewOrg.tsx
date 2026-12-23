@@ -22,7 +22,7 @@ export function NewOrg({ account, again }: { account: Account; again: () => void
             await call('POST /api/orgs', { name: name!, timeZone: timeZone! });
             sessionChanged();
             again(); // before the page changes, so that nothing is shown for the earlier organization
-            go(paths.tools);
+            if (action.here()) go(paths.tools);
           })
         }
       >

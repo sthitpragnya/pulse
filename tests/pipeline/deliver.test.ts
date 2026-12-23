@@ -534,6 +534,16 @@ describe('what a message says', () => {
     expect(f.calls[0]!.msg.lines).toEqual([`${m.name} has had no update for 60 minutes.`]);
   });
 
+  it('says a time in full (R104)', async () => {
+    const w = await world(t);
+    const m = await w.metric({ lastSuccessAt: at(-200) });
+    await w.rule(m.id, { kind: 'stale', stale_minutes: 150 });
+    await t.db.asOrg(w.org, (tx) => evaluateRules(tx, m.id, at(5)));
+    const f = fake();
+    await f.run(at(5));
+    expect(f.calls[0]!.msg.lines).toEqual([`${m.name} has had no update for 2 hours 30 minutes.`]);
+  });
+
   it('keeps the value that went with the condition once the rule is edited', async () => {
     const { w, m } = await fired();
     await w.run('UPDATE rules SET threshold = 100');

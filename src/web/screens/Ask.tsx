@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { asFailure, call, type Failure, type Reply } from '../api.ts';
 import { axis, BarChart, COLORS, LineChart, Numbers } from '../components/charts.tsx';
 import { Failed, Form, Head, LoadError, Loading, NoAccess } from '../components/ui.tsx';
+import { day } from '../format.ts';
 import { useLoad } from '../hooks.ts';
 import { Link } from '../nav.tsx';
 import type { ChartSpec } from '../../contracts/ask.ts';
@@ -21,9 +22,12 @@ function Chart({ spec }: { spec: ChartSpec }) {
   const names = [...new Set(series.flatMap((s) => s.points.map((p) => p.x)))];
   // Dates sort as text; metrics with gaps would come out of order. The earlier period stands first.
   if (kind === 'line') names.sort();
+  // "2026-12-14" or "2026-12-14 09:00": a line has them where they are in time, and named as elsewhere.
+  const times = names.map((x) => Date.parse(x.length > 10 ? `${x.replace(' ', 'T')}Z` : x));
+  const said = kind === 'line' ? names.map((x, i) => `${day(times[i]!, 'UTC')}${x.slice(10).replace(' ', ', ')}`) : names;
   const values = series.map((s) => names.map((x) => s.points.find((p) => p.x === x)?.y));
   const read = (k: number) =>
-    `${names[k]}: ${series.flatMap((s, i) => (values[i]![k] === undefined ? [] : `${formatValue(values[i]![k]!, unit)}${series.length > 1 ? ` ${s.label}` : ''}`)).join(', ')}`;
+    `${said[k]}: ${series.flatMap((s, i) => (values[i]![k] === undefined ? [] : `${formatValue(values[i]![k]!, unit)}${series.length > 1 ? ` ${s.label}` : ''}`)).join(', ')}`;
   if (!names.length) return null;
   return (
     <div className="card sec">
@@ -36,9 +40,9 @@ function Chart({ spec }: { spec: ChartSpec }) {
         <>
           <LineChart
             label={title}
-            xs={names.map((_, i) => (names.length > 1 ? i / (names.length - 1) : 0.5))}
+            xs={times.map((t) => (names.length > 1 ? (t - times[0]!) / (times.at(-1)! - times[0]!) : 0.5))}
             series={values}
-            ends={[names[0]!, names.length > 1 ? names.at(-1)! : '']}
+            ends={[said[0]!, names.length > 1 ? said.at(-1)! : '']}
             picked={picked ?? (names.length === 1 ? 0 : undefined)}
             onPick={setPicked}
           />
@@ -47,7 +51,7 @@ function Chart({ spec }: { spec: ChartSpec }) {
       ) : <BarChart names={names} series={values} read={read} onPick={setPicked} />}
       <Numbers
         columns={[kind === 'line' ? 'When' : kind === 'bar' ? 'Period' : 'Range', ...series.map((s) => s.label)]}
-        rows={names.map((name, k) => ({ key: name, cells: [name, ...values.map((ys) => (ys[k] === undefined ? '' : formatValue(ys[k], unit)))] }))}
+        rows={names.map((name, k) => ({ key: name, cells: [said[k], ...values.map((ys) => (ys[k] === undefined ? '' : formatValue(ys[k], unit)))] }))}
       />
     </div>
   );
@@ -61,7 +65,7 @@ const Bubble = ({ who, mine, children }: { who: string; mine?: boolean; children
 );
 
 function Answer({ reply, metrics, choose }: {
-  reply: Reply<'POST /api/ask'>; metrics: Metric[] | undefined; choose: (option: { metricId: string; label: string }) => void;
+  reply: Reply<'POST /api/ask'>; metrics: Metric[]; choose: (option: { metricId: string; label: string }) => void;
 }) {
   if (reply.kind === 'refused') return <p>{reply.text}</p>;
   if (reply.kind === 'clarify') {
@@ -74,23 +78,29 @@ function Answer({ reply, metrics, choose }: {
       </>
     );
   }
-  const used = reply.metricIds.map((id) => metrics?.find((m) => m.id === id));
-  if (metrics && used.includes(undefined)) return <p>You can no longer see every metric in this answer.</p>;
+  const used = metrics.filter((m) => reply.metricIds.includes(m.id));
   return (
     <>
       <p className="text">{reply.text}</p>
       {reply.chart && <Chart spec={reply.chart} />}
-      {metrics && used.length > 0 && (
-        <p className="mut uses">Uses {used.map((m, i) => <span key={m!.id}>{i > 0 && ', '}<Link to={metricLink('', m!.id)}>{m!.name}</Link></span>)}</p>
+      {used.length > 0 && (
+        <p className="mut uses">Uses {used.map((m, i) => <span key={m.id}>{i > 0 && ', '}<Link to={metricLink('', m.id)}><bdi>{m.name}</bdi></Link></span>)}</p>
       )}
     </>
   );
 }
 
 export function Ask({ me }: ScreenProps) {
-  // Read again after each answer: what can no longer be seen is taken out of the earlier ones too.
-  const { data, error, again, refresh } = useLoad((signal) => call('GET /api/metrics', {}, { signal }), []);
   const [turns, setTurns] = useState<Turn[]>([]);
+  // Read again after each answer. An answer from before with a metric that can no longer be seen is taken out for good.
+  const { data, error, again, refresh } = useLoad(async (signal) => {
+    const list = await call('GET /api/metrics', {}, { signal });
+    const seen = new Set(list.metrics.map((m) => m.id));
+    const gone = turns.map((t) => t.reply).filter((r) => r?.kind === 'answer' && r.metricIds.some((id) => !seen.has(id)));
+    const taken = { kind: 'refused', text: 'You can no longer see every metric in this answer.' } as const;
+    if (gone.length) setTurns((all) => all.map((t) => (gone.includes(t.reply) ? { ...t, reply: taken } : t)));
+    return list;
+  }, []);
   const [text, setText] = useState('');
   const field = useRef<HTMLInputElement>(null);
   const last = useRef<HTMLDivElement>(null);
@@ -125,15 +135,15 @@ export function Ask({ me }: ScreenProps) {
                 <Bubble who={me.name} mine><p>{t.said}</p></Bubble>
                 {t.error ? <Failed error={t.error} /> : (
                   <Bubble who="Pulse">
-                    {t.reply
-                      ? <Answer reply={t.reply} metrics={data?.metrics} choose={(option) => ask(t.question, option)} />
+                    {t.reply?.kind === 'answer' && !data ? <p>This answer shows once your metrics have loaded.</p>
+                      : t.reply ? <Answer reply={t.reply} metrics={data?.metrics ?? []} choose={(option) => ask(t.question, option)} />
                       : <p role="status">Looking that up…</p>}
                   </Bubble>
                 )}
               </div>
             ))}
           </div>
-        ) : error ? <LoadError what="Your metrics" again={again} />
+        ) : error ? null
         : !data ? <Loading what="your metrics" />
         : !data.metrics.length ? <NoAccess />
         : (
@@ -146,6 +156,7 @@ export function Ask({ me }: ScreenProps) {
             </div>
           </div>
         )}
+        {error && <LoadError what="Your metrics" again={again} />}
         <Form className="row" send={() => { if (!waiting) { setText(''); void ask(text); } }}>
           <label className="f grow">
             Your question

@@ -192,6 +192,7 @@ const alert = obj({
   firedAt: time,
   resolvedAt: time.nullable(),
   value: z.number().nullable(),
+  unit: text, // the metric's
   // The condition it fired on (R90): a threshold alert has op and threshold, a stale one staleMinutes.
   op: z.enum(['>', '<', '>=', '<=']).nullable(),
   threshold: z.number().nullable(),
@@ -355,7 +356,7 @@ export const api = {
   ),
   'GET /api/metrics/:id/series': route(
     obj({ period: periodName.default('last-7d'), granularity: z.enum(['raw', 'hour', 'day']).default('day') }),
-    obj({ period: obj({ from: time, to: time, label: text }), points: z.array(obj({ ts: time, value: z.number() })) }),
+    obj({ period: obj({ from: time, to: time, label: text }), points: z.array(obj({ ts: time, value: z.number(), early: z.boolean() })) }),
   ),
   'PUT /api/metrics/:id/follow': route(empty, empty),
   'DELETE /api/metrics/:id/follow': route(empty, empty),

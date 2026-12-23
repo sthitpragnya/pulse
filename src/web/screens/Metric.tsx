@@ -1,13 +1,13 @@
-import { type ReactNode, useState } from 'react';
+import { Fragment, type ReactNode, useState } from 'react';
 import { call, type Failure, isLost, type Reply, words } from '../api.ts';
 import { axis, LineChart, Numbers } from '../components/charts.tsx';
 import type { Me } from '../components/Shell.tsx';
-import { Alert, Failed, Fire, Head, LoadError, Loading, NotAvailable, Say, Stale } from '../components/ui.tsx';
-import { capital, condition, DAY, day, duration, moment, nameOf, since, updated } from '../format.ts';
+import { Alert, Failed, Fire, Head, Kept, LoadError, Loading, NotAvailable, Say, Stale } from '../components/ui.tsx';
+import { capital, condition, DAY, day, moment, nameOf, since, updated } from '../format.ts';
 import { useAction, useLoad } from '../hooks.ts';
 import { focusHeading, Link } from '../nav.tsx';
 import { paths } from '../../contracts/paths.ts';
-import { formatValue } from '../../metrics/format.ts';
+import { duration, formatValue } from '../../metrics/format.ts';
 import { wall } from '../../metrics/periods.ts';
 import { EditMetric } from './EditMetric.tsx';
 import { follow } from './Explore.tsx';
@@ -21,18 +21,19 @@ function Chart({ metric: m, rules, gone }: { metric: Shown; rules: Rule[]; gone:
   const [days, setDays] = useState(14);
   const [picked, setPicked] = useState<number>();
   const { data, error, again } = useLoad(
-    (signal) => call('GET /api/metrics/:id/series', { period: 'last-30d', granularity: 'day' }, { path: { id: m.id }, signal }),
-    [m.id],
+    async (signal) => ({ of: m, ...(await call('GET /api/metrics/:id/series', { period: 'last-30d', granularity: 'day' }, { path: { id: m.id }, signal })) }),
+    [m], // read again with the page, so that both speak of the same day
     gone,
   );
   const local = (ts: string) => wall(Date.parse(ts), m.timeZone);
-  const end = data && local(data.period.to);
+  // Whole days: where the clock changes at midnight, a day begins at 01:00.
+  const end = data && Math.floor(local(data.period.to) / DAY) * DAY;
   // No period of the contract is 14 days long, so 30 are asked for and cut.
   const points = data?.points.filter((p) => local(p.ts) >= end! - days * DAY) ?? [];
   const name = (ts: string) => `${m.grain === 'week' ? 'week from ' : ''}${day(ts, m.timeZone)}`;
-  const early = (i: number) => data?.period.label.includes('early figure') && i === points.length - 1;
+  const early = (p: { early: boolean }) => (p.early ? ', early figure' : '');
   // Only a day's number is the last point itself: an instant metric shows its last 24 hours.
-  const latest = m.grain === 'day' && m.value !== null && points.length > 0 && local(points.at(-1)!.ts) >= end! - DAY;
+  const latest = data?.of === m && m.grain === 'day' && m.value !== null && points.length > 0 && local(points.at(-1)!.ts) >= end! - DAY;
   const shown = picked === undefined ? undefined : points[picked];
   const text = (v: number) => formatValue(v, m.unit);
 
@@ -42,24 +43,27 @@ function Chart({ metric: m, rules, gone }: { metric: Shown; rules: Rule[]; gone:
     const [min, max] = [Math.min(...values), Math.max(...values)];
     const near = max - min || Math.abs(max) || 1;
     // A limit far away from the readings would flatten them.
-    const marks = rules.flatMap((r) =>
+    const lines = rules.flatMap((r) =>
       r.kind === 'threshold' && r.threshold >= min - near && r.threshold <= max + near
         ? { at: r.threshold, text: `Alert ${condition(r, m.unit)}` } : []);
+    // One's own and the owners' can be the same.
+    const marks = [...new Map(lines.map((k) => [k.text, k])).values()];
     const [low] = axis([...values, ...marks.map((k) => k.at)]);
     const last = points.at(-1)!;
     const per = m.grain === 'week' ? 'week' : 'day';
     chart = (
       <>
         <LineChart
-          label={`${m.name} per ${per}, ${points.length} readings, ending at ${text(last.value)} on ${day(last.ts, m.timeZone)}${marks.map((k) => `. ${k.text}`).join('')}`}
+          label={`${m.name} per ${per}, ${points.length} readings, ending at ${text(last.value)} on ${day(last.ts, m.timeZone)}${early(last)}${marks.map((k) => `. ${k.text}`).join('')}`}
           xs={points.map((p) => (local(p.ts) - (end! - days * DAY)) / ((days - 1) * DAY))}
           series={[values]}
+          early={points.map((p) => p.early)}
           marks={marks}
           ends={[day(end! - days * DAY, 'UTC'), day(end! - DAY, 'UTC')]}
           picked={picked ?? (latest ? points.length - 1 : undefined)}
           onPick={setPicked}
         />
-        <p className="mut">Axis starts at {text(low)}{low !== 0 && ' to show daily movement'}. Point at a {per}, or tap it, to read it.</p>
+        <p className="mut">Axis starts at {text(low)}{low !== 0 && ' to show daily movement'}. Point at a {per}, or tap it, to read it.{points.some((p) => p.early) && ' Hollow points are early figures and can still change.'}</p>
       </>
     );
   }
@@ -67,7 +71,7 @@ function Chart({ metric: m, rules, gone }: { metric: Shown; rules: Rule[]; gone:
     <section className="sec" aria-label="Readings">
       <div className="figure">
         <div aria-live="polite">
-          {shown ? <><span className="big">{text(shown.value)}</span>{name(shown.ts)}{early(picked!) && ', early figure'}</>
+          {shown ? <><span className="big">{text(shown.value)}</span>{name(shown.ts)}{early(shown)}</>
           : m.value !== null ? <><span className="big">{text(m.value)}</span>{latest ? m.periodLabel.replace('yesterday', `yesterday, ${day(points.at(-1)!.ts, m.timeZone)}`) : m.periodLabel}</>
           : data && !data.points.length ? <strong>No data yet</strong>
           : <><strong>No number</strong> for {m.periodLabel}</>}
@@ -87,7 +91,7 @@ function Chart({ metric: m, rules, gone }: { metric: Shown; rules: Rule[]; gone:
           {chart}
           <Numbers
             columns={[m.grain === 'week' ? 'Week' : 'Day', m.name]}
-            rows={points.map((p, i) => ({ key: p.ts, cells: [name(p.ts), `${text(p.value)}${early(i) ? ', early figure' : ''}`] }))}
+            rows={points.map((p) => ({ key: p.ts, cells: [name(p.ts), text(p.value) + early(p)] }))}
           />
         </>
       )}
@@ -117,44 +121,51 @@ export function Metric({ id, me }: { id: string; me: Me }) {
     const at = { path: { id }, signal };
     const [found, { rules }] = await Promise.all([call('GET /api/metrics/:id', {}, at), call('GET /api/metrics/:id/rules', {}, at)]);
     return { ...found, rules };
-  }, [id]);
+  }, [id], focusHeading);
   const [open, setOpen] = useState<'alert' | 'edit'>();
   const [note, setNote] = useState<ReactNode>();
   /** A change was refused for want of access, or its thing is gone: nothing loaded before can be trusted. */
   const lost = (failure: Failure) => {
+    if (!following.here()) return;
     setNote(<Alert>{words(failure)}</Alert>);
     setOpen(undefined);
     focusHeading();
     page.again();
   };
-  const done = (said: string) => {
+  /** `here`: the form that saved is still open, and not another one. */
+  const done = (said: string, here: boolean) => {
+    page.refresh();
+    if (!here) return;
     setNote(<Say>{said}</Say>);
+    close();
+  };
+  const close = () => {
     setOpen(undefined);
     focusHeading();
-    page.refresh();
   };
   const following = useAction(lost);
 
   if (isLost(page.error)) return <NotAvailable />;
-  if (page.error) return <><Head title="Metric" /><LoadError what="The metric" again={page.again} /></>;
-  if (!page.data) return <Loading what="the metric" />;
-  const { metric: m, owners, followers, alerts, rules } = page.data;
+  const shown = page.data ?? page.kept;
+  if (!shown) return <><Head title="Metric" />{page.error ? <LoadError what="The metric" again={page.again} /> : <Loading what="the metric" />}</>;
+  const { metric: m, owners, followers, alerts, rules } = shown;
   const zone = me.person.timeZone;
   const silent = alerts.find((a) => a.state === 'firing' && a.kind === 'stale');
   const toggle = (what: 'alert' | 'edit') => {
     setNote(undefined);
     setOpen(open === what ? undefined : what);
   };
-  const people = (list: Page['owners'], none: string) => list.map(nameOf).join(', ') || none;
+  const people = (list: Page['owners'], none: string) =>
+    list.length ? list.map((p, i) => <Fragment key={p.id}>{i > 0 && ', '}<bdi>{nameOf(p)}</bdi></Fragment>) : none;
   return (
-    <>
+    <Kept load={page} title="Metric" what="the metric">
       <Head
         title={m.name}
         back={<Link to={paths.home}>Back to My metrics</Link>}
         action={
           <div className="acts">
             {m.level < 3 ? (
-              <button type="button" className="bt2" onClick={() => following.run(() => follow(m).then(page.refresh))}>
+              <button type="button" className="bt2" aria-disabled={following.busy} onClick={() => following.run(() => follow(m).then(page.refresh))}>
                 {m.followed ? 'Unfollow' : 'Follow'}
               </button>
             ) : <button type="button" className="bt2" aria-expanded={open === 'edit'} onClick={() => toggle('edit')}>Edit metric</button>}
@@ -168,16 +179,16 @@ export function Metric({ id, me }: { id: string; me: Me }) {
       </Head>
       {note}
       <Failed error={following.error} />
-      {open === 'edit' && <EditMetric metric={m} owners={owners} me={me} done={done} lost={lost} close={() => setOpen(undefined)} />}
+      {open === 'edit' && <EditMetric metric={m} owners={owners} me={me} done={done} lost={lost} close={close} />}
       {open === 'alert' && <AddMyAlert metric={m} done={done} lost={lost} />}
       {m.pausedReason ? (
         <div className="tint"><Stale>{m.pausedReason}</Stale><p>This number stays as it is until an admin connects its source again.</p></div>
       ) : silent && (
         <div className="tint">
-          <strong>{m.name} has not updated for {duration(silent.staleMinutes!)}.</strong> The number below may be old.
+          <strong><bdi>{m.name}</bdi> has not updated for {duration(silent.staleMinutes!)}.</strong> The number below may be old.
         </div>
       )}
-      <Chart metric={m} rules={rules} gone={page.fail} />
+      <Chart metric={m} rules={rules} gone={(e) => { focusHeading(); page.fail(e); }} />
       <section className="thirds">
         <Rules metric={m} rules={rules} alerts={alerts} refresh={page.refresh} lost={lost} />
         <div className="sec">
@@ -194,6 +205,6 @@ export function Metric({ id, me }: { id: string; me: Me }) {
         </div>
         <Alerts alerts={alerts} metric={m} zone={zone} />
       </section>
-    </>
+    </Kept>
   );
 }
