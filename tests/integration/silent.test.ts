@@ -80,12 +80,13 @@ it('frees the locks of a transaction whose connection went silent', async () => 
   const { db, silence } = await behind(LIMIT);
   const w = await world(t);
   const lock = 'SELECT FROM orgs FOR UPDATE';
+  let next: Promise<unknown[]> | undefined;
   const stuck = db.asOrg(w.org, async (tx) => {
     await tx.query(lock);
     silence();
+    next = db.asOrg(w.org, (other) => other.query(lock)); // on a new connection, which works
     await tx.query('SELECT 1');
   });
-  const next = new Promise((resolve) => setTimeout(resolve, 200)).then(() => db.asOrg(w.org, (tx) => tx.query(lock)));
   await expect(stuck).rejects.toMatchObject({ code: 'DB_TIMEOUT' });
   expect(await next).toHaveLength(1);
 });
@@ -97,22 +98,25 @@ it('does not stop the worker: later ticks end, and an alert goes out', async () 
   const m = await alerting(t, w, { nextRunAt: null });
   const { db, silence } = await behind(LIMIT);
   const f = fakeMessenger();
-  // The round's first look at the database is the one that never gets its answer.
-  let quiet = true;
+  // The round's first query never gets its answer. Known by its text: fetches and the clean-up open connections beside it.
+  let quiet = false;
   const deps = sendDeps(
-    { ...db, asPlatform: (fn) => db.asPlatform(async (tx) => {
-      if (quiet && !(quiet = false)) {
-        await tx.query('SELECT 1');
-        silence();
-      }
-      return fn(tx);
-    }) },
+    { ...db, asPlatform: (fn) => db.asPlatform((tx) => fn({
+      query(sql, params) {
+        if (!quiet && sql.includes('array_agg(metric_id)')) {
+          quiet = true;
+          silence();
+        }
+        return tx.query(sql, params);
+      },
+    })) },
     f.messenger,
   );
   const worker = createWorker(deps);
   const now = new Date();
   await m.fire(now);
   await worker.tick(now);
+  expect(quiet).toBe(true);
   await worker.tick(new Date(now.getTime() + 15_000));
   expect(f.calls.some((c) => JSON.stringify(c.msg).includes(`${m.name} is 600`))).toBe(true);
   // One line for each step that was cut off: the fetches and the clean-up run beside the round.
