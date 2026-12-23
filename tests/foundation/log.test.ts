@@ -47,8 +47,26 @@ describe('log', () => {
     'path /v1?api_key=leak',
     'client_secret: leak',
     'password=\nleak',
+    'GET /x?sig=leak',
+    'GET /x?code=leak',
+    'pwd=leak',
+    'auth=leak',
+    'no route to user:leak@db.test',
+    'bad value (leak)',
+    'bad value [leak]',
+    'bad value “leak”',
+    'bad value «leak»',
+    'bad value „leak“',
   ])('masks a cause that says %j', (message) => {
     expect(JSON.stringify(why(new Error(message)))).not.toContain('leak');
+  });
+
+  it('cuts a long cause, quickly', () => {
+    const started = performance.now();
+    expect(why(new Error('some words '.repeat(20_000))).message.length).toBeLessThanOrEqual(500);
+    expect(why(new Error('x'.repeat(200_000))).message).toBe('');
+    expect(why(new Error(`${'word '.repeat(98)}user:leak@db.test`)).message).not.toContain('leak');
+    expect(performance.now() - started).toBeLessThan(200);
   });
 
   it('leaves out everything else of a cause, a cause that is no error, and a loop', () => {
