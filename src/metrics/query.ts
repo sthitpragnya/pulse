@@ -38,29 +38,34 @@ export async function getMetric(tx: Tx, metricId: string): Promise<MetricSummary
   return metric ?? null;
 }
 
-// $1 metric, $2 from, $3 to, $4 its zone, $5 retention days. A day that began before the raw limit may be partly
-// pruned, so its rollup stands for all of it; every other day is read from the raw points. Never both.
+// A day that began before the raw limit may be partly pruned, so its rollup stands for all of it; every other day is
+// read from the raw points. Never both. Each argument is SQL: a parameter, or a column of the query around it.
 // shortcut: a rolled-up day counts whole if it starts inside the period, even if the period ends during it.
-const PARTS = `
+const partsOf = (metric: string, from: string, to: string, zone: string, retention: string) => `
   WITH old AS (
-    SELECT day::timestamp AT TIME ZONE $4 AS ts, sum, count, last, max FROM rollups_daily
-    WHERE metric_id = $1
-      AND day::timestamp AT TIME ZONE $4 >= $2 AND day::timestamp AT TIME ZONE $4 < $3
-      AND day::timestamp AT TIME ZONE $4 < now() - make_interval(days => $5)
+    SELECT day::timestamp AT TIME ZONE ${zone} AS ts, sum, count, last, max FROM rollups_daily
+    WHERE metric_id = ${metric}
+      AND day::timestamp AT TIME ZONE ${zone} >= ${from} AND day::timestamp AT TIME ZONE ${zone} < ${to}
+      AND day::timestamp AT TIME ZONE ${zone} < now() - make_interval(days => ${retention})
   ), parts AS (
     SELECT ts, sum, count, last, max FROM old
     UNION ALL
     SELECT ts, value, 1, value, value FROM datapoints
-    WHERE metric_id = $1 AND ts >= $2 AND ts < $3 AND date_trunc('day', ts, $4) NOT IN (SELECT ts FROM old)
+    WHERE metric_id = ${metric} AND ts >= ${from} AND ts < ${to}
+      AND date_trunc('day', ts, ${zone}) NOT IN (SELECT ts FROM old)
   )`;
+// $1 metric, $2 from, $3 to, $4 its zone, $5 retention days.
+const PARTS = partsOf('$1', '$2', '$3', '$4', '$5');
 
-// $6 the metric's rollup.
-const COMBINED = `CASE $6
-  WHEN 'sum' THEN sum(sum)
-  WHEN 'avg' THEN sum(sum) / sum(count)
+// Added up in time order: decimals added in another order can differ in the last place, and so would two queries.
+const combinedBy = (rollup: string) => `CASE ${rollup}
+  WHEN 'sum' THEN sum(sum ORDER BY ts)
+  WHEN 'avg' THEN sum(sum ORDER BY ts) / sum(count)
   WHEN 'max' THEN max(max)
   WHEN 'last' THEN (array_agg(last ORDER BY ts DESC))[1]
 END`;
+// $6 the metric's rollup.
+const COMBINED = combinedBy('$6');
 
 export async function getSeries(
   tx: Tx,
@@ -87,7 +92,7 @@ export async function getSeries(
          ts - ((ts AT TIME ZONE $4) - date_trunc('hour', ts AT TIME ZONE $4)) AS hour
        FROM datapoints WHERE metric_id = $1 AND ts >= $2 AND ts < $3
      )
-     SELECT hour AS ts, ${COMBINED.replace('$6', '$5')} AS value FROM parts GROUP BY hour ORDER BY hour`,
+     SELECT hour AS ts, ${combinedBy('$5')} AS value FROM parts GROUP BY hour ORDER BY hour`,
     [...range, metric.timeZone, metric.rollup],
   );
 }
@@ -106,6 +111,35 @@ export async function summarize(
   return row!;
 }
 
+/**
+ * `summarize` for many metrics and periods in one query, answers in the order asked: null where it would give null.
+ */
+export async function summarizeMany(
+  tx: Tx,
+  asks: { metricId: string; period: Period }[],
+): Promise<({ value: number | null; count: number } | null)[]> {
+  const rows = await tx.query<{ found: boolean; value: number | null; count: number }>(
+    `SELECT m.id IS NOT NULL AS found, s.value, s.count
+     FROM unnest($1::uuid[], $2::timestamptz[], $3::timestamptz[]) WITH ORDINALITY AS q(id, since, until, n)
+     LEFT JOIN metrics m ON m.id = q.id AND app.current_person() IS NOT NULL
+     LEFT JOIN LATERAL (${partsOf('m.id', 'q.since', 'q.until', 'm.time_zone', '$4')}
+       SELECT ${combinedBy('m.rollup')} AS value, coalesce(sum(count), 0)::int AS count FROM parts
+     ) s ON m.id IS NOT NULL
+     ORDER BY q.n`,
+    [
+      asks.map((a) => (pathId.safeParse(a.metricId).success ? a.metricId : null)),
+      asks.map((a) => a.period.from),
+      asks.map((a) => a.period.to),
+      RAW_RETENTION_DAYS,
+    ],
+  );
+  return rows.map(({ found, value, count }) => (found ? { value, count } : null));
+}
+
+/** The change from b to a in percent; null without both, or from zero. */
+export const percentChange = (a: number | null, b: number | null) =>
+  a === null || !b ? null : ((a - b) / Math.abs(b)) * 100;
+
 /** deltaPct is a percent, (a - b) / |b| * 100, while formatValue(x, 'percent') takes a fraction. */
 export async function compare(
   tx: Tx,
@@ -118,7 +152,7 @@ export async function compare(
   const second = await summarize(tx, metricId, b);
   if (!first || !second) return null;
   const [x, y] = [first.value, second.value];
-  return { a: x, b: y, deltaPct: x === null || !y ? null : ((x - y) / Math.abs(y)) * 100 };
+  return { a: x, b: y, deltaPct: percentChange(x, y) };
 }
 
 /** Over the raw points, so it reaches back RAW_RETENTION_DAYS. Null when the period has none. */

@@ -543,7 +543,7 @@ describe('pulse_platform (R2, R11)', () => {
     ['connections', 'id, org_id, status'],
     ['metric_sources', 'org_id, metric_id, connection_id, next_run_at, lease_until'],
     ['persons', 'id, org_id, account_id, email, status, invite_token_hash, invite_expires_at, time_zone, digest_time'],
-    ['outbox', 'id, org_id, status, not_before, claimed_at, attempts'],
+    ['outbox', 'id, org_id, kind, status, not_before, claimed_at, attempts'],
     ['slack_workspaces', 'org_id, team_id'],
   ])('can read the routing columns of %s', async (table, cols) => {
     const key = table === 'orgs' ? 'id' : 'org_id';

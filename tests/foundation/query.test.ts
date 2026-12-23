@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { comparisonPeriod, resolvePeriod, type PeriodName } from '../../src/metrics/periods.ts';
-import { compare, findMetrics, getMetric, getSeries, stats, summarize } from '../../src/metrics/query.ts';
+import { compare, findMetrics, getMetric, getSeries, stats, summarize, summarizeMany } from '../../src/metrics/query.ts';
 import type { Tx } from '../../src/lib/db.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
 import { insert, seedPersonas, type Personas } from '../helpers/seed.ts';
@@ -439,5 +439,71 @@ describe('a month earlier over flat data (R26)', () => {
     const current = resolvePeriod(name, 'UTC', new Date(now));
     const before = comparisonPeriod(current, name, 'same-day-last-month', 'UTC');
     expect(await junior((tx) => compare(tx, flat, current, before))).toEqual({ a: total, b: total, deltaPct: 0 });
+  });
+});
+
+describe('summarizeMany', () => {
+  const rollup = (day: number, avg: number, sum: number, last: number, max: number, count: number) => ({
+    day, avg, sum, last, min: 1, max, count,
+  });
+  // Raw points, and days past the raw limit that are left only as rollups.
+  const points: [Date, number][] = [
+    [ago(10, H), 10],
+    [ago(10, 22 * H), 20],
+    [ago(9, H), 30],
+    [ago(8, 20 * H), 7],
+  ];
+  const rollups = [rollup(100, 5, 50, 4, 9, 10), rollup(99, 20, 40, 25, 30, 2)];
+  const periods = [days(10, 9), days(9, 8), days(100, 99), days(100, 8), days(50, 40)];
+
+  it('gives what summarize gives, for every rollup, grain and period, in several zones at once', async () => {
+    const ids: string[] = [];
+    for (const kind of ['sum', 'avg', 'last', 'max']) {
+      for (const grain of ['instant', 'day', 'week']) {
+        for (const time_zone of ['UTC', 'Asia/Kolkata', 'America/New_York']) {
+          ids.push(await metric({ rollup: kind, grain, time_zone }, points, rollups));
+        }
+      }
+    }
+    const asks = ids.flatMap((metricId) => periods.map((period) => ({ metricId, period })));
+    await junior(async (tx) => {
+      const one = [];
+      for (const a of asks) one.push(await summarize(tx, a.metricId, a.period));
+      expect(await summarizeMany(tx, asks)).toEqual(one);
+      expect(one).toContainEqual({ value: null, count: 0 });
+      expect(one.some((r) => r!.count > 4)).toBe(true); // rolled-up days were among them
+    });
+  });
+
+  it('adds decimals to the same last place as summarize', async () => {
+    // Newest first, so that the order rows happen to come in is not the order of time.
+    const uneven = Array.from({ length: 60 }, (_, i): [Date, number] => [ago(9, (59 - i) * 60_000), 0.1 + i / 7]);
+    const asks: { metricId: string; period: ReturnType<typeof days> }[] = [];
+    for (const rollup of ['sum', 'avg']) {
+      for (let i = 0; i < 6; i++) {
+        asks.push({ metricId: await metric({ rollup }, uneven.slice(i)), period: days(10, 8) });
+      }
+    }
+    await junior(async (tx) => {
+      const one = [];
+      for (const a of asks) one.push(await summarize(tx, a.metricId, a.period));
+      expect(await summarizeMany(tx, asks)).toEqual(one);
+    });
+  });
+
+  it('gives null wherever summarize does: hidden, archived, unknown, another organization’s, malformed', async () => {
+    const seen = await metric({}, points);
+    const archived = await metric({ archived_at: new Date() }, points);
+    const asked = [p.mrr, seen, archived, randomUUID(), p.otherMetric, 'nonsense'];
+    const period = days(10, 9);
+    await junior(async (tx) => {
+      const one = [];
+      for (const id of asked) one.push(await summarize(tx, id, period));
+      expect(one.map((r) => r === null)).toEqual([true, false, true, true, true, true]);
+      expect(await summarizeMany(tx, asked.map((metricId) => ({ metricId, period })))).toEqual(one);
+      expect(await summarizeMany(tx, [])).toEqual([]);
+    });
+    // Without a person there is nothing to see.
+    expect(await t.db.asOrg(p.org, (tx) => summarizeMany(tx, [{ metricId: seen, period }]))).toEqual([null]);
   });
 });

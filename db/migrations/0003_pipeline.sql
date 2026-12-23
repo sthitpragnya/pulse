@@ -84,6 +84,10 @@ CREATE TABLE alerts (
   fired_at timestamptz NOT NULL DEFAULT now(),
   resolved_at timestamptz,
   value double precision, -- none for a stale alert
+  -- The condition it fired on, so that editing the rule does not rewrite what happened.
+  op text CHECK (op IN ('>', '<', '>=', '<=')),
+  threshold double precision,
+  stale_minutes int,
   created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (org_id, rule_id) REFERENCES rules (org_id, id) ON DELETE CASCADE
 );
@@ -181,7 +185,7 @@ CREATE POLICY routing ON metric_sources FOR SELECT TO pulse_platform USING (true
 CREATE POLICY routing ON outbox FOR SELECT TO pulse_platform USING (true);
 GRANT SELECT (id, org_id, status) ON connections TO pulse_platform;
 GRANT SELECT (id, org_id, metric_id, connection_id, next_run_at, lease_until) ON metric_sources TO pulse_platform;
-GRANT SELECT (id, org_id, status, not_before, claimed_at, attempts) ON outbox TO pulse_platform;
+GRANT SELECT (id, org_id, kind, status, not_before, claimed_at, attempts) ON outbox TO pulse_platform;
 
 -- Definitions of every metric for admins, never a value. Personal rules are left out: they are not part of the
 -- definition, and a threshold someone chose hints at the value.
