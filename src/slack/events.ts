@@ -14,6 +14,7 @@ const UNAVAILABLE = "That metric isn't available.";
 const CHART_SENT = 'Chart sent to your DM.';
 const FOLLOWING = 'You now follow this metric.';
 const HINT = 'Ask me about a metric, for example: signups last week';
+const SPREAD = 10; // seconds over which the messages of a refused burst are sent again
 const KEPT = 245; // of a question, in a button's block_id, after its length (Slack allows 255 in all)
 
 /** Never the message: it can quote the question, a reply or a response_url. Of the stack, only where. */
@@ -24,14 +25,14 @@ const safe = (error: unknown) => {
 };
 
 const CLAIM = 'INSERT INTO slack_events (event_id, org_id) VALUES ($1, $2) ON CONFLICT';
-const FOR_GOOD = `${CLAIM} DO NOTHING RETURNING event_id`;
+const FOR_GOOD = `${CLAIM} DO NOTHING RETURNING received_at::text AS at`;
 // A click may be taken again later: after a crash, or Follow after an unfollow.
 const FOR_A_WHILE = `${CLAIM} (event_id) DO UPDATE SET received_at = now()
-  WHERE slack_events.received_at < now() - interval '2 minutes' RETURNING event_id`;
+  WHERE slack_events.received_at < now() - interval '2 minutes' RETURNING received_at::text AS at`;
 
-/** False when this was already taken: Slack redelivers, and people double-click. */
-export async function claim(deps: AppDeps, orgId: string, key: string, sql = FOR_GOOD): Promise<boolean> {
-  return (await deps.db.asOrg(orgId, (tx) => tx.query(sql, [key, orgId]))).length > 0;
+/** When it was taken, or undefined when it already was: Slack redelivers, and people double-click. */
+export async function claim(deps: AppDeps, orgId: string, key: string, sql = FOR_GOOD): Promise<string | undefined> {
+  return (await deps.db.asOrg(orgId, (tx) => tx.query<{ at: string }>(sql, [key, orgId])))[0]?.at;
 }
 
 /** Where a request is answered. All three are seen by the asker alone. */
@@ -83,7 +84,7 @@ function outlet(workspace: Workspace, userId: string, where: Where) {
       } catch (error) {
         const { retryAfter } = error as { retryAfter?: number };
         if (retryAfter === undefined) throw error;
-        await sleep(Math.min(retryAfter, 60) * 1000);
+        await sleep((Math.min(retryAfter, 60) + Math.random() * SPREAD) * 1000);
         await post(message);
       }
     },
@@ -149,7 +150,8 @@ function message(reply: AskReply, { question, surface }: Parameters<Ask>[0], not
     lines: note,
     buttons: options.map((o) => ({ id: 'choose_metric', label: o.label, value: o.metricId })),
   });
-  // `/` marks /metrics; the length tells a long question from another with the same start.
+  // `/` marks /metrics; the length tells a long question from another with the same start. It counts whole characters,
+  // like char_length where the click looks the question up; only the cut is in UTF-16 units.
   const blockId = `${surface === 'slash' ? '/' : ''}${[...question].length}:${head(question, KEPT)}`;
   return {
     text: head(escape(reply.text), 3000),
@@ -250,11 +252,13 @@ async function click(deps: AppDeps, payload: Record<string, any>): Promise<void>
   const { message_ts: ts, is_ephemeral: ephemeral } = payload.container ?? {};
   // Not the trigger id: each click of a double-click has its own.
   const key = `click:${workspace.teamId}:${channel}:${ts}:${id}:${userId}`;
-  if (!(await claim(deps, workspace.orgId, key, FOR_A_WHILE))) return;
+  const taken = await claim(deps, workspace.orgId, key, FOR_A_WHILE);
+  if (!taken) return;
+  // Only this click's own claim: another press may hold it by now.
   // Failing to release must not also cost the person the apology; the claim lapses anyway.
   const release = async () => {
     await deps.db
-      .asOrg(workspace.orgId, (tx) => tx.query('DELETE FROM slack_events WHERE event_id = $1', [key]))
+      .asOrg(workspace.orgId, (tx) => tx.query('DELETE FROM slack_events WHERE event_id = $1 AND received_at = $2::timestamptz', [key, taken]))
       .catch((error) => log.error('slack release failed', safe(error)));
   };
 
@@ -272,7 +276,10 @@ async function click(deps: AppDeps, payload: Record<string, any>): Promise<void>
       )).length > 0;
     if (!visible) {
       await release();
-      return outlet(workspace, userId, privately).say({ text: UNAVAILABLE });
+      // One note for a double click, though a press after access is granted still works.
+      if (await claim(deps, workspace.orgId, `note:${key}`, FOR_A_WHILE))
+        await outlet(workspace, userId, privately).say({ text: UNAVAILABLE });
+      return;
     }
     if (follow) {
       await deps.db.asOrg(workspace.orgId, (tx) =>

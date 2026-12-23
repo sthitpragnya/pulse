@@ -640,6 +640,21 @@ describe('the question', () => {
     expect(w.ask.mock.calls[1]![0].question).toBe(long);
   });
 
+  it('comes back whole when it is made of characters of two units', async () => {
+    let id = '';
+    const w = await world(clarify(() => id));
+    id = (await metric(w, w.person.id)).id;
+    const long = '😀'.repeat(200);
+    await w.deliver(w.envelope(w.dmEvent(long)));
+    const button = await offered(w);
+    await t.db.asOrg(w.o.org, (tx) =>
+      insert(tx, 'ask_log', { org_id: w.o.org, person_id: w.person.id, surface: 'slack_dm', question: long }),
+    );
+    await w.click(button);
+    await eventually(() => expect(w.ask).toHaveBeenCalledTimes(2));
+    expect(w.ask.mock.calls[1]![0].question).toBe(long);
+  });
+
   it('is the kept start when no log row has it', async () => {
     let id = '';
     const w = await world(clarify(() => id));
@@ -761,6 +776,35 @@ describe('pressing a button again', () => {
     expect(w.ask).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves the claim of a later press alone when the first one fails late', async () => {
+    quiet();
+    const fail = Promise.withResolvers<AskReply>();
+    const w = await world((i) => (w.ask.mock.calls.length === 1 ? fail.promise : new Promise(() => i)));
+    const m = await metric(w, w.person.id);
+    const press = () => w.click({ action_id: 'choose_metric_0', value: m.id });
+    await press();
+    await eventually(() => expect(w.ask).toHaveBeenCalledTimes(1));
+    await ageClaims(w);
+    await press();
+    await eventually(() => expect(w.ask).toHaveBeenCalledTimes(2));
+    fail.reject(new Error('too late'));
+    await eventually(() => expect(times(SORRY)).toBe(1));
+    await press();
+    await settle();
+    expect(w.ask).toHaveBeenCalledTimes(2);
+  });
+
+  it('says once that a metric is unavailable, for two clicks shortly after each other', async () => {
+    const w = await world();
+    const m = await metric(w);
+    const press = () => w.click({ action_id: 'follow_0', value: m.id });
+    await press();
+    await eventually(() => expect(times(UNAVAILABLE)).toBe(1));
+    await press();
+    await settle();
+    expect(times(UNAVAILABLE)).toBe(1);
+  });
+
   it('never runs an event again, however old', async () => {
     const w = await world();
     const body = w.envelope(w.dmEvent());
@@ -789,6 +833,7 @@ describe('a rate limit', () => {
     ['the apology', async (): Promise<AskReply> => { throw new Error('no'); }, SORRY],
   ])('delays %s by Retry-After and then delivers it', async (_name, reply, text) => {
     quiet();
+    vi.spyOn(Math, 'random').mockReturnValue(0); // no more than the wait Slack asks for
     const w = await world(reply);
     const refused = limitOnce('chat.update');
     await w.deliver(w.envelope(w.dmEvent()));
@@ -797,6 +842,18 @@ describe('a rate limit', () => {
     expect(refused()).toBe(1);
     expect(f.slack.of('chat.update').map((c) => c.args.text)).toEqual([text, text].map((s) => expect.stringContaining(s)));
     expect(w.ask).toHaveBeenCalledTimes(1);
+  });
+
+  it('adds a random part to the wait, so that a burst does not come back at once', async () => {
+    quiet();
+    vi.spyOn(Math, 'random').mockReturnValue(0.2);
+    const w = await world();
+    limitOnce('chat.update');
+    await w.deliver(w.envelope(w.dmEvent()));
+    await eventually(() => expect(f.slack.of('chat.update')).toHaveLength(1));
+    await sleep(1800);
+    expect(f.slack.of('chat.update')).toHaveLength(1);
+    await eventually(() => expect(f.slack.of('chat.update')).toHaveLength(2));
   });
 });
 
