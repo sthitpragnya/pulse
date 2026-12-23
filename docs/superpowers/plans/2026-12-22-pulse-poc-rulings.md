@@ -296,6 +296,12 @@ later ruling changed an earlier one, only the current rule is written here.
   three routes answer 409 `conflict`. Every route that adds or removes an owner writes the same audit entries, in Access's
   shape.
 - **R100 (Slack, Ask).** Access is checked again right before a delayed answer is posted.
+- **R101 (Task 16).** The web process needs a real mailer in production and refuses to start without one. The worker sends no
+  mail, so it starts without one, and refuses any call to send.
+- **R102 (Ask).** An hourly time is written in the person's zone. A chart by the hour names that zone in its title whenever it
+  is not the metric's; the metric's own zone is not added.
+- **R103 (all).** One organization never holds more than part of the database connections, so that others are still served
+  while its requests wait.
 - **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
   owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
