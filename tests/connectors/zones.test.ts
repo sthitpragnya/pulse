@@ -97,6 +97,16 @@ describe('a new time zone (R94)', () => {
     expect(await kept(id)).toEqual(NONE);
   });
 
+  it.each([
+    ['day', true],
+    ['instant', false],
+  ])('is audited with both zones, and for a %s metric with historyRestarted %s', async (grain, historyRestarted) => {
+    const id = await metric({ grain });
+    await patch(id, { timeZone: 'Asia/Kolkata' });
+    const [entry] = await sql(`SELECT detail FROM audit_log WHERE action = 'metric.update' AND target = '${id}'`);
+    expect(entry.detail).toMatchObject({ timeZone: 'Asia/Kolkata', oldTimeZone: 'America/Los_Angeles', historyRestarted });
+  });
+
   it('is not the zone the metric already has, and a rename deletes nothing', async () => {
     const id = await running();
     await patch(id, { name: `Renamed ${randomUUID()}`, timeZone: 'America/Los_Angeles' });
@@ -272,4 +282,25 @@ describe('a save during a fetch (R94)', () => {
       expect([archived[1].status, archived[2].status]).toEqual([200, 200]);
     }
   });
+});
+
+it.each(['PATCH', 'POST'])('%s answers invalid when a label is deleted while it is attached', async (method) => {
+  const id = await metric();
+  const [{ connection_id: connectionId }] = await sql(`SELECT connection_id FROM metric_sources WHERE metric_id = '${id}'`);
+  const [label] = await sql(`INSERT INTO labels (org_id, name) VALUES ('${ids.org}', '${randomUUID()}') RETURNING id`);
+  const deleted = Promise.withResolvers<void>();
+  const deleting = t.db.asOrg(ids.org, async (tx) => {
+    await tx.query('DELETE FROM labels WHERE id = $1', [label.id]);
+    deleted.resolve();
+    await sleep(500);
+  });
+  await deleted.promise;
+  const body = { name: `Labelled ${randomUUID()}`, labelIds: [label.id] };
+  const res = await (method === 'PATCH'
+    ? call('PATCH', `/api/admin/metrics/${id}`, body)
+    : call('POST', '/api/admin/metrics', {
+        ...body, unit: 'count', grain: 'day', rollup: 'sum', timeZone: 'UTC', connectionId, config, cadenceSeconds: 3600,
+      }));
+  await deleting;
+  expect(res).toMatchObject({ status: 400, json: { error: 'invalid' } });
 });

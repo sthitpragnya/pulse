@@ -96,16 +96,20 @@ const ADMIN_METRIC = `SELECT m.id, m.slug, m.name, m.description, m.unit, m.grai
   s.connection_id AS "connectionId", s.cadence_seconds AS "cadenceSeconds", s.last_success_at AS "lastSuccessAt",
   s.last_error AS "lastError", s.paused_reason AS "pausedReason", s.config,
   ARRAY(SELECT g.person_id FROM grants g WHERE g.metric_id = m.id AND g.who_kind = 'person' AND g.level = 3
-    ORDER BY g.person_id) AS "ownerIds"
+    ORDER BY g.person_id) AS "ownerIds",
+  -- As app.metric_owners, but any one owner will do (R98): of a group's Own grant only one active member is asked about.
+  EXISTS (SELECT FROM grants g CROSS JOIN LATERAL app.access(coalesce(g.person_id, (SELECT p.id FROM person_groups pg
+      JOIN persons p ON p.id = pg.person_id WHERE pg.group_id = g.group_id AND p.status = 'active' LIMIT 1)), m.id) a
+    WHERE g.level = 3 AND a.level = 3 AND (g.metric_id = m.id
+      OR g.label_id IN (SELECT ml.label_id FROM metric_labels ml WHERE ml.metric_id = m.id))) AS "hasOwner"
   FROM metrics m LEFT JOIN metric_sources s ON s.metric_id = m.id`;
 
 const adminMetric = async (tx: Tx, id: string) => (await tx.query(`${ADMIN_METRIC} WHERE m.id = $1`, [id]))[0];
 
 async function setLabels(tx: Tx, orgId: string, metricId: string, labelIds: string[]) {
-  const [found] = await tx.query<{ n: number }>('SELECT count(*)::int AS n FROM labels WHERE id = ANY($1::uuid[])', [
-    labelIds,
-  ]);
-  if (found!.n !== new Set(labelIds).size) throw invalid('Unknown label');
+  // Locked, so that none is deleted before it is attached.
+  const found = await tx.query('SELECT FROM labels WHERE id = ANY($1::uuid[]) FOR KEY SHARE', [labelIds]);
+  if (found.length !== new Set(labelIds).size) throw invalid('Unknown label');
   await tx.query('DELETE FROM metric_labels WHERE metric_id = $1 AND label_id <> ALL($2::uuid[])', [metricId, labelIds]);
   await tx.query(
     `INSERT INTO metric_labels (org_id, metric_id, label_id) SELECT $1, $2, id FROM labels WHERE id = ANY($3::uuid[])
@@ -237,7 +241,7 @@ async function sourceTimeZone(deps: AppDeps, orgId: string, c: StoredConnection,
   return own;
 }
 
-const otherZone = (own: string) => `The days of this source are in ${own}: leave the time zone out`;
+const otherZone = (own: string) => `The days of this source are in ${own}: use that time zone`;
 
 /** A day or week metric's history starts again in its new zone (R94): the next fetch reads the last days anew. */
 async function restart(tx: Tx, metricId: string) {
@@ -510,7 +514,7 @@ export function routes(deps: AppDeps): Hono {
       const differs = asked !== undefined && asked !== now.timeZone;
       // A rename, and any other save that leaves the source as it is, needs no tool.
       if (credentials && (now.moved || differs || (!now.archived && (now.newGrain || input.config !== undefined))))
-        zone = await sourceTimeZone(deps, c.var.orgId, { ...now.connection!, credentials }, input.timeZone);
+        zone = await sourceTimeZone(deps, c.var.orgId, { ...now.connection!, credentials });
       else if (differs) throw invalid(otherZone(now.timeZone));
     }
     const needsZone = !tells && now.grain !== 'instant' && (now.moved || now.newGrain);
@@ -550,13 +554,10 @@ export function routes(deps: AppDeps): Hono {
 
       // What a running fetch would bring is then out of date: without its lease, its result is dropped (R94).
       // Only a request that names the zone changes it: the change deletes history (R94).
-      if (zone !== undefined && input.timeZone === undefined && zone !== before.timeZone) {
-        throw invalid(
-          `The days of this source are in ${zone}, not the metric's ${before.timeZone}. ` +
-            `Saving with timeZone ${zone} starts the metric's history again`,
-        );
-      }
       const rezoned = zone !== undefined && zone !== before.timeZone;
+      if (zone !== undefined && zone !== (asked ?? before.timeZone))
+        throw invalid(otherZone(zone) + (rezoned ? `. It replaces ${before.timeZone} and starts the metric's history again` : ''));
+      const restarts = rezoned && (before.grain !== 'instant' || grain !== 'instant');
       const outdated =
         rezoned ||
         grain !== before.grain ||
@@ -618,7 +619,7 @@ export function routes(deps: AppDeps): Hono {
       }
       if (needsZone) requireZone(grain, zone);
 
-      if (rezoned && (before.grain !== 'instant' || grain !== 'instant')) await restart(tx, id);
+      if (restarts) await restart(tx, id);
       // Read again at once, unless it is paused or archived.
       if (outdated)
         await tx.query(
@@ -634,7 +635,7 @@ export function routes(deps: AppDeps): Hono {
         fields: Object.keys(input),
         ...(input.labelIds && { labelIds: input.labelIds }),
         ...(input.connectionId && { connectionId: input.connectionId }),
-        ...(rezoned && { timeZone: zone }),
+        ...(rezoned && { timeZone: zone, oldTimeZone: before.timeZone, historyRestarted: restarts }),
         ...owners,
       });
       return after;

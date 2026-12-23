@@ -899,6 +899,10 @@ describe('through the routes', () => {
     expect(await send('PATCH', `/api/admin/metrics/${id}`, { config: dau })).toMatchObject(
       restart('America/New_York', 'America/Los_Angeles'),
     );
+    // Sending the old zone gets the same advice, not the opposite one.
+    expect(await send('PATCH', `/api/admin/metrics/${id}`, { config: dau, timeZone: 'America/Los_Angeles' })).toEqual(
+      await send('PATCH', `/api/admin/metrics/${id}`, { config: dau }),
+    );
     expect(await stored(id, 'America/Los_Angeles')).toEqual(readings);
 
     const saved = await send('PATCH', `/api/admin/metrics/${id}`, { timeZone: 'America/New_York' });

@@ -158,6 +158,7 @@ describe('admin metric routes', () => {
     pausedReason: null,
     config: good,
     ownerIds: [randomUUID()],
+    hasOwner: true,
   };
   const pasted = [
     { ...good, headers: [{ name: 'Authorization', value: KEY }] },

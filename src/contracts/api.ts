@@ -146,6 +146,7 @@ const adminMetric = obj({
   lastError: text.nullable(),
   pausedReason: text.nullable(),
   ownerIds: z.array(id),
+  hasOwner: z.boolean(), // also through a group or label (R98)
   config: metricConfig.nullable(), // null without a source
 });
 const metricInput = obj({
