@@ -11,13 +11,16 @@ $$;
 
 -- The role decides the source: a person's organization comes only from their active row, so pulse.org_id
 -- means nothing in asPerson, and an invited or removed person has none.
+-- plpgsql, because it keeps its plan: as sql it was planned again in every call of app.access.
 CREATE FUNCTION app.current_org() RETURNS uuid
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, public, pg_temp AS $$
-  SELECT CASE current_setting('role')
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = app, public, pg_temp AS $$
+BEGIN
+  RETURN CASE current_setting('role')
     WHEN 'pulse_user' THEN
       (SELECT p.org_id FROM public.persons p WHERE p.id = app.current_person() AND p.status = 'active')
     WHEN 'pulse_org' THEN nullif(current_setting('pulse.org_id', true), '')::uuid
-  END
+  END;
+END
 $$;
 
 CREATE FUNCTION app.is_admin(p_person uuid) RETURNS boolean
@@ -31,39 +34,55 @@ $$;
 -- Access: decided in app.access and nowhere else
 
 -- One row per grant that reaches a metric. Composite foreign keys keep every joined row in one organization.
-CREATE FUNCTION app.access(p_person uuid)
+-- With p_metric, only the rows for that metric, reading only the grants on it and on its labels.
+-- jit: compiling takes ten times as long as running; the planner cannot know that one half of the UNION is empty.
+CREATE FUNCTION app.access(p_person uuid, p_metric uuid DEFAULT NULL)
 RETURNS TABLE (metric_id uuid, level smallint, via text, grant_id uuid)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, public, pg_temp AS $$
-  SELECT m.id, g.level,
-    g.who_kind || coalesce(' ' || gr.name, '') || coalesce(', label ' || l.name, ''),
-    g.id
-  FROM public.persons p
-  JOIN public.grants g ON g.org_id = p.org_id AND (
-    g.who_kind = 'everyone'
-    OR g.person_id = p.id
-    OR g.group_id IN (SELECT pg.group_id FROM public.person_groups pg WHERE pg.person_id = p.id)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, public, pg_temp SET jit = off AS $$
+  -- MATERIALIZED and the scalar subqueries below: look up a few rows by index for the few grants a person has,
+  -- instead of reading whole tables on every call.
+  WITH mine AS MATERIALIZED (
+    SELECT g.*
+    FROM public.persons p
+    JOIN (
+      SELECT a.*, coalesce(a.metric_id, ml.metric_id) AS reaches
+      FROM public.grants a LEFT JOIN public.metric_labels ml ON ml.label_id = a.label_id
+      WHERE p_metric IS NULL
+      UNION ALL
+      SELECT o.*, p_metric
+      FROM public.grants o
+      WHERE o.metric_id = p_metric
+        OR o.label_id = ANY (ARRAY(SELECT ml.label_id FROM public.metric_labels ml WHERE ml.metric_id = p_metric))
+    ) g ON g.org_id = p.org_id AND (
+      g.who_kind = 'everyone'
+      OR g.person_id = p.id
+      OR g.group_id IN (SELECT pg.group_id FROM public.person_groups pg WHERE pg.person_id = p_person)
+    )
+    WHERE p.id = p_person
+      AND p.org_id = app.current_org()
+      AND p.status = 'active'
+      -- In asPerson, only admins may ask about someone else.
+      AND (current_setting('role') = 'pulse_org' OR p.id = app.current_person() OR app.is_admin(app.current_person()))
   )
-  LEFT JOIN public.groups gr ON gr.id = g.group_id
-  LEFT JOIN public.labels l ON l.id = g.label_id
-  LEFT JOIN public.metric_labels ml ON ml.label_id = g.label_id
-  CROSS JOIN LATERAL (SELECT coalesce(g.metric_id, ml.metric_id) AS id) m
-  WHERE p.id = p_person
-    AND p.org_id = app.current_org()
-    AND p.status = 'active'
-    -- In asPerson, only admins may ask about someone else.
-    AND (current_setting('role') = 'pulse_org' OR p.id = app.current_person() OR app.is_admin(app.current_person()))
-    -- Archived metrics are gone for everyone (R39). This also drops a label no metric carries.
-    AND EXISTS (SELECT FROM public.metrics am WHERE am.id = m.id AND am.archived_at IS NULL)
+  SELECT m.reaches, m.level,
+    m.who_kind || coalesce(' ' || (SELECT gr.name FROM public.groups gr WHERE gr.id = m.group_id), '')
+      || coalesce(', label ' || (SELECT l.name FROM public.labels l WHERE l.id = m.label_id), ''),
+    m.id
+  FROM mine m
+  -- Archived metrics are gone for everyone (R39). This also drops a label no metric carries.
+  WHERE (SELECT am.archived_at IS NULL FROM public.metrics am WHERE am.id = m.reaches)
     -- One restricted label limits the metric to grants to named people, whichever way the grant got here.
-    AND (g.who_kind = 'person' OR NOT EXISTS (
-      SELECT FROM public.metric_labels rml JOIN public.labels rl ON rl.id = rml.label_id
-      WHERE rml.metric_id = m.id AND rl.restricted
+    AND (m.who_kind = 'person' OR NOT (
+      SELECT coalesce(bool_or(rl.restricted), false)
+      FROM public.metric_labels rml JOIN public.labels rl ON rl.id = rml.label_id
+      WHERE rml.metric_id = m.reaches
     ))
 $$;
 
 CREATE FUNCTION app.effective_level(p_person uuid, p_metric uuid) RETURNS smallint
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, public, pg_temp AS $$
-  SELECT coalesce(max(a.level), 0::smallint) FROM app.access(p_person) a WHERE a.metric_id = p_metric
+  -- The WHERE is for a null p_metric, which app.access takes as every metric.
+  SELECT coalesce(max(a.level), 0::smallint) FROM app.access(p_person, p_metric) a WHERE a.metric_id = p_metric
 $$;
 
 -- Complete in asOrg and for admins; anyone else is told only about themselves (see app.access).
@@ -79,17 +98,18 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, public, pg_temp AS $
     UNION
     SELECT pg.person_id FROM own JOIN public.person_groups pg ON pg.group_id = own.group_id
   )
-  SELECT c.id FROM candidates c WHERE app.effective_level(c.id, p_metric) = 3
+  -- Not app.effective_level: called once per row, it would plan app.access anew each time.
+  SELECT DISTINCT c.id FROM candidates c CROSS JOIN LATERAL app.access(c.id, p_metric) a WHERE a.level = 3
 $$;
 
 GRANT EXECUTE ON FUNCTION
   app.current_person(), app.current_org(), app.is_admin(uuid),
-  app.access(uuid), app.effective_level(uuid, uuid), app.metric_owners(uuid)
+  app.access(uuid, uuid), app.effective_level(uuid, uuid), app.metric_owners(uuid)
 TO pulse_user, pulse_org;
 
 -- Creating an organization (R3)
 
-CREATE FUNCTION app.create_org(p_name text, p_account uuid) RETURNS uuid
+CREATE FUNCTION app.create_org(p_name text, p_account uuid, p_time_zone text DEFAULT 'UTC') RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = app, public, pg_temp AS $$
 DECLARE
   v_email text;
@@ -102,14 +122,14 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION 'account is unknown or its email is not verified'; END IF;
   INSERT INTO public.orgs (name) VALUES (p_name) RETURNING id INTO v_org;
   INSERT INTO public.app_settings (org_id) VALUES (v_org);
-  INSERT INTO public.persons (org_id, account_id, email, name, status, is_admin)
-    VALUES (v_org, p_account, v_email, v_name, 'active', true) RETURNING id INTO v_person;
+  INSERT INTO public.persons (org_id, account_id, email, name, status, is_admin, time_zone)
+    VALUES (v_org, p_account, v_email, v_name, 'active', true, p_time_zone) RETURNING id INTO v_person;
   INSERT INTO public.audit_log (org_id, actor_person_id, action, target, detail)
     VALUES (v_org, v_person, 'org.create', v_org::text, jsonb_build_object('name', p_name));
   RETURN v_person;
 END
 $$;
-GRANT EXECUTE ON FUNCTION app.create_org(text, uuid) TO pulse_platform;
+GRANT EXECUTE ON FUNCTION app.create_org(text, uuid, text) TO pulse_platform;
 
 -- Triggers
 

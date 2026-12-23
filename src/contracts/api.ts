@@ -12,8 +12,8 @@ const empty = obj({});
 const id = z.uuid();
 /** For an id in a path: check it before it reaches the database. */
 export const pathId = id;
-/** Text from a request. Postgres refuses NUL. */
-const str = z.string().refine((s) => !s.includes('\0'), 'Unsupported character');
+/** Text from a request. Postgres refuses NUL, and half a surrogate pair in jsonb. */
+const str = z.string().refine((s) => !s.includes('\0') && s.isWellFormed(), 'Unsupported character');
 const time = z.iso.datetime();
 const text = z.string();
 const name = str.trim().min(1).max(200);
@@ -261,7 +261,7 @@ export const api = {
   'PATCH /api/admin/labels/:id': route(obj({ name: name.optional(), restricted: z.boolean().optional() }), obj({ label })),
   'DELETE /api/admin/labels/:id': route(empty, empty),
   // `cursor` is the last answer's nextCursor, opaque to Web. It holds the entry's time at the database's full
-  // precision and its id: entries of one transaction share their time.
+  // precision and its id, since two entries can share their time.
   'GET /api/admin/audit': route(
     obj({ cursor: str.max(200).optional(), limit: page.shape.limit, action: auditAction.optional() }),
     obj({
