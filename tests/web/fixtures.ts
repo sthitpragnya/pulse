@@ -1,7 +1,8 @@
 // What the browser tests share: a seeded company per test, signing in, and a few checks every screen must pass.
 // The people, metrics and grants are the approved mockup's; every address is invented.
-import { randomBytes, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { type BrowserContext, expect, type Locator, type Page, test as base } from '@playwright/test';
+import { sealCredentials } from '../../src/connectors/registry.ts';
 import { apiError } from '../../src/contracts/api.ts';
 import { createDb, type Db } from '../../src/lib/db.ts';
 import { instant, wall } from '../../src/metrics/periods.ts';
@@ -11,7 +12,17 @@ import { createAccount, createOrg, insert } from '../helpers/seed.ts';
 export const PASSWORD = 'correct horse battery staple';
 export const ZONE = 'Asia/Kolkata'; // the metrics' zone; the browser's is New York
 const DAY = 86_400_000;
+process.env.PULSE_MASTER_KEY = Buffer.alloc(32, 7).toString('base64'); // the server's, from playwright.config.ts
 const HOUR = 3_600_000;
+
+let keyFile: string | undefined; // one slow key per worker, made here so that the repository holds none
+/** A service account's key file, as Google gives it out. */
+export const serviceAccount = () =>
+  (keyFile ??= JSON.stringify({
+    type: 'service_account',
+    client_email: 'reader@invented-project.iam.gserviceaccount.com',
+    private_key: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  }));
 
 /** 30 finished days, the last one yesterday. */
 export const SIGNUPS = [
@@ -80,8 +91,8 @@ export async function seedCompany(db: Db) {
     for (const [key, name] of [['company', 'company-wide'], ['product', 'team:product'], ['engineering', 'team:engineering'], ['finance', 'restricted:finance']] as const) {
       await add('labels', { id: labels[key], name, restricted: key === 'finance' });
     }
-    await add('connections', { id: connections.ga, kind: 'ga4', name: 'Google Analytics, main site', credentials_encrypted: Buffer.from('not-a-real-secret'), status: 'connected' });
-    await add('connections', { id: connections.api, kind: 'generic', name: 'Status API', credentials_encrypted: Buffer.from('not-a-real-secret'), status: 'connected' });
+    await add('connections', { id: connections.ga, kind: 'ga4', name: 'Google Analytics, main site', credentials_encrypted: sealCredentials(org, connections.ga, { serviceAccountJson: serviceAccount(), propertyId: '312345678' }), status: 'connected' });
+    await add('connections', { id: connections.api, kind: 'generic', name: 'Status API', credentials_encrypted: sealCredentials(org, connections.api, { token: 'tool-key' }), status: 'connected' });
 
     for (const [key, spec] of Object.entries(METRICS) as [MetricKey, Spec][]) {
       const id = metrics[key];
