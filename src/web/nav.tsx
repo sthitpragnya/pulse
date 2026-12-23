@@ -6,6 +6,12 @@ type State = { next?: string; note?: string };
 let moved = false;
 /** The next heading drawn takes the focus: a new page starts there, and so does one whose controls went away. */
 export const focusHeading = () => void (moved = true);
+/** The same for what stands under a heading that may stay: that one takes the focus at once. */
+export function toHeading() {
+  const heading = [...document.querySelectorAll('h1')].find((h) => h.checkVisibility());
+  if (heading) heading.focus({ preventScroll: true });
+  else focusHeading();
+}
 export function takeFocus(heading: HTMLElement) {
   if (!heading.checkVisibility()) return; // its page is only kept, for later
   if (moved) heading.focus({ preventScroll: true });

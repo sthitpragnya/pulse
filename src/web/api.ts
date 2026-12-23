@@ -33,7 +33,7 @@ export async function call<R extends Route>(
 ): Promise<Reply<R>> {
   const [method, pattern] = route.split(' ') as [string, string];
   let url = pattern.replace(/:(\w+)/g, (_, key) => encodeURIComponent(path[key]!));
-  const init: RequestInit = { method, cache: 'no-store', ...(signal && { signal }) };
+  const init: RequestInit = { method, cache: 'no-store' };
   if (method === 'GET') {
     const query = new URLSearchParams(Object.entries(send as Record<string, string>).filter(([, v]) => v !== undefined));
     if (query.size) url += `?${query}`;
@@ -43,12 +43,20 @@ export async function call<R extends Route>(
   }
   let response: Response;
   let body: unknown;
+  const stop = new AbortController();
+  const abort = () => stop.abort();
+  const limit = setTimeout(abort, method === 'GET' ? 30_000 : 90_000); // Ask may take 60 s, a preview 30
+  signal?.addEventListener('abort', abort);
   try {
-    response = await fetch(url, init);
+    signal?.throwIfAborted();
+    response = await fetch(url, { ...init, signal: stop.signal });
     body = await response.json();
   } catch {
     signal?.throwIfAborted();
     throw new Failure('internal');
+  } finally {
+    clearTimeout(limit);
+    signal?.removeEventListener('abort', abort);
   }
   signal?.throwIfAborted();
   if (!response.ok) {

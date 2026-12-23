@@ -3,6 +3,7 @@ import { call, type Failure, type Reply } from '../api.ts';
 import { Failed, Field, Fire, Form, Submit } from '../components/ui.tsx';
 import { capital, condition, fromTyped, type Op, toTyped, typedIn } from '../format.ts';
 import { useAction } from '../hooks.ts';
+import { toHeading } from '../nav.tsx';
 import { duration } from '../../metrics/format.ts';
 import type { Rule, Shown } from './Metric.tsx';
 
@@ -124,7 +125,8 @@ export function Rules({ metric: m, rules, alerts, refresh, lost }: {
   // The control that had the focus is about to go away.
   const close = () => {
     setEditing(undefined);
-    heading.current!.focus();
+    if (heading.current!.checkVisibility()) heading.current!.focus();
+    else toHeading(); // the page has failed, and only the form was left of it
   };
   const gone = editing !== undefined && editing !== 'new' && !rules.some((r) => r.id === editing);
   useEffect(() => {

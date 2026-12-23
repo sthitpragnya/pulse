@@ -1,9 +1,10 @@
 // The small parts every screen is made of.
 import { type ComponentProps, type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { type Failure, words } from '../api.ts';
 import { capital, nameOf } from '../format.ts';
 import type { Action } from '../hooks.ts';
-import { focusHeading, Link, takeFocus } from '../nav.tsx';
+import { Link, takeFocus, toHeading } from '../nav.tsx';
 import { paths } from '../../contracts/paths.ts';
 
 const Warn = () => (
@@ -49,7 +50,7 @@ export const LoadError = ({ what, again }: { what: string; again: () => void }) 
   <>
     <Alert>{what} did not load.</Alert>
     <div>
-      <button type="button" className="bt2" onClick={() => { focusHeading(); again(); }}>Try again</button>
+      <button type="button" className="bt2" onClick={() => { flushSync(again); toHeading(); }}>Try again</button>
     </div>
   </>
 );

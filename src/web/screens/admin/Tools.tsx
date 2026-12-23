@@ -10,7 +10,7 @@ import { paths } from '../../../contracts/paths.ts';
 import { Act, type AdminMetric, type Connection, FORMER, Loaded, useAdmin } from './shared.tsx';
 
 type Connector = Reply<'GET /api/admin/connectors'>['connectors'][number];
-export const toolName = (connector: Connector | undefined, kind: string) =>
+const toolName = (connector: Connector | undefined, kind: string) =>
   kind === 'generic' ? 'Any API' : connector?.displayName ?? kind;
 const NEW = `${paths.tools}/new`;
 
@@ -39,7 +39,7 @@ function Status({ connection: c, metrics }: { connection: Connection; metrics: A
 
 export function Tools(props: ScreenProps) {
   const admin = useAdmin(props, load);
-  const { run, ask } = admin;
+  const { run, settle } = admin;
   const zone = props.me.person.timeZone;
   const [slackError] = useState(() => takeHash('error'));
 
@@ -48,15 +48,21 @@ export function Tools(props: ScreenProps) {
       const result = await call('POST /api/admin/connections/:id/test', {}, { path: { id: c.id } });
       return result.ok ? <Say>{c.name} works.</Say> : <Alert>{c.name} failed the test: {result.reason}</Alert>;
     });
-  const remove = (c: Connection, uses: string[]) => ask({
-    title: `Remove ${c.name}?`, yes: `Remove ${c.name}`, no: 'Keep it',
-    children: (
-      <p>{uses.length > 0 && `${listed(uses)} ${uses.length === 1 ? 'stops' : 'stop'} updating. ${uses.length === 1 ? 'Its' : 'Their'} history stays. `}The saved key is deleted.</p>
-    ),
-    then: () => run(async () => {
-      await call('DELETE /api/admin/connections/:id', {}, { path: { id: c.id } });
-      return <Say>{c.name} was removed.</Say>;
-    }),
+  const remove = (c: Connection) => settle(async () => {
+    const { metrics } = await call('GET /api/admin/metrics', {});
+    const uses = metrics.filter((m) => !m.archivedAt && m.connectionId === c.id).map((m) => m.name);
+    return {
+      questions: [{
+        title: `Remove ${c.name}?`, yes: `Remove ${c.name}`, no: 'Keep it', about: uses,
+        children: (
+          <p>{uses.length > 0 && `${listed(uses)} ${uses.length === 1 ? 'stops' : 'stop'} updating. ${uses.length === 1 ? 'Its' : 'Their'} history stays. `}The saved key is deleted.</p>
+        ),
+      }],
+      save: async () => {
+        await call('DELETE /api/admin/connections/:id', {}, { path: { id: c.id } });
+        return <Say>{c.name} was removed.</Say>;
+      },
+    };
   });
 
   return (
@@ -107,7 +113,7 @@ export function Tools(props: ScreenProps) {
                       <div className="acts">
                         {c.kind !== 'generic' && <Act name={`Test ${c.name}`} onClick={() => test(c)}>Test</Act>}
                         {c.fields.length > 0 && <Act name={`Replace key for ${c.name}`} onClick={() => go(`${paths.tools}/${c.id}`)}>Replace key</Act>}
-                        <Act name={`Remove ${c.name}`} onClick={() => remove(c, uses)}>Remove</Act>
+                        <Act name={`Remove ${c.name}`} onClick={() => remove(c)}>Remove</Act>
                       </div>,
                     ],
                   };

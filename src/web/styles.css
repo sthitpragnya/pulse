@@ -88,6 +88,7 @@ main{flex:1 1 0;min-width:0;padding:36px clamp(16px,3vw,44px) 48px;display:flex;
 summary{cursor:pointer;color:var(--link);min-height:24px}
 .set{border:0;margin:0;padding:0;min-width:0}.set legend{font-weight:600;font-size:15px;padding:0;margin-bottom:4px}
 .set .form{margin-bottom:8px}.set>.mut{margin:4px 0 8px}
+.ck>span{min-width:0;overflow-wrap:anywhere}
 .cks{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:0 16px}
 dialog{border:1px solid var(--card);border-radius:10px;padding:24px;max-width:480px;width:calc(100% - 32px);color:inherit}
 dialog::backdrop{background:rgba(36,19,41,.55)}
@@ -105,6 +106,7 @@ html{scroll-padding-top:72px}
 .reply{margin:8px 0 0;font:14px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow-y:auto}
 .kept{display:contents}
 /* Everything but forms, open questions and what they stand in. */
+@supports not selector(:has(a)){.unsure{display:none}}
 .unsure :not(:has(form,dialog),form,form *,dialog,dialog *){display:none!important}
 .hide{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 @media(max-width:760px){

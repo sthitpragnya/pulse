@@ -243,6 +243,53 @@ test('a session change: only a tab in view looks, a hidden one is covered and lo
   await expect(hidden.getByRole('main')).toContainText('MRR');
 });
 
+test('a request that hangs is given up, and then the account is looked at', async ({ page, co, signIn }) => {
+  await signIn(co.email('maya'));
+  await page.clock.install();
+  await page.goto(co.page('ctr'));
+  await expect(main(page)).toContainText('3.12%');
+  await page.route(/\/series/, () => {}); // never answered
+  const asked = page.waitForRequest(/\/series/);
+  await lookAgain(page);
+  await asked;
+  await page.waitForTimeout(300); // the rest of the page has its answers
+  await co.revoke('product');
+  await lookAgain(page);
+  await page.clock.runFor(31_000);
+  await expect(heading(page, 'Not available')).toBeVisible();
+  await expect(page.getByText('3.12%')).toHaveCount(0);
+});
+
+test('Try again on part of a page takes the focus at once, not later out of a field', async ({ page, co, signIn }) => {
+  await signIn(co.email('maya'));
+  await refuse(page, /\/series/, 500, { error: 'internal' });
+  await page.goto(co.page('signups'));
+  await expect(page.getByRole('alert')).toContainText('The chart did not load.');
+  await page.getByRole('button', { name: 'Edit metric' }).click();
+  await page.unroute(/\/series/);
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expect(heading(page, 'Signups')).toBeFocused();
+  const meaning = page.getByLabel('What it means');
+  await meaning.fill('12');
+  const looked = page.waitForResponse(/\/series/);
+  await lookAgain(page);
+  await looked;
+  await page.waitForTimeout(200);
+  await page.keyboard.type('34');
+  await expect(meaning).toHaveValue('1234');
+});
+
+test('Cancel in a form while the page has failed keeps the focus on the page', async ({ page, co, signIn }) => {
+  await signIn(co.email('maya'));
+  await page.goto(co.page('signups'));
+  await page.getByRole('button', { name: /^Edit.*Below 1,190/ }).click();
+  await refuse(page, '**/api/me', 500, { error: 'internal' });
+  await lookAgain(page);
+  await expect(page.getByRole('alert').filter({ visible: true })).toContainText('did not load');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('heading', { level: 1 }).filter({ visible: true })).toBeFocused();
+});
+
 test('many tabs that load at once do not set each other off', async ({ page, co, signIn }) => {
   await signIn(co.email('maya'));
   const tabs = [page, ...(await Promise.all(Array.from({ length: 5 }, () => page.context().newPage())))];

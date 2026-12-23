@@ -164,6 +164,8 @@ export function routes(deps: AppDeps): Hono {
     // Other people's names need the organization's view, after the level was checked above (R14).
     const others = await deps.db.asOrg(c.get('orgId'), async (tx) => {
       const owners = await people(tx, await ownerIds(tx, id));
+      // Each query looked again: had the access ended between two of them, a part would be missing without a word.
+      await requireLevel(tx, c.get('personId'), id, 1);
       if (seen.metric.level < 3) return { owners, followers: null };
       const following = await tx.query<{ id: string }>(
         `SELECT s.person_id AS id FROM subscriptions s JOIN persons p ON p.id = s.person_id

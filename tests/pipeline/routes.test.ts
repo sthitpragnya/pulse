@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { api } from '../../src/contracts/api.ts';
 import { evaluateRules } from '../../src/pipeline/rules.ts';
+import type { Tx } from '../../src/lib/db.ts';
 import { rebuildRollups, rollUp } from '../../src/pipeline/retention.ts';
 import { spyDb, type Query } from './delivery.ts';
 import { testApp } from '../helpers/app.ts';
@@ -553,21 +554,22 @@ describe('days are the metric\'s own, and honest (R88)', () => {
     ['GET /api/metrics/:id/series', 'AND id = $1', 2],
     ['GET /api/metrics/:id/series', 'WITH old AS', 1], // else "no data yet" beside a metric that has some
     ['GET /api/metrics/:id', 'metric_sources s ON', 1],
+    ['GET /api/metrics/:id', 'FROM alerts a', 1], // else "no alerts" beside a metric that has some
+    ['GET /api/metrics/:id', 'app.metric_owners', 1],
   ] as const)('%s: access that ends midway, before "%s" number %i, is a 404 (R104)', async (route, before, nth) => {
     const s = await setup();
     await s.w.store(s.m.id, point(daysAgo(1), 180));
     let seen = 0;
+    const watched = (tx: Tx): Tx => ({
+      query: async (sql, params) => {
+        if (sql.includes(before) && ++seen === nth) await s.w.run('DELETE FROM grants WHERE person_id = $1', [s.viewer]);
+        return tx.query(sql, params);
+      },
+    });
     const db: typeof t.db = {
       ...t.db,
-      asPerson: (id, fn) =>
-        t.db.asPerson(id, (tx) =>
-          fn({
-            query: async (sql, params) => {
-              if (sql.includes(before) && ++seen === nth) await s.w.run('DELETE FROM grants WHERE person_id = $1', [s.viewer]);
-              return tx.query(sql, params);
-            },
-          }),
-        ),
+      asPerson: (id, fn) => t.db.asPerson(id, (tx) => fn(watched(tx))),
+      asOrg: (id, fn) => t.db.asOrg(id, (tx) => fn(watched(tx))),
     };
     const got = await client(s.w.org, s.viewer, db)(route, s.id);
     expect(seen).toBeGreaterThanOrEqual(nth);

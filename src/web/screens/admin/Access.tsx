@@ -21,16 +21,23 @@ const Tabs = ({ now }: { now: keyof typeof TABS }) => (
 type Label = All['labels'][number];
 const Restricted = () => <span className="tag">Restricted</span>;
 
-/** Active people first, by name and address: two can share a name. */
+/** By name and address: two can share a name. */
 const personOption = (p: All['people'][number]) => (
   <option key={p.id} value={`person:${p.id}`}>{p.name ? `${p.name} (${p.email})` : p.email}</option>
 );
 
 function GiveAccess({ all, lost, done, start }: { all: All; lost: (e: Failure) => void; done: (said: ReactNode) => void; start: () => void }) {
   const action = useAction(lost);
-  const [on, setOn] = useState('');
-  const [who, setWho] = useState('');
+  const [pickedOn, setOn] = useState('');
+  const [pickedWho, setWho] = useState('');
   const [level, setLevel] = useState('1');
+  // What another admin took away meanwhile is not chosen any more.
+  const live = { label: all.labels, metric: all.metrics.filter((m) => !m.archivedAt), group: all.groups, person: all.people };
+  const still = (choice: string) => {
+    const [kind, id] = choice.split(':');
+    return choice === 'everyone' || live[kind as keyof typeof live]?.some((x) => x.id === id) ? choice : '';
+  };
+  const [on, who] = [still(pickedOn), still(pickedWho)];
   const [onKind, onId = ''] = on.split(':');
   const [whoKind, whoId = ''] = who.split(':');
   const metric = all.metrics.find((m) => m.id === onId);
@@ -62,7 +69,7 @@ function GiveAccess({ all, lost, done, start }: { all: All; lost: (e: Failure) =
           <select value={on} onChange={(e) => setOn(e.target.value)} required>
             <option value="" disabled>Choose a label or metric</option>
             <optgroup label="Labels">{all.labels.map((l) => <option key={l.id} value={`label:${l.id}`}>{l.name}</option>)}</optgroup>
-            <optgroup label="Metrics">{all.metrics.filter((m) => !m.archivedAt).map((m) => <option key={m.id} value={`metric:${m.id}`}>{m.name}</option>)}</optgroup>
+            <optgroup label="Metrics">{live.metric.map((m) => <option key={m.id} value={`metric:${m.id}`}>{m.name}</option>)}</optgroup>
           </select>
         </label>
         <label className="f grow">
@@ -206,52 +213,54 @@ export function Grants(props: ScreenProps) {
 
 export function Labels(props: ScreenProps) {
   const admin = useAdmin(props, loadGrants);
-  const { page, say, run, ask } = admin;
+  const { page, say, run, ask, settle } = admin;
   const creating = useAction(admin.lost);
   const taken = creating.error?.code === 'conflict';
 
-  const update = (l: Label, restricted: boolean) => () =>
-    run(async () => {
-      await call('PATCH /api/admin/labels/:id', { restricted }, { path: { id: l.id } });
-      return <Say>{l.name} is {restricted ? 'now' : 'no longer'} restricted.</Say>;
-    });
+  const update = async (l: Label, restricted: boolean) => {
+    await call('PATCH /api/admin/labels/:id', { restricted }, { path: { id: l.id } });
+    return <Say>{l.name} is {restricted ? 'now' : 'no longer'} restricted.</Say>;
+  };
   const restrict = (l: Label, grants: Grant[], all: All) => {
     const wide = grants.filter((g) => g.who.kind !== 'person');
     if (wide.length) {
       const has = few(wide.map((g) => (g.who.kind === 'group' ? `the ${all.who(g)} has ${LEVEL[g.level]} on it` : `everyone has ${LEVEL[g.level]} on it`)));
       const text = listed(has);
+      page.refresh(); // somebody else may have removed them
       return say(<Alert>{l.name} can’t be restricted yet. {text.charAt(0).toUpperCase() + text.slice(1)}. Remove {wide.length === 1 ? 'that grant' : 'those grants'} first.</Alert>);
     }
     ask({
       title: `Restrict ${l.name}?`, yes: `Restrict ${l.name}`, no: 'Cancel',
       children: <p>Only people named in a grant will see its metrics. Group and everyone access to them stops, also through their other labels.</p>,
-      then: update(l, true),
+      then: () => run(() => update(l, true)),
     });
   };
-  // What it names is read afresh: another admin may have given access since this page was loaded.
   const lift = (l: Label) =>
-    run(async () => {
+    settle(async () => {
       const all = await loadGrants();
       const back = all.metrics
         .filter((m) => !m.archivedAt && m.labels.some((own) => own.id === l.id))
-        .map((m) => ({ m, grants: regained(m, m.labels.map((own) => own.id), all, l.id) }))
+        .map((m) => ({ metric: m.name, grants: regained(m, m.labels.map((own) => own.id), all, l.id) }))
         .filter(({ grants }) => grants.length);
-      ask({
-        title: `Lift the restriction on ${l.name}?`, yes: 'Lift restriction', no: 'Keep it restricted',
-        children: (
-          <>
-            {back.map(({ m, grants }) => <Regained key={m.id} metric={m.name} grants={grants} all={all} />)}
-            {!back.length && <p>Nobody gets access back by this.</p>}
-            <p>From then on, groups and everyone can be given this label too.</p>
-          </>
-        ),
-        then: update(l, false),
-      });
-      return undefined;
+      return {
+        questions: [{
+          title: `Lift the restriction on ${l.name}?`, yes: 'Lift restriction', no: 'Keep it restricted',
+          about: back.map(({ metric, grants }) => [metric, grants.map((g) => g.id)]),
+          children: (
+            <>
+              <Regained back={back} all={all} />
+              {!back.length && <p>Nobody gets access back by this.</p>}
+              <p>From then on, groups and everyone can be given this label too.</p>
+            </>
+          ),
+        }],
+        save: () => update(l, false),
+      };
     });
   const remove = (l: Label, metrics: AdminMetric[]) => {
     if (metrics.length) {
       const archived = metrics.every((m) => m.archivedAt);
+      page.refresh();
       return say(
         <Alert>
           {l.name} is still on {listed(metrics.map((m) => (m.archivedAt ? `${m.name} (archived)` : m.name)))}.{' '}
@@ -398,7 +407,7 @@ export function Ai(props: ScreenProps) {
               <h2>Settings</h2>
               <Form
                 className="col form"
-                send={({ on, cap }) => {
+                send={({ on, cap }, _, form) => {
                   // Read here, not by a number field, which drops a decimal comma without a word.
                   const usd = /^\s*\d+(\.\d*)?\s*$/.test(cap!) ? Number(cap) : undefined;
                   setWrong(usd === undefined);
@@ -411,6 +420,9 @@ export function Ai(props: ScreenProps) {
                       ...(usd !== was.aiMonthlyCapUsd && { aiMonthlyCapUsd: usd }),
                     });
                     setWas(now);
+                    // The form holds what is saved, also what another admin changed: the next save compares with it (R110).
+                    (form.elements.namedItem('on') as HTMLInputElement).checked = now.aiEnabled;
+                    (form.elements.namedItem('cap') as HTMLInputElement).value = String(now.aiMonthlyCapUsd);
                     return <Say>{now.aiEnabled ? 'Saved.' : 'Saved. AI is off.'}</Say>;
                   });
                 }}

@@ -32,7 +32,7 @@ export function useLoad<T>(load: (signal: AbortSignal) => Promise<T>, deps: unkn
       stop.signal.throwIfAborted();
       return load(stop.signal);
     };
-    load(stop.signal).catch(again).finally(() => loading.delete(stop)).then(
+    load(stop.signal).finally(() => loading.delete(stop)).catch(again).then(
       (data) => stop.signal.aborted || setState({ data }),
       (e) => {
         if (stop.signal.aborted) return;

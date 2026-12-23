@@ -4,8 +4,8 @@ import { Table } from '../../components/Table.tsx';
 import { Head } from '../../components/ui.tsx';
 import { few, LEVEL, listed, moment } from '../../format.ts';
 import type { ScreenProps } from '../../main.tsx';
-import { focusHeading } from '../../nav.tsx';
 import { Log } from './Log.tsx';
+import { whenDenied } from './shared.tsx';
 
 type Entry = Reply<'GET /api/admin/audit'>['entries'][number];
 type Action = Entry['action'];
@@ -113,11 +113,7 @@ export function Audit({ me, reload }: ScreenProps) {
           }, signal && { signal });
           return { entries, next: nextCursor };
         }}
-        lost={(e) => {
-          if (e.code !== 'forbidden') return;
-          focusHeading();
-          reload.again();
-        }}
+        lost={whenDenied(reload)}
         what="the audit log"
         more="Show older changes"
         none="No changes of this kind yet."

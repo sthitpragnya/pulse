@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { call, words } from '../../api.ts';
+import { call, Failure, words } from '../../api.ts';
 import type { Me } from '../../components/Shell.tsx';
 import { LongTable, Table, Two } from '../../components/Table.tsx';
 import { Alert, Failed, Field, Form, NotAvailable, People as Picker, Say, Submit } from '../../components/ui.tsx';
@@ -17,12 +17,14 @@ async function load(signal?: AbortSignal) {
   const [{ people }, { groups }] = await Promise.all([call('GET /api/admin/people', {}, at), call('GET /api/admin/groups', {}, at)]);
   return { people, groups };
 }
+const members = (g: Group, people: Person[]) =>
+  people.filter((p) => g.memberIds.includes(p.id)).map(nameOf).sort((a, b) => a.localeCompare(b));
 const TOO_MANY = { rate_limited: 'Too many invitations. An address can be invited 5 times a day. Try again tomorrow.' };
 
 export function People(props: ScreenProps) {
   const { me } = props;
   const admin = useAdmin(props, load);
-  const { run, ask, page, say } = admin;
+  const { run, ask, settle, page, say } = admin;
   const inviting = useAction(admin.lost);
   const creating = useAction(admin.lost);
   const taken = inviting.error?.code === 'conflict' || inviting.error?.code === 'invalid';
@@ -46,7 +48,10 @@ export function People(props: ScreenProps) {
       return (
         <div className="acts">
           <Act name={`Resend invitation to ${name}`} onClick={() => run(async () => {
-            await invite(p);
+            // As it is now: another admin may have cancelled it, or invited them anew as no admin.
+            const now = (await call('GET /api/admin/people', {})).people.find((o) => o.id === p.id && o.status === 'invited');
+            if (!now) throw new Failure('not_found');
+            await invite(now);
             return <Say>New invitation sent to {p.email}. The old link no longer works.</Say>;
           }, TOO_MANY)}>Resend invitation</Act>
           <Act name={`Cancel invitation for ${name}`} onClick={() => ask({
@@ -95,23 +100,29 @@ export function People(props: ScreenProps) {
     );
   };
 
-  const deleteGroup = (g: Group, members: string[]) => ask({
-    title: `Delete the ${g.name} group?`, yes: 'Delete group', no: 'Keep it',
-    children: members.length ? (
-      <p>{listed(members)} {members.length === 1 ? 'stays' : 'stay'} in {orgName(me)}, but {members.length === 1 ? 'loses' : 'lose'} the access that comes only through this group.</p>
-    ) : <p>Nobody is in it. Any grants to it are deleted too.</p>,
-    then: () => run(async () => {
-      await call('DELETE /api/admin/groups/:id', {}, { path: { id: g.id } });
-      return <Say>The {g.name} group was deleted.</Say>;
-    }),
+  const deleteGroup = (g: Group) => settle(async () => {
+    const all = await load();
+    const now = all.groups.find((o) => o.id === g.id);
+    if (!now) throw new Failure('not_found');
+    const names = members(now, all.people);
+    return {
+      questions: [{
+        title: `Delete the ${now.name} group?`, yes: 'Delete group', no: 'Keep it', about: names,
+        children: names.length ? (
+          <p>{listed(names)} {names.length === 1 ? 'stays' : 'stay'} in {orgName(me)}, but {names.length === 1 ? 'loses' : 'lose'} the access that comes only through this group.</p>
+        ) : <p>Nobody is in it. Any grants to it are deleted too.</p>,
+      }],
+      save: async () => {
+        await call('DELETE /api/admin/groups/:id', {}, { path: { id: g.id } });
+        return <Say>The {now.name} group was deleted.</Say>;
+      },
+    };
   });
 
   return (
     <Loaded admin={admin} title="People and groups" what="the people" about="People join by invitation only. Changes take effect at once.">
       {({ people, groups }) => {
         const groupName = new Map(groups.map((g) => [g.id, g.name]));
-        const personName = new Map(people.map((p) => [p.id, nameOf(p)]));
-        const members = (g: Group) => g.memberIds.flatMap((id) => personName.get(id) ?? []).sort((a, b) => a.localeCompare(b));
         return (
           <>
             <section className="tint sec">
@@ -166,10 +177,10 @@ export function People(props: ScreenProps) {
                     key: g.id,
                     cells: [
                       <strong>{g.name}</strong>,
-                      few(members(g)).join(', ') || <None />,
+                      few(members(g, people)).join(', ') || <None />,
                       <div className="acts">
                         <Act name={`Edit ${g.name}`} onClick={() => go(`${paths.people}/${g.id}`)}>Edit</Act>
-                        <Act name={`Delete ${g.name}`} onClick={() => deleteGroup(g, members(g))}>Delete</Act>
+                        <Act name={`Delete ${g.name}`} onClick={() => deleteGroup(g)}>Delete</Act>
                       </div>,
                     ],
                   }))}

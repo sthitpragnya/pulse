@@ -1202,6 +1202,209 @@ test.describe('every admin screen', () => {
   });
 });
 
+test.describe('another admin changes something meanwhile (R110)', () => {
+  const zoneOf = async (co: Company) => (await co.sql('SELECT time_zone AS zone FROM metrics WHERE id = $1', [co.metrics.tickets]))[0]!.zone;
+  const pointsOf = async (co: Company) => (await co.sql('SELECT count(*)::int AS n FROM datapoints WHERE metric_id = $1', [co.metrics.tickets]))[0]!.n;
+  const rezone = (co: Company, zone: string) => co.sql('UPDATE metrics SET time_zone = $2 WHERE id = $1', [co.metrics.tickets, zone]);
+
+  test('another connection leaves a time zone changed meanwhile, and the history', async ({ page, co }) => {
+    await co.sql(`UPDATE metric_sources SET config = config || '{"timestampPath": "data[*].day"}' WHERE metric_id = $1`, [co.metrics.tickets]);
+    const other = await addApi(page, 'Status API, new');
+    expect((await page.request.delete(`/api/admin/connections/${co.connections.api}`)).ok()).toBe(true);
+    const saves = sent(page, 'PATCH /api/admin/metrics');
+    await edit(page, 'Support tickets opened');
+    await rezone(co, 'Europe/Berlin');
+    await pick(choice(page, 'Connection'), 'Status API, new');
+    await button(page, 'Save changes').click();
+    await said(page, 'Changes to Support tickets opened saved.');
+    expect(saves).toEqual([{ connectionId: other, timeZone: 'Europe/Berlin' }]);
+    expect([await zoneOf(co), await pointsOf(co)]).toEqual(['Europe/Berlin', 30]);
+  });
+
+  test('a connection given by another admin is not replaced', async ({ page, co }) => {
+    const [mine, theirs] = [await addApi(page, 'Mine'), await addApi(page, 'Theirs')];
+    expect((await page.request.delete(`/api/admin/connections/${co.connections.api}`)).ok()).toBe(true);
+    const saves = sent(page, 'PATCH /api/admin/metrics');
+    await edit(page, 'Support tickets opened');
+    await choice(page, 'Connection').selectOption(mine);
+    await co.sql('UPDATE metric_sources SET connection_id = $2 WHERE metric_id = $1', [co.metrics.tickets, theirs]);
+    await button(page, 'Save changes').click();
+    await expect(alertBox(page)).toContainText('Another admin gave this metric a connection meanwhile.');
+    expect(saves).toEqual([]);
+  });
+
+  test('the zone question is asked again when the zone has changed under it', async ({ page, co }) => {
+    const saves = sent(page, 'PATCH /api/admin/metrics');
+    await edit(page, 'Support tickets opened');
+    await choice(page, 'Time zone').selectOption('Europe/Paris');
+    await button(page, 'Save changes').click();
+    const box = page.getByRole('dialog');
+    await expect(box).toContainText('not in Asia/Kolkata');
+    await rezone(co, 'Europe/Berlin');
+    await button(box, 'Change it and start again').click();
+    await expect(box).toContainText('not in Europe/Berlin');
+    expect(saves).toEqual([]);
+    await button(box, 'Change it and start again').click();
+    await said(page, 'Changes to Support tickets opened saved.');
+    expect(saves).toEqual([{ timeZone: 'Europe/Paris' }]);
+  });
+
+  test('saving one AI setting twice leaves the other as another admin set it', async ({ page, co }) => {
+    await co.sql('UPDATE app_settings SET ai_enabled = true, ai_monthly_cap_usd = 20');
+    const saves = sent(page, 'PATCH /api/admin/settings');
+    await tab(page, 'AI');
+    const [on, cap] = [page.getByLabel('Answer questions with AI'), page.getByLabel('Monthly limit in US dollars')];
+    await expect(on).toBeChecked();
+    await co.sql('UPDATE app_settings SET ai_enabled = false');
+    saves.length = 0;
+    for (const limit of ['30', '40']) {
+      await cap.fill(limit);
+      await button(page, 'Save AI settings').click();
+      await expect.poll(() => co.sql('SELECT ai_enabled AS on, ai_monthly_cap_usd AS cap FROM app_settings')).toEqual([{ on: false, cap: Number(limit) }]);
+      await expect(on).not.toBeChecked();
+      await said(page, 'Saved. AI is off.');
+    }
+    expect(saves.filter((body) => 'aiEnabled' in body)).toEqual([]);
+  });
+
+  test('a restricted label put on while the question is open stays, and the question is asked again', async ({ page, co }) => {
+    await attach(co, 'mrr', co.labels.product);
+    const legal = await addLabel(co, 'restricted:legal', true);
+    const saves = sent(page, 'PATCH /api/admin/metrics');
+    await edit(page, 'MRR');
+    await tick(page, 'Labels', /restricted:finance/).uncheck();
+    await tick(page, 'Owners', 'Priya').check();
+    await button(page, 'Save changes').click();
+    const box = page.getByRole('dialog', { name: 'Take restricted:finance off MRR?' });
+    await expect(box).toContainText('Product group');
+    await attach(co, 'mrr', legal);
+    await button(box, 'Take it off and save').click();
+    await expect(box).toContainText('No grant to a group or to everyone starts working again.');
+    expect(saves).toEqual([]);
+    await button(box, 'Take it off and save').click();
+    await said(page, 'Changes to MRR saved.');
+    expect(saves).toHaveLength(1);
+    expect([...saves[0].labelIds].sort()).toEqual([co.labels.product, legal].sort());
+  });
+
+  test('lifting a restriction asks again when more people would regain access', async ({ page, co }) => {
+    const changed = sent(page, 'PATCH /api/admin/labels');
+    await tab(page, 'Labels');
+    await button(page, 'Lift restriction on restricted:finance').click();
+    const box = page.getByRole('dialog');
+    await expect(box).toContainText('Nobody gets access back by this.');
+    await attach(co, 'mrr', co.labels.product);
+    await button(box, 'Lift restriction').click();
+    await expect(box).toContainText(/Product group.*Alert.*team:product.*MRR/s);
+    expect(changed).toEqual([]);
+    await button(box, 'Lift restriction').click();
+    await said(page, 'restricted:finance is no longer restricted.');
+  });
+
+  test('deleting a group and removing a connection name what is true now, and ask again', async ({ page, co }) => {
+    const box = page.getByRole('dialog');
+    await open(page, 'people');
+    const join = (who: 'jun' | 'dev') =>
+      co.sql('INSERT INTO person_groups (org_id, person_id, group_id) VALUES ($1, $2, $3)', [co.org, co.people[who], co.groups.Product]);
+    await join('jun');
+    await button(page, 'Delete Product').click();
+    await expect(box).toContainText('Jun and Maya stay');
+    await join('dev');
+    await button(box, 'Delete group').click();
+    await expect(box).toContainText('Dev, Jun and Maya stay');
+    await expect(box).toContainText('This changed while you were deciding.');
+    await button(box, 'Delete group').click();
+    await said(page, 'The Product group was deleted.');
+
+    await open(page, 'tools');
+    await co.sql("UPDATE metrics SET name = 'Tickets' WHERE id = $1", [co.metrics.tickets]);
+    await button(page, 'Remove Status API').click();
+    await expect(box).toContainText('Tickets');
+  });
+
+  test('other names added by two admins are all kept', async ({ page, co }) => {
+    await edit(page, 'Signups');
+    await co.sql("UPDATE metrics SET synonyms = '{registrations,joins}' WHERE id = $1", [co.metrics.signups]);
+    await page.getByLabel('Other names people use').fill('registrations, new accounts');
+    await button(page, 'Save changes').click();
+    await said(page, 'Changes to Signups saved.');
+    expect(await co.sql('SELECT synonyms FROM metrics WHERE id = $1', [co.metrics.signups])).toEqual([{ synonyms: ['registrations', 'joins', 'new accounts'] }]);
+  });
+
+  test('an invitation sent again does not make somebody an admin again', async ({ page, co }) => {
+    const email = `tomas-${co.tag}@a.test`;
+    await page.request.post('/api/admin/people', { data: { email, isAdmin: true } });
+    await open(page, 'people');
+    await page.request.post('/api/admin/people', { data: { email, isAdmin: false } });
+    await button(page, `Resend invitation to ${email}`).click();
+    await said(page, 'The old link no longer works.');
+    expect(await co.sql('SELECT is_admin AS admin FROM persons WHERE email = $1', [email])).toEqual([{ admin: false }]);
+  });
+
+  test('a rule saved again after a lost answer is there once', async ({ page, co }) => {
+    await edit(page, 'Click-through');
+    await button(page, 'Add a rule').click();
+    await page.getByLabel('Number', { exact: true }).fill('2');
+    await page.route('**/api/admin/metrics/*', async (route) => {
+      if (route.request().method() !== 'PATCH') return route.fallback();
+      await route.fetch();
+      await route.abort();
+    });
+    await button(page, 'Save changes').click();
+    await expect(alertBox(page)).toContainText('Something went wrong');
+    await page.unroute('**/api/admin/metrics/*');
+    await button(page, 'Save changes').click();
+    await said(page, 'Changes to Click-through saved.');
+    expect(await co.sql('SELECT threshold FROM rules WHERE metric_id = $1', [co.metrics.ctr])).toEqual([{ threshold: 0.02 }]);
+  });
+
+  test('a choice that is gone is empty, and a removed connection is said', async ({ page, co }) => {
+    await open(page, 'access');
+    const form = page.getByRole('region', { name: 'Give access' }).or(main(page).locator('section').filter({ has: page.getByRole('heading', { name: 'Give access' }) }));
+    const [on, who] = [choice(form, 'On', true), choice(form, 'Who', true)];
+    await pick(on, 'Click-through');
+    await pick(who, 'Jun');
+    await co.sql('UPDATE metrics SET archived_at = now() WHERE id = $1', [co.metrics.ctr]);
+    expect((await page.request.delete(`/api/admin/people/${co.people.jun}`)).ok()).toBe(true);
+    await page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')));
+    await expect(on).toHaveValue('');
+    await expect(who).toHaveValue('');
+
+    await anyApi(page);
+    expect((await page.request.delete(`/api/admin/connections/${co.connections.api}`)).ok()).toBe(true);
+    await page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')));
+    await said(page, 'Status API was removed.');
+  });
+});
+
+test('a restricted label says beside it who loses access', async ({ page }) => {
+  await edit(page, 'Daily active users');
+  const labels = page.getByRole('group', { name: 'Labels' });
+  await expect(labels).not.toContainText('access when you save');
+  await tick(page, 'Labels', /restricted:finance/).check();
+  await expect(labels).toContainText('Everyone and the Product group lose access when you save.');
+  await tick(page, 'Labels', /restricted:finance/).uncheck();
+  await expect(labels).not.toContainText('access when you save');
+});
+
+test('long names and addresses fit a phone, and a label on many metrics a dialog', async ({ page, co }) => {
+  await co.sql('UPDATE persons SET email = $2, name = $3 WHERE id = $1', [co.people.dev, `${'a'.repeat(50)}${co.tag}@a.test`, 'N'.repeat(150)]);
+  await co.sql('UPDATE labels SET name = $2 WHERE id = $1', [co.labels.engineering, 'l'.repeat(150)]);
+  await page.setViewportSize({ width: 360, height: 800 });
+  await edit(page, 'Signups');
+  await checkScreen(page);
+
+  await co.sql(`INSERT INTO metrics (org_id, slug, name, description, unit, grain, rollup, time_zone)
+    SELECT $1, 'bulk-' || n, 'Bulk ' || n, '', 'count', 'day', 'sum', 'UTC' FROM generate_series(1, 200) n`, [co.org]);
+  await co.sql(`INSERT INTO metric_labels (org_id, metric_id, label_id) SELECT $1, m.id, l FROM metrics m, unnest($2::uuid[]) l WHERE m.slug LIKE 'bulk-%'`,
+    [co.org, [co.labels.finance, co.labels.product]]);
+  await tab(page, 'Labels');
+  await button(page, 'Lift restriction on restricted:finance').click();
+  const box = page.getByRole('dialog');
+  await expect(box).toContainText(/Product group.*and 190 more/s);
+  expect(await box.evaluate((el) => el.scrollHeight)).toBeLessThan(800);
+});
+
 test.describe('a look at the account that fails twice hides what was loaded, not what is being typed', () => {
   const FORMS: [string, string, (page: Page) => Promise<unknown>][] = [
     ['add a metric', 'Other names people use', async (page) => {

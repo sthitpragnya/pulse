@@ -2,7 +2,7 @@
 import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from 'react';
 import { call, type Failure, type Reply, words } from '../../api.ts';
 import { Alert, Confirm, Failed, Head, Kept, Say } from '../../components/ui.tsx';
-import { LEVEL, nameOf } from '../../format.ts';
+import { LEVEL, listed, nameOf } from '../../format.ts';
 import { useAction, useLoad } from '../../hooks.ts';
 import type { ScreenProps } from '../../main.tsx';
 import { focusHeading, pageState } from '../../nav.tsx';
@@ -14,17 +14,20 @@ export type AdminMetric = Reply<'GET /api/admin/metrics'>['metrics'][number];
 export type Connection = Reply<'GET /api/admin/connections'>['connections'][number];
 type Own = Parameters<typeof words>[1];
 type Question = Omit<ComponentProps<typeof Confirm>, 'onYes' | 'onNo'> & { then: () => void };
+/** `about` is what the question says will happen, to tell whether that is still so. */
+export type Asked = Omit<Question, 'then'> & { about: unknown };
 
+export const whenDenied = (reload: ScreenProps['reload']) => (error: Failure) => {
+  if (error.code !== 'forbidden') return;
+  focusHeading();
+  reload.again();
+};
 /**
  * An admin page: what it loads, its changes one at a time, and the one message about the last of them. Whoever stopped
  * being an admin loses the whole page, since the account is read again from the start.
  */
 export function useAdmin<T>({ reload }: Pick<ScreenProps, 'reload'>, load: (signal?: AbortSignal) => Promise<T>) {
-  const denied = (error: Failure) => {
-    if (error.code !== 'forbidden') return;
-    focusHeading();
-    reload.again();
-  };
+  const denied = whenDenied(reload);
   const page = useLoad(load, [], denied);
   const [note, setNote] = useState<ReactNode>(() => {
     const said = pageState().note; // what the form that led here has saved
@@ -57,8 +60,26 @@ export function useAdmin<T>({ reload }: Pick<ScreenProps, 'reload'>, load: (sign
       page.refresh();
     });
   };
+  /**
+   * Asks before a change, by what `prepare` reads. After each yes it reads again, so that only what was agreed to is done, to
+   * what is there by then (R110).
+   */
+  const settle = (prepare: () => Promise<{ questions: Asked[]; save: () => Promise<ReactNode> }>, own?: Own, agreed: string[] = []) =>
+    run(async () => {
+      const { questions, save } = await prepare();
+      const key = (q: Asked) => JSON.stringify([q.title, q.about]);
+      const next = questions.find((q) => !agreed.includes(key(q)));
+      if (!next) return save();
+      const again = agreed.some((q) => JSON.parse(q)[0] === next.title);
+      ask({
+        ...next,
+        children: <>{again && <p><strong>This changed while you were deciding. Please look again.</strong></p>}{next.children}</>,
+        then: () => settle(prepare, own, [...agreed, key(next)]),
+      });
+      return undefined;
+    }, own);
   return {
-    page, lost, denied, action, run, ask,
+    page, lost, denied, action, run, ask, settle,
     say: setNote,
     message: <div className="note">{action.error ? <Failed error={action.error} own={own} /> : note}</div>,
     dialog: question && (
@@ -135,15 +156,20 @@ export function regained(m: AdminMetric, labelIds: string[], { grants, labels }:
   if (labels.some((l) => l.restricted && l.id !== lifted && labelIds.includes(l.id))) return [];
   return grants.filter((g) => g.who.kind !== 'person' && reaches(g, m.id, labelIds));
 }
-export function Regained({ metric: m, grants, all }: { metric: string; grants: Grant[]; all: Grants }) {
-  if (!grants.length) return null;
+/** `back`: each metric with the grants that work again for it. */
+export function Regained({ back, all }: { back: { metric: string; grants: Grant[] }[]; all: Grants }) {
+  const names = new Map<Grant, string[]>();
+  for (const { metric, grants } of back) for (const g of grants) names.set(g, [...names.get(g) ?? [], metric]);
+  if (!names.size) return null;
+  const shown = [...names].slice(0, 10);
   return (
     <>
-      <p>These grants start working for {m} again at once:</p>
+      <p>These grants start working again at once:</p>
       <ul className="plain">
-        {grants.map((g) => (
-          <li key={g.id}><strong>{all.who(g)}</strong>, {LEVEL[g.level]}{'labelId' in g.what && `, through ${all.label(g.what.labelId)}`}</li>
+        {shown.map(([g, metrics]) => (
+          <li key={g.id}><strong>{all.who(g)}</strong>, {LEVEL[g.level]}{'labelId' in g.what && `, through ${all.label(g.what.labelId)}`}, on {listed(metrics)}</li>
         ))}
+        {names.size > shown.length && <li>{names.size - shown.length} more</li>}
       </ul>
     </>
   );

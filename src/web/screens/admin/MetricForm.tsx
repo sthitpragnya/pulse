@@ -11,7 +11,7 @@ import { paths } from '../../../contracts/paths.ts';
 import { duration, formatValue } from '../../../metrics/format.ts';
 import { wall } from '../../../metrics/periods.ts';
 import { readRule, RuleFields } from '../Rules.tsx';
-import { type AdminMetric, type Connection, type Grants, Loaded, loadGrants, merged, otherOwners, Regained, regained, useAdmin } from './shared.tsx';
+import { type AdminMetric, type Asked, type Connection, type Grants, Loaded, loadGrants, merged, otherOwners, Regained, regained, useAdmin } from './shared.tsx';
 
 type Rule = AdminMetric['rules'][number];
 type Grain = AdminMetric['grain'];
@@ -82,7 +82,9 @@ function mergedRules(first: Rule[], mine: Typed[], now: Rule[]) {
     if (!own && first.some((f) => f.id === n.id)) return []; // taken out here
     return [{ id: n.id, ...plain(own && edited(own) ? own : n) }];
   });
-  const added = mine.filter((r) => !r.id || (edited(r) && !now.some((n) => n.id === r.id)));
+  // One like it that came meanwhile is this one, saved by a try whose answer was lost.
+  const there = (r: Typed) => now.some((n) => !first.some((f) => f.id === n.id) && same(plain(n), plain(r)));
+  const added = mine.filter((r) => (!r.id || (edited(r) && !now.some((n) => n.id === r.id))) && !there(r));
   return [...kept, ...added.map(plain)];
 }
 
@@ -93,6 +95,10 @@ function Shared({ all, metric: m, about, unit, grain }: {
   all: Grants; metric?: AdminMetric; about: ComponentProps<'textarea'>; unit: string; grain: Grain;
 }) {
   const others = m ? otherOwners(m, all) : [];
+  const [put, setPut] = useState<string[]>([]);
+  const now = m && all.metrics.find((other) => other.id === m.id);
+  const wide = now ? regained(now, now.labels.map((l) => l.id), all).map((g) => (g.who.kind === 'group' ? `the ${all.who(g)}` : 'everyone')) : [];
+  const lose = [...new Set(wide)].sort(); // everyone first
   return (
     <>
       <label className="f">What it means<textarea name="description" rows={3} maxLength={2000} {...about} /></label>
@@ -107,8 +113,16 @@ function Shared({ all, metric: m, about, unit, grain }: {
         <div className="cks">
           {all.labels.map((l) => (
             <label className="ck" key={l.id}>
-              <input type="checkbox" name="label" value={l.id} defaultChecked={m?.labels.some((own) => own.id === l.id)} />
-              <span>{l.name} {l.restricted && <span className="tag">Restricted</span>}</span>
+              <input
+                type="checkbox" name="label" value={l.id} defaultChecked={m?.labels.some((own) => own.id === l.id)}
+                onChange={(e) => setPut(e.target.checked ? [...put, l.id] : put.filter((id) => id !== l.id))}
+              />
+              <span>
+                {l.name} {l.restricted && <span className="tag">Restricted</span>}
+                {l.restricted && put.includes(l.id) && lose.length > 0 && (
+                  <><br /><span role="status">{capital(listed(lose))} {lose.length === 1 ? 'loses' : 'lose'} access when you save.</span></>
+                )}
+              </span>
             </label>
           ))}
         </div>
@@ -248,6 +262,7 @@ function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAd
   const [templateId, setTemplateId] = useState('');
   const template = templates.find((t) => t.id === templateId) ?? templates[0];
   const generic = connection.kind === 'generic';
+  const removed = connection.id !== connectionId && all.connections.find((c) => c.id === connectionId);
   const zones = useState(() => timeZones(me.person.timeZone))[0];
 
   const [s, setSource] = useState<Source>({
@@ -337,6 +352,7 @@ function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAd
               {live.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </label>
+          {removed && <p role="status">{removed.name} was removed. This metric now uses {connection.name}.</p>}
           {generic ? (
             <>
               <div className="row">
@@ -399,6 +415,16 @@ function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAd
                   </select>
                 </label>
                 <TimeZone zones={zones} value={s.zone} onChange={(zone) => set({ zone })} />
+              </>
+            )}
+          </div>
+          {generic && (
+            <>
+              <p className="mut">
+                {s.grain === 'instant' ? 'Its days start and end in this time zone.'
+                : 'A day or a week needs the path to its time, and the time zone the tool counts its days in. For a number that is only the current state, choose “A moment”.'}
+              </p>
+              <div className="row">
                 <label className="f">Unit<select value={unitKind} onChange={(e) => setUnitKind(e.target.value)}>{options(UNITS)}</select></label>
                 {unitKind === 'money' && (
                   <Field
@@ -410,15 +436,9 @@ function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAd
                   Over a longer time, show the
                   <select value={s.rollup} onChange={(e) => set({ rollup: e.target.value as Source['rollup'] })}>{options(ROLLUPS)}</select>
                 </label>
-              </>
-            )}
-          </div>
-          {generic && (
-            <p className="mut">
-              {s.grain === 'instant' ? 'Its days start and end in this time zone.'
-              : 'A day or a week needs the path to its time, and the time zone the tool counts its days in. For a number that is only the current state, choose “A moment”.'}
-              {unit === 'percent' && ' Pulse reads 0.25 as 25%.'}
-            </p>
+              </div>
+              {unit === 'percent' && <p className="mut">Pulse reads 0.25 as 25%.</p>}
+            </>
           )}
           <Shared
             all={all}
@@ -475,7 +495,6 @@ function NewConnection({ all, metric: m, removed }: { all: All; metric: AdminMet
   );
 }
 
-type Asked = { title: string; yes: string; no: string; children: ReactNode };
 type Change = Parameters<typeof call<'PATCH /api/admin/metrics/:id'>>[1];
 
 export function EditMetric({ id, ...props }: ScreenProps & { id: string }) {
@@ -494,26 +513,29 @@ export function EditMetric({ id, ...props }: ScreenProps & { id: string }) {
     return undefined;
   };
   const send = (m: AdminMetric, generic: boolean, fields: Record<string, string>, form: FormData) =>
-    admin.run(async () => {
-      // Read again, so that nobody else's change is undone and the questions name who has access by now.
+    admin.settle(async () => {
       const all = await loadGrants();
       const now = all.metrics.find((other) => other.id === id && !other.archivedAt);
       if (!now) throw new Failure('not_found');
       const description = fields.description!.trim();
-      const synonyms = readNames(fields.synonyms!);
       const rules = mergedRules(m.rules, readRules(fields, m.unit), now.rules);
-      const rezoned = fields.timeZone !== m.timeZone;
+      // Chosen here, and not what it is already.
+      const rezoned = fields.timeZone !== m.timeZone && fields.timeZone !== now.timeZone;
+      const connectionId = fields.connection && fields.connection !== now.connectionId ? fields.connection : undefined;
+      if (connectionId && now.connectionId !== m.connectionId) {
+        throw new Failure('conflict', 'Another admin gave this metric a connection meanwhile. Open it again to see which.');
+      }
       const labels = merged('labelIds', m.labels.map((l) => l.id), form.getAll('label') as string[], now.labels.map((l) => l.id));
       const change: Change = {
         ...(description !== m.description.trim() && { description }),
-        ...(!same(synonyms, m.synonyms) && { synonyms }),
+        ...merged('synonyms', m.synonyms, readNames(fields.synonyms!), now.synonyms),
         ...labels,
         ...merged('ownerIds', m.ownerIds, form.getAll('owner') as string[], now.ownerIds),
         ...(rules && { rules }),
         ...(fields.cadence && Number(fields.cadence) !== m.cadenceSeconds && { cadenceSeconds: Number(fields.cadence) }),
-        ...(fields.connection && { connectionId: fields.connection }),
-        // The server wants to hear the zone when a day or week metric changes its connection, also the same one.
-        ...((rezoned || (fields.connection && generic && m.grain !== 'instant')) && { timeZone: fields.timeZone! }),
+        ...(connectionId && { connectionId }),
+        // The server wants to hear the zone when a day or week metric changes its connection: then the one it has now.
+        ...((rezoned || (connectionId && generic && now.grain !== 'instant')) && { timeZone: rezoned ? fields.timeZone! : now.timeZone }),
       };
       const questions: Asked[] = [];
       const off = now.labels.filter((l) => l.restricted && labels.labelIds && !labels.labelIds.includes(l.id));
@@ -522,10 +544,10 @@ export function EditMetric({ id, ...props }: ScreenProps & { id: string }) {
         const back = regained(now, labels.labelIds!, all);
         const lose = [...new Set(all.grants.filter((g) => g.who.kind === 'person' && 'labelId' in g.what && off.some((l) => l.id === (g.what as { labelId: string }).labelId)).map(all.who))];
         questions.push({
-          title: `Take ${names} off ${m.name}?`, yes: 'Take it off and save', no: 'Keep the label',
+          title: `Take ${names} off ${m.name}?`, yes: 'Take it off and save', no: 'Keep the label', about: [back.map((g) => g.id), lose],
           children: (
             <>
-              <Regained metric={m.name} grants={back} all={all} />
+              <Regained back={[{ metric: m.name, grants: back }]} all={all} />
               {!back.length && <p>No grant to a group or to everyone starts working again.</p>}
               {lose.length > 0 && <p>{listed(lose)} {lose.length === 1 ? 'loses' : 'lose'} the access they have through {names}.</p>}
             </>
@@ -534,23 +556,19 @@ export function EditMetric({ id, ...props }: ScreenProps & { id: string }) {
       }
       if (rezoned) {
         questions.push(m.grain === 'instant' ? {
-          title: `Change the time zone of ${m.name}?`, yes: 'Change the time zone', no: `Keep ${m.timeZone}`,
-          children: <p>Its days are then days in {fields.timeZone}, not in {m.timeZone}. Its readings stay, but daily totals from long ago keep the old days.</p>,
+          title: `Change the time zone of ${m.name}?`, yes: 'Change the time zone', no: `Keep ${now.timeZone}`, about: now.timeZone,
+          children: <p>Its days are then days in {fields.timeZone}, not in {now.timeZone}. Its readings stay, but daily totals from long ago keep the old days.</p>,
         } : {
-          title: `Start the history of ${m.name} again?`, yes: 'Change it and start again', no: `Keep ${m.timeZone}`,
+          title: `Start the history of ${m.name} again?`, yes: 'Change it and start again', no: `Keep ${now.timeZone}`, about: now.timeZone,
           children: (
             <>
-              <p>Its days are then days in {fields.timeZone}, not in {m.timeZone}, so its old numbers no longer fit.</p>
+              <p>Its days are then days in {fields.timeZone}, not in {now.timeZone}, so its old numbers no longer fit.</p>
               <p>Its history and its open alerts are deleted. The next fetch brings the last days again.</p>
             </>
           ),
         });
       }
-      if (!questions.length) return save(m, change);
-      const next = ([first, ...rest]: Asked[]) =>
-        first ? admin.ask({ ...first, then: () => next(rest) }) : void admin.run(() => save(m, change), TOO_LONG);
-      next(questions);
-      return undefined;
+      return { questions, save: () => save(m, change) };
     }, TOO_LONG);
 
   const connection = (data ?? kept)?.connections.find((c) => c.id === was?.connectionId);
