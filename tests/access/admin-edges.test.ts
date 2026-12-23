@@ -1,0 +1,89 @@
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { call, company, type Company } from './admin.ts';
+import { answer, world, type World } from './helpers.ts';
+
+let w: World;
+let c: Company;
+beforeAll(async () => {
+  w = await world();
+  c = await company(w);
+});
+afterAll(() => w?.t.drop());
+
+const statuses = async (requests: Promise<Response>[]) => (await Promise.all(requests)).map((r) => r.status).sort();
+const forPerson = (personId: string, metricId: string) => ({ who: { kind: 'person', personId }, what: { metricId }, level: 1 });
+
+it('of two admins demoting or removing each other one is too late, also when a third remains', async () => {
+  const org = await company(w);
+  for (let i = 0; i < 3; i++) {
+    const [a, b] = [await org.member(true), await org.member(true)];
+    const demote = (by: Company['b'], id: string) => by.req('PATCH', `/api/admin/people/${id}`, { body: { isAdmin: false } });
+    expect(await statuses([demote(a.b, b.person), demote(b.b, a.person)])).toEqual([200, 403]);
+    const [d, e] = [await org.member(true), await org.member(true)];
+    const both = await statuses([d.b.delete(`/api/admin/people/${e.person}`), e.b.delete(`/api/admin/people/${d.person}`)]);
+    // 401 when the first removal was finished before the second request's session was read.
+    expect([[200, 403], [200, 401]]).toContainEqual(both);
+  }
+});
+
+it('a person removed by two admins at once is recorded once', async () => {
+  const [second, u] = [await c.member(true), await c.member()];
+  const { result } = await c.audited(() => statuses([c.b, second.b].map((b) => b.delete(`/api/admin/people/${u.person}`))));
+  expect(result).toEqual([200, 404]);
+  expect(await w.sql('SELECT id FROM sessions WHERE person_id = $1', [u.person])).toEqual([]);
+});
+
+it('a group deleted, or a person removed, while being granted to leaves no grant and no server error', async () => {
+  const metric = await c.metric('Race');
+  for (let i = 0; i < 5; i++) {
+    const [group, u] = [await c.group(`Race ${i}`), await c.member()];
+    const [toGroup, , toPerson] = await Promise.all([
+      c.b.post('/api/admin/grants', { who: { kind: 'group', groupId: group }, what: { metricId: metric }, level: 1 }),
+      c.b.delete(`/api/admin/groups/${group}`),
+      c.b.post('/api/admin/grants', forPerson(u.person, metric)),
+      c.b.delete(`/api/admin/people/${u.person}`),
+    ]);
+    for (const res of [toGroup!, toPerson!]) expect([200, 404]).toContain(res.status);
+    expect(await w.inOrg(c.org, 'SELECT id FROM grants WHERE group_id = $1 OR person_id = $2', [group, u.person])).toEqual([]);
+  }
+});
+
+it('ids in capitals still mark a self-grant and name a member once', async () => {
+  const { entry } = await c.audited(async () =>
+    call(c.b, 'POST /api/admin/grants', { body: forPerson(c.person.toUpperCase(), await c.metric('Caps')) }),
+  );
+  expect(entry.detail.self_grant).toBe(true);
+  const [id, u] = [await c.group('Caps'), await c.member()];
+  const memberIds = [u.person, u.person.toUpperCase()];
+  const changed = await c.audited(() => call(c.b, 'PATCH /api/admin/groups/:id', { id, body: { memberIds } }));
+  expect(changed.result.group.memberIds).toEqual([u.person]);
+  expect(changed.entry.detail).toEqual({ name: 'Caps', added: [u.email], removed: [] });
+});
+
+it('a grant on an archived metric is not found, and a change that changes nothing is not recorded', async () => {
+  const metric = await c.metric('Archived');
+  await w.inOrg(c.org, 'UPDATE metrics SET archived_at = now() WHERE id = $1', [metric]);
+  const label = await c.label('same');
+  const group = await c.group('same');
+  const before = [await c.state(), await c.audits()];
+  expect(await answer(await c.b.post('/api/admin/grants', forPerson(c.person, metric)))).toEqual([404, { error: 'not_found' }]);
+  await call(c.b, 'PATCH /api/admin/people/:id', { id: c.person, body: { isAdmin: true } });
+  await call(c.b, 'PATCH /api/admin/labels/:id', { id: label, body: { name: 'same', restricted: false } });
+  await call(c.b, 'PATCH /api/admin/groups/:id', { id: group, body: { memberIds: [] } });
+  await call(c.b, 'PATCH /api/admin/settings', { body: { aiEnabled: true } });
+  expect([await c.state(), await c.audits()]).toEqual(before);
+});
+
+it('an audit cursor with an impossible date is invalid', async () => {
+  for (const at of ['0000-01-01T00:00:00.000000Z', '2026-02-30T00:00:00.000000Z']) {
+    expect(await answer(await c.b.get(`/api/admin/audit?cursor=${at}_${c.person}`)), at).toEqual([400, { error: 'invalid' }]);
+  }
+});
+
+it('a direct grant is dated in the zone of the person who holds it', async () => {
+  const u = await c.member();
+  await call(u.b, 'PATCH /api/me/settings', { body: { timeZone: 'Asia/Kolkata' } });
+  await c.grant({ who_kind: 'person', person_id: u.person, metric_id: await c.metric('Dated'), created_at: '2026-12-11T20:00:00Z' });
+  const { metrics } = await call(c.b, 'GET /api/admin/people/:id/access', { id: u.person });
+  expect(metrics[0]!.reasons[0]!.via).toBe('granted by Priya, 12 Dec');
+});

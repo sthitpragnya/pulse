@@ -1,12 +1,13 @@
 import type { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
-import { ApiError, audit, Forbidden, NotFound, parseBody, reply, requireAdmin } from '../contracts/access.ts';
-import { api, pathId } from '../contracts/api.ts';
+import { ApiError, audit, Forbidden, NotFound, parseBody, reply } from '../contracts/access.ts';
+import { api } from '../contracts/api.ts';
 import type { AppDeps } from '../contracts/deps.ts';
-import type { AccountVars, PersonVars } from '../contracts/session.ts';
+import type { AccountVars } from '../contracts/session.ts';
 import { inviteLink } from '../contracts/paths.ts';
 import { hhmm } from '../lib/db.ts';
 import { canonicalTimeZone } from '../metrics/periods.ts';
+import { asAdmin, refuse, signedIn, target } from './admin.ts';
 import { callerAddress, count, inviteKeys, tokenKeys } from './limits.ts';
 import { checkStrength, hashPassword } from './passwords.ts';
 import { currentSession, newToken, sameOrigin, sha256, startSession, switchSession } from './session.ts';
@@ -18,7 +19,7 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
   const origin = sameOrigin(env);
   // Looked up per request: Foundation's tests build the app without a session.
   const requireAccount = createMiddleware<{ Variables: AccountVars }>((c, next) => deps.session.requireAccount(c, next));
-  const requirePerson = createMiddleware<{ Variables: PersonVars }>((c, next) => deps.session.requirePerson(c, next));
+  const requirePerson = signedIn(deps);
 
   const orgName = async (orgId: string) =>
     (await db.asOrg(orgId, (tx) => tx.query<{ name: string }>('SELECT name FROM orgs WHERE id = $1', [orgId])))[0]!.name;
@@ -165,10 +166,9 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
     const { personId, orgId } = c.var;
     const token = newToken();
     // Before counting, so that only an admin can use up the organization's invitations.
-    await db.asOrg(orgId, (tx) => requireAdmin(tx, personId));
+    await asAdmin(deps, c, async () => {});
     const forget = await count(db, inviteKeys(orgId, email));
-    const invited = db.asOrg(orgId, async (tx) => {
-      await requireAdmin(tx, personId);
+    const invited = asAdmin(deps, c, async (tx) => {
       // An invited or removed person is invited afresh, and the old link stops working (R31).
       const [row] = await tx.query<{ id: string; email: string; name: string | null; status: string; isAdmin: boolean }>(
         `INSERT INTO persons AS p (org_id, email, is_admin, invite_token_hash, invite_expires_at)
@@ -200,27 +200,22 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
   });
 
   app.delete('/api/admin/people/:id', requirePerson, async (c) => {
-    const { personId, orgId } = c.var;
-    const target = c.req.param('id');
-    await db.asOrg(orgId, async (tx) => {
-      await requireAdmin(tx, personId);
-      if (!pathId.safeParse(target).success) throw new NotFound();
-      const [before] = await tx.query<{ status: string; name: string }>(
-        'SELECT status, coalesce(name, email) AS name FROM persons WHERE id = $1',
-        [target],
+    const id = await asAdmin(deps, c, async (tx) => {
+      const [before] = await tx.query<{ id: string; status: string; name: string }>(
+        "SELECT id, status, coalesce(name, email) AS name FROM persons WHERE id = $1 AND status <> 'removed'",
+        [target(c)],
       );
-      if (!before || before.status === 'removed') throw new NotFound();
-      try {
-        await tx.query("UPDATE persons SET status = 'removed' WHERE id = $1", [target]);
-      } catch (error) {
-        // The only check this update can break is the last-admin trigger (R16).
-        if ((error as { code?: string }).code === '23514') throw new ApiError('last_admin');
-        throw error;
-      }
-      await audit(tx, personId, before.status === 'invited' ? 'invite.cancel' : 'person.remove', target, { name: before.name });
+      if (!before) throw new NotFound();
+      // The only check this update can break is the last-admin trigger (R16).
+      await tx
+        .query("UPDATE persons SET status = 'removed' WHERE id = $1", [before.id])
+        .catch(refuse({ 23514: new ApiError('last_admin') }));
+      const action = before.status === 'invited' ? 'invite.cancel' : 'person.remove';
+      await audit(tx, c.var.personId, action, before.id, { name: before.name });
+      return before.id;
     });
     // requirePerson already refuses them; this drops the rows.
-    await db.asPlatform((tx) => tx.query('DELETE FROM sessions WHERE person_id = $1', [target]));
+    await db.asPlatform((tx) => tx.query('DELETE FROM sessions WHERE person_id = $1', [id]));
     return reply(c, 'DELETE /api/admin/people/:id', {});
   });
 }
