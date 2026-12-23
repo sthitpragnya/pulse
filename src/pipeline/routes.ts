@@ -102,7 +102,7 @@ export function routes(deps: AppDeps): Hono {
 
   /**
    * A change to one metric. Its row is locked first, so that rules, owners and the grain cannot change under each
-   * other; then the level is checked.
+   * other; then the level is checked. With `min` 0 it is left to `fn`.
    */
   const change = <T>(c: Ctx, min: Level, fn: (tx: Tx, metric: { id: string; name: string; grain: string }) => Promise<T>) => {
     const id = param(c, 'id');
@@ -114,7 +114,7 @@ export function routes(deps: AppDeps): Hono {
           'SELECT name, grain FROM metrics WHERE id = $1 FOR NO KEY UPDATE',
           [id],
         );
-        await requireLevel(tx, c.get('personId'), id, min);
+        if (min) await requireLevel(tx, c.get('personId'), id, min);
         return fn(tx, { id, ...metric! });
       })
       .catch(tooBusy);
@@ -274,10 +274,18 @@ export function routes(deps: AppDeps): Hono {
   });
 
   app.delete('/api/metrics/:id/rules/:ruleId', signedIn, async (c) => {
-    await change(c, 1, async (tx, m) => {
+    await change(c, 0, async (tx, m) => {
+      // One's own alert may go whatever access is left (R109).
+      const mine = await tx.query('DELETE FROM rules WHERE id = $1 AND metric_id = $2 AND person_id = $3 RETURNING id', [
+        param(c, 'ruleId'),
+        m.id,
+        c.get('personId'),
+      ]);
+      if (mine.length) return;
+      await requireLevel(tx, c.get('personId'), m.id, 1);
       const found = await ownRule(tx, c, m.id);
       await tx.query('DELETE FROM rules WHERE id = $1', [found.id]);
-      if (!found.personal) await audited(tx, c, m, { rule: found.id, removed: true });
+      await audited(tx, c, m, { rule: found.id, removed: true });
     });
     return reply(c, 'DELETE /api/metrics/:id/rules/:ruleId', {});
   });

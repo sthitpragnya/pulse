@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
+import { Field } from './ui.tsx';
 
 type Props = {
   columns: [name: string, width: number][];
@@ -26,6 +27,30 @@ export const Table = ({ columns, rows, keep }: Props) => (
     </tbody>
   </table>
 );
+
+const SHORT = 20;
+const PAGE = 50;
+/** A list that can have thousands of rows: it can be searched, and only some rows are drawn at once. */
+export function LongTable<T>({ columns, items, row, text, find }: {
+  columns: Props['columns']; items: T[]; row: (item: T) => Props['rows'][number]; /** What a search looks in. */ text: (item: T) => string; find: string;
+}) {
+  const [q, setQ] = useState('');
+  const [most, setMost] = useState(PAGE);
+  const typed = q.trim().toLowerCase();
+  const found = typed ? items.filter((item) => text(item).toLowerCase().includes(typed)) : items;
+  return (
+    <>
+      {(q || items.length > SHORT) && (
+        <div className="form"><Field label={find} type="search" value={q} onChange={(e) => { setQ(e.target.value); setMost(PAGE); }} /></div>
+      )}
+      {(q || found.length > most) && (
+        <p role="status" className="mut">{found.length ? `Showing ${Math.min(most, found.length)} of ${found.length}.` : 'Nothing matches.'}</p>
+      )}
+      {found.length > 0 && <Table columns={columns} rows={found.slice(0, most).map(row)} />}
+      {found.length > most && <div><button type="button" className="bt2" onClick={() => setMost(most + PAGE)}>Show more</button></div>}
+    </>
+  );
+}
 export const Two = ({ first, second }: { first: ReactNode; second: ReactNode }) => (
   <>{first}<br /><span className="mut">{second}</span></>
 );

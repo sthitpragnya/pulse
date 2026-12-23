@@ -209,13 +209,16 @@ test.describe('metric page', () => {
     expect(await co.sql('SELECT 1 FROM rules WHERE person_id = $1', [co.people.maya])).toEqual([]);
   });
 
-  test('a reading that must last says for how long, and one\'s own alert below Alert has no Remove', async ({ page, co }) => {
+  test('a reading that must last says for how long, and one\'s own alert can be removed below Alert too (R109)', async ({ page, co }) => {
     await co.sql(`INSERT INTO rules (org_id, metric_id, kind, op, threshold, for_minutes) VALUES (app.current_org(), $1, 'threshold', '>', 300, 150)`, [co.metrics.response]);
     await co.sql(`INSERT INTO rules (org_id, metric_id, person_id, kind, op, threshold) VALUES (app.current_org(), $1, $2, 'threshold', '>', 400)`, [co.metrics.response, co.people.maya]);
     await page.goto(co.page('response'));
     await expect(main(page)).toContainText('Above 300 ms for 2 hours 30 minutes.');
     await expect(main(page)).toContainText('Above 400 ms');
-    await expect(act(page, /^Remove/)).toHaveCount(0);
+    await act(page, /^Remove/).click(); // the one of their own only
+    await expect(main(page)).not.toContainText('Above 400 ms');
+    await expect(main(page)).toContainText('Above 300 ms');
+    expect(await co.sql('SELECT threshold::int FROM rules WHERE metric_id = $1 AND threshold IN (300, 400)', [co.metrics.response])).toEqual([{ threshold: 300 }]);
   });
 
   test('names itself while it loads', async ({ page, co }) => {

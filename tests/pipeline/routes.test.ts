@@ -311,6 +311,31 @@ describe('following and rules', () => {
     expect(await s.rulesInDb()).toEqual([]);
   });
 
+  it('lets a person remove their own alert whatever access they have left, and nothing more (R109)', async () => {
+    const s = await setup();
+    const shared = await s.w.rule(s.m.id);
+    const del = (who: typeof s.owner, ruleId: string) => who('DELETE /api/metrics/:id/rules/:ruleId', { ...s.id, ruleId });
+    for (const [who, person] of [[s.view, s.viewer], [s.is(s.nobody), s.nobody]] as const) {
+      const own = await s.w.rule(s.m.id, { person_id: person });
+      expect((await who('PATCH /api/metrics/:id/rules/:ruleId', { ...s.id, ruleId: own }, rule)).status).toBe(person === s.viewer ? 403 : 404);
+      expect((await del(who, own)).status).toBe(200);
+      expect((await del(who, own)).status).toBe(404);
+    }
+    expect((await del(s.view, shared)).status).toBe(403);
+    expect((await del(s.is(s.nobody), shared)).status).toBe(404);
+    expect((await s.rulesInDb()).map((r) => r.id)).toEqual([shared]);
+    expect(await s.audits()).toEqual([]);
+  });
+
+  it('takes a year of minutes at most (R109)', async () => {
+    const s = await setup({ grain: 'instant' });
+    const post = (body: object) => s.owner('POST /api/metrics/:id/rules', s.id, { ...body, personal: false });
+    for (const [minutes, status] of [[525_600, 200], [525_601, 400]] as const) {
+      expect((await post({ ...rule, forMinutes: minutes })).status).toBe(status);
+      expect((await post({ kind: 'stale', staleMinutes: minutes })).status).toBe(status);
+    }
+  });
+
   it.each(['day', 'week'] as const)('refuses forMinutes on a %s metric', async (grain) => {
     const s = await setup({ grain });
     const slow = { ...rule, forMinutes: 5 };

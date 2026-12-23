@@ -1,11 +1,12 @@
 import { Component, type ComponentType, type ReactNode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { call, session } from './api.ts';
-import { type Account, ADMIN, type Me, Shell } from './components/Shell.tsx';
+import { type Account, type Me, Shell } from './components/Shell.tsx';
 import { Head, Kept, LoadError, Loading, NotAvailable } from './components/ui.tsx';
 import { Checked, useLoad } from './hooks.ts';
 import { joining, onSessionChanged, Redirect, sessionChanged, usePath } from './nav.tsx';
 import { paths } from '../contracts/paths.ts';
+import { Admin } from './screens/admin/Admin.tsx';
 import { AcceptInvite } from './screens/AcceptInvite.tsx';
 import { Ask } from './screens/Ask.tsx';
 import { Explore } from './screens/Explore.tsx';
@@ -98,9 +99,7 @@ function Screen({ path, ...props }: { path: string } & ScreenProps) {
   if (Page) return <Page {...props} />;
   const metricId = path.match(/^\/metrics\/([^/]+)$/)?.[1];
   if (metricId) return <Metric key={metricId} id={metricId} me={props.me} />;
-  // Task 15 puts its screens here.
-  const admin = props.me.person.isAdmin && ADMIN.find(([, to]) => to === path);
-  return admin ? <Head title={admin[0]}>This page is not built yet.</Head> : <NotAvailable />;
+  return props.me.person.isAdmin ? <Admin path={path} {...props} /> : <NotAvailable />;
 }
 
 function App() {

@@ -7,10 +7,10 @@ import { duration } from '../../metrics/format.ts';
 import type { Rule, Shown } from './Metric.tsx';
 
 /** Not type=number, which drops a decimal comma without a word: 1184,5 would be saved as 11845. */
-const Amount = ({ label, defaultValue }: { label: string; defaultValue?: string }) => (
+const Amount = ({ label, name = 'number', defaultValue }: { label: string; name?: string; defaultValue?: string }) => (
   <Field
     label={label}
-    name="number"
+    name={name}
     inputMode="decimal"
     pattern="-?(\d+(\.\d*)?|\.\d+)(e-\d+)?"
     title="A plain number, such as 1184.5"
@@ -19,9 +19,9 @@ const Amount = ({ label, defaultValue }: { label: string; defaultValue?: string 
     defaultValue={defaultValue}
   />
 );
-// shortcut: a year at most, checked here only; the contract could say it for every caller.
-const Minutes = ({ label, ...input }: { label: string; min: number; defaultValue: number | string }) => (
-  <Field label={label} name="minutes" type="number" step="1" max={525_600} required {...input} />
+/** A year at most (R109). */
+const Minutes = ({ label, ...input }: { label: string; name: string; min: number; defaultValue: number | string }) => (
+  <Field label={label} type="number" step="1" max={525_600} required {...input} />
 );
 /** When a value is judged: a day or week once it is over, a reading at once. */
 const judged = (metric: Shown) => (metric.grain === 'instant' ? '' : `finished ${metric.grain}`);
@@ -57,41 +57,55 @@ export function AddMyAlert({ metric: m, done, lost }: { metric: Shown; done: (sa
 
 const KINDS = { '<': 'goes below', '>': 'goes above', '<=': 'is at or below', '>=': 'is at or above', stale: 'has not updated' };
 
+/** The fields of one rule. `prefix` tells several in one form apart; `readRule` reads them back. */
+export function RuleFields({ unit, grain, rule, prefix = '', label = `Number${typedIn(unit)}`, autoFocus }: {
+  unit: string; grain: Shown['grain']; rule: Rule | undefined; prefix?: string; label?: string; autoFocus?: boolean;
+}) {
+  const [kind, setKind] = useState<string>(!rule ? '<' : rule.kind === 'stale' ? 'stale' : rule.op);
+  const limit = rule?.kind === 'threshold' ? rule : undefined;
+  return (
+    <>
+      <label className="f">
+        When it
+        <select name={`${prefix}kind`} autoFocus={autoFocus} value={kind} onChange={(e) => setKind(e.target.value)}>
+          {Object.entries(KINDS).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+        </select>
+      </label>
+      {kind === 'stale' ? (
+        <Minutes key="stale" name={`${prefix}minutes`} label="For, in minutes" min={1} defaultValue={rule?.kind === 'stale' ? rule.staleMinutes : ''} />
+      ) : (
+        <>
+          <Amount key="limit" name={`${prefix}number`} label={label} defaultValue={limit ? toTyped(limit.threshold, unit) : ''} />
+          {grain === 'instant' && (
+            <Minutes name={`${prefix}minutes`} label="For at least, in minutes" min={0} defaultValue={limit?.forMinutes ?? 0} />
+          )}
+        </>
+      )}
+    </>
+  );
+}
+export function readRule(fields: Record<string, string>, unit: string, prefix = '') {
+  const kind = fields[`${prefix}kind`] as Op | 'stale';
+  const minutes = Number(fields[`${prefix}minutes`] ?? 0);
+  return kind === 'stale'
+    ? { kind, staleMinutes: minutes }
+    : { kind: 'threshold' as const, op: kind, threshold: fromTyped(fields[`${prefix}number`]!, unit), forMinutes: minutes };
+}
+
 function RuleForm({ metric: m, rule, close, saved, lost }: {
   metric: Shown; rule: Rule | undefined; close: () => void; saved: (here: boolean) => void; lost: (e: Failure) => void;
 }) {
   const action = useAction(lost);
-  const [kind, setKind] = useState<Op | 'stale'>(!rule ? '<' : rule.kind === 'stale' ? 'stale' : rule.op);
-  const limit = rule?.kind === 'threshold' ? rule : undefined;
-  const send = ({ number, minutes = '0' }: Record<string, string>) =>
+  const send = (fields: Record<string, string>) =>
     action.run(async () => {
-      const input = kind === 'stale'
-        ? { kind, staleMinutes: Number(minutes) }
-        : { kind: 'threshold' as const, op: kind, threshold: fromTyped(number!, m.unit), forMinutes: Number(minutes) };
+      const input = readRule(fields, m.unit);
       if (rule) await call('PATCH /api/metrics/:id/rules/:ruleId', input, { path: { id: m.id, ruleId: rule.id } });
       else await call('POST /api/metrics/:id/rules', { ...input, personal: false }, { path: { id: m.id } });
       saved(action.here());
     });
   return (
     <Form send={send}>
-      <div className="row">
-        <label className="f">
-          When it
-          <select autoFocus value={kind} onChange={(e) => setKind(e.target.value as Op | 'stale')}>
-            {Object.entries(KINDS).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
-          </select>
-        </label>
-        {kind === 'stale' ? (
-          <Minutes key="stale" label="For, in minutes" min={1} defaultValue={rule?.kind === 'stale' ? rule.staleMinutes : ''} />
-        ) : (
-          <>
-            <Amount key="limit" label={`Number${typedIn(m.unit)}`} defaultValue={limit ? toTyped(limit.threshold, m.unit) : ''} />
-            {m.grain === 'instant' && (
-              <Minutes label="For at least, in minutes" min={0} defaultValue={limit?.forMinutes ?? 0} />
-            )}
-          </>
-        )}
-      </div>
+      <div className="row"><RuleFields unit={m.unit} grain={m.grain} rule={rule} autoFocus /></div>
       <Failed error={action.error} />
       <div className="acts">
         <Submit action={action}>Save rule</Submit>
@@ -139,7 +153,7 @@ export function Rules({ metric: m, rules, alerts, refresh, lost }: {
               <strong>{name}</strong>{lasting}{rule.kind === 'threshold' && judged(m) && ` on a ${judged(m)}`}.{' '}
               {rule.personal ? 'Goes to you only.' : 'Goes to owners.'} {firing(rule) && <Fire>Firing</Fire>}
             </p>
-            {m.level >= (rule.personal ? 2 : 3) && (
+            {(rule.personal || m.level === 3) && (
               <div className="acts tight">
                 {!rule.personal && <button type="button" className="lnk" aria-label={`Edit rule: ${name}`} onClick={() => setEditing(rule.id)}>Edit</button>}
                 <button type="button" className="lnk" aria-label={`Remove ${rule.personal ? 'my alert' : 'rule'}: ${name}`} aria-disabled={removing.busy} onClick={(e) => remove(rule, e.currentTarget)}>Remove</button>

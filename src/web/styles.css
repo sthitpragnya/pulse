@@ -87,12 +87,22 @@ main{flex:1 1 0;min-width:0;padding:36px clamp(16px,3vw,44px) 48px;display:flex;
 .key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:15px}.key span{display:inline-flex;align-items:center;gap:6px}.key i{width:12px;height:12px;border-radius:3px;flex:none}
 summary{cursor:pointer;color:var(--link);min-height:24px}
 .set{border:0;margin:0;padding:0;min-width:0}.set legend{font-weight:600;font-size:15px;padding:0;margin-bottom:4px}
-.set .form{margin-bottom:8px}
+.set .form{margin-bottom:8px}.set>.mut{margin:4px 0 8px}
 .cks{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:0 16px}
 dialog{border:1px solid var(--card);border-radius:10px;padding:24px;max-width:480px;width:calc(100% - 32px);color:inherit}
 dialog::backdrop{background:rgba(36,19,41,.55)}
 .text{white-space:pre-line}
 .tight{gap:16px}
+.tag{display:inline-block;background:var(--peach);border-radius:6px;padding:1px 8px;font-size:14px;font-weight:600;color:var(--ink);white-space:nowrap}
+.btn:disabled{opacity:.45;cursor:not-allowed}.btn:disabled:hover{background:var(--purple)}
+.split{display:flex;flex-wrap:wrap;gap:32px;align-items:flex-start}.split>div{flex:3 1 420px;min-width:0;gap:28px}.split>aside{flex:2 1 300px;min-width:0}
+.row>.method{flex:0 1 110px}.filter{max-width:320px}.plain{margin:0;padding:0;list-style:none}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;border-bottom:1px solid var(--card);padding-bottom:10px}
+.tabs>a{padding:9px 14px;border-radius:8px;text-decoration:none;color:var(--purple);font-weight:600}.tabs>a:hover{background:var(--tint)}.tabs>a[aria-current]{background:var(--on)}
+/* What a row's button did is said above the table, so it stays in view further down. */
+.note{position:sticky;top:0;z-index:1;background:#fff;padding:8px 0}.note:empty{display:none}
+html{scroll-padding-top:72px}
+.reply{margin:8px 0 0;font:14px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow-y:auto}
 [hidden]{display:none!important}.kept{display:contents}
 .hide{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 @media(max-width:760px){
@@ -107,5 +117,5 @@ main{padding-top:28px}h1{font-size:32px}
 .t tbody th,.t tbody td{border:0;padding:4px 0}
 .t td[data-l]{display:grid;grid-template-columns:104px minmax(0,1fr);gap:8px}.t td[data-l]::before{content:attr(data-l);color:var(--mut);font-size:15px}
 .t.keep{display:table}.t.keep tbody{display:table-row-group}.t.keep thead{display:table-header-group;position:static;clip-path:none}.t.keep tr{display:table-row}.t.keep th,.t.keep td{display:table-cell;width:auto!important;padding:8px 6px}
-.tint,.card{padding:18px 16px}
+.tint,.card{padding:18px 16px}.split>div,.split>aside{flex:1 1 100%}
 }

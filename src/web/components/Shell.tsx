@@ -8,7 +8,7 @@ export type Account = Reply<'GET /api/me'>;
 export type Me = Account & { person: NonNullable<Account['person']> };
 
 const MAIN = [['Home', paths.home], ['Explore', paths.explore], ['Ask', paths.ask], ['Settings', paths.settings]] as const;
-export const ADMIN = [
+const ADMIN = [
   ['People', paths.people], ['Tools', paths.tools], ['Metrics', paths.metricsAdmin], ['Access', paths.access], ['Audit', paths.audit],
 ] as const;
 
@@ -18,7 +18,9 @@ function Nav({ label, links, path, children }: {
   return (
     <nav aria-label={label}>
       {children}
-      {links.map(([name, to]) => <Link key={to} to={to} {...(to === path && { 'aria-current': 'page' })}>{name}</Link>)}
+      {links.map(([name, to]) => (
+        <Link key={to} to={to} aria-current={to === path ? 'page' : path.startsWith(`${to}/`) ? 'true' : undefined}>{name}</Link>
+      ))}
     </nav>
   );
 }

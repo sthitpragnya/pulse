@@ -77,6 +77,13 @@ const addLabel = async (co: Company, name: string, restricted = false) =>
 const attach = (co: Company, key: MetricKey, label: string) =>
   co.sql('INSERT INTO metric_labels (org_id, metric_id, label_id) VALUES ($1, $2, $3)', [co.org, co.metrics[key], label]);
 
+/** Another connection to any API, with the secret the seeded one has. */
+async function addApi(page: Page, name: string): Promise<string> {
+  const res = await page.request.post('/api/admin/connections', { data: { kind: 'generic', name, credentials: { token: 'tool-key' } } });
+  expect(res.ok()).toBe(true);
+  return (await res.json()).connection.id;
+}
+
 test.beforeEach(({ co, signIn }) => signIn(co.email('priya')));
 
 test.describe('people', () => {
@@ -313,6 +320,13 @@ test.describe('tools', () => {
     await expect(row(page, 'MRR')).toContainText(/connection removed/i);
   });
 
+  test('a connection to any API says "Not tried yet" until a metric used it (R108)', async ({ page, co }) => {
+    await addApi(page, 'Billing API');
+    await open(page, 'tools');
+    await expect(row(page, 'Billing API')).toContainText('Not tried yet');
+    await expect(row(page, 'Status API')).toContainText('Connected');
+  });
+
   test('tests a connection', async ({ page }) => {
     await open(page, 'tools');
     await button(page, 'Test Google Analytics, main site').click();
@@ -496,14 +510,15 @@ test.describe('metrics', () => {
       method: 'GET', url: expect.stringContaining('/__test/tool?note='), headers: [{ name: 'Authorization', value: 'Bearer {{secret:token}}' }],
       valuePath: 'data[*].late', combine: 'sum',
     });
-    for (const body of [...previews, ...saves]) expect(body).not.toHaveProperty('timeZone');
+    // Its days follow a zone too, the admin's own unless another is chosen (R107).
+    for (const body of [...previews, ...saves]) expect(body).toMatchObject({ timeZone: 'UTC' });
   });
 
   test('any API: a day needs a time in the reply and a zone', async ({ page, co }) => {
     const previews = sent(page, 'POST /api/admin/preview');
     const saves = sent(page, 'POST /api/admin/metrics');
     await anyApi(page);
-    await expect(choice(page, 'Time zone')).toHaveCount(0);
+    await expect(choice(page, 'Time zone')).toHaveValue('UTC'); // Priya's own (R107)
     await pick(choice(page, 'Each number covers'), 'A day');
     await expect(main(page)).toContainText(/only the current state/); // that is "A moment" (R67)
     await button(page, 'Fetch preview').click();
@@ -631,6 +646,56 @@ test.describe('metrics', () => {
     await said(page, 'Changes to Support tickets opened saved.');
     expect(saves[1]).toMatchObject({ timeZone: 'Europe/Berlin' });
     expect(await points()).toEqual([{ n: 0 }]);
+  });
+
+  test('a metric whose readings are moments keeps them in another time zone (R107)', async ({ page, co }) => {
+    const points = () => co.sql('SELECT count(*)::int AS n FROM datapoints WHERE metric_id = $1', [co.metrics.response]);
+    const saves = sent(page, 'PATCH /api/admin/metrics');
+    await edit(page, 'Site response time');
+    await choice(page, 'Time zone').selectOption('Europe/Berlin');
+    const box = await asks(page, button(page, 'Save changes'), 'Change the time zone of Site response time?', 'Keep Asia/Kolkata', saves);
+    await expect(box).toContainText('Its readings stay');
+    await button(box, 'Change the time zone').click();
+    await said(page, 'Changes to Site response time saved.');
+    expect(saves).toEqual([{ timeZone: 'Europe/Berlin' }]);
+    expect(await points()).toEqual([{ n: 48 }]);
+  });
+
+  test('two questions in one save are asked one after the other, and either can stop it', async ({ page, co }) => {
+    const saves = sent(page, 'PATCH /api/admin/metrics');
+    await edit(page, 'MRR');
+    await tick(page, 'Labels', /restricted:finance/).uncheck();
+    await tick(page, 'Owners', 'Rosa').check();
+    await choice(page, 'Time zone').selectOption('Europe/Berlin');
+    const label = page.getByRole('dialog', { name: /^Take restricted:finance off/ });
+    const zone = page.getByRole('dialog', { name: /^Change the time zone/ });
+    for (const answer of ['Keep Asia/Kolkata', 'Change the time zone']) {
+      await button(page, 'Save changes').click();
+      await button(label, 'Take it off and save').click();
+      await expect(button(zone, 'Keep Asia/Kolkata')).toBeFocused();
+      expect(saves).toEqual([]);
+      await button(zone, answer).click();
+      await expect(zone).toHaveCount(0);
+    }
+    await said(page, 'Changes to MRR saved.');
+    expect(saves).toEqual([{ labelIds: [], ownerIds: [co.people.rosa], timeZone: 'Europe/Berlin' }]);
+  });
+
+  test('a metric whose connection was removed goes on with another of the same kind (R108)', async ({ page, co }) => {
+    // As any day metric saved through Pulse, it says where its time is.
+    await co.sql(`UPDATE metric_sources SET config = config || '{"timestampPath": "data[*].day"}' WHERE metric_id = $1`, [co.metrics.tickets]);
+    const other = await addApi(page, 'Status API, new');
+    expect((await page.request.delete(`/api/admin/connections/${co.connections.api}`)).ok()).toBe(true);
+    const saves = sent(page, 'PATCH /api/admin/metrics');
+    await edit(page, 'Support tickets opened');
+    await expect(main(page)).toContainText('Its connection Status API was removed.');
+    const connection = choice(page, 'Connection');
+    expect(await offered(connection)).toEqual(['None, stay paused', 'Status API, new']); // no Google Analytics
+    await pick(connection, 'Status API, new');
+    await button(page, 'Save changes').click();
+    await said(page, 'Changes to Support tickets opened saved.');
+    expect(saves).toEqual([{ connectionId: other, timeZone: 'Asia/Kolkata' }]);
+    expect(await co.sql('SELECT count(*)::int AS n FROM datapoints WHERE metric_id = $1', [co.metrics.tickets])).toEqual([{ n: 30 }]);
   });
 
   test('a restricted label comes off only after naming who regains access', async ({ page, co }) => {
@@ -1135,4 +1200,37 @@ test.describe('every admin screen', () => {
     // The button is gone, so the focus goes somewhere a person can go on from, not to the top of the document.
     await expect.poll(() => page.evaluate(() => document.activeElement !== document.body)).toBe(true);
   });
+});
+
+test('lists stay usable with 500 people, 500 metrics and 5,000 grants', async ({ page, co, db }) => {
+  await db.asPlatform((tx) => tx.query(
+    `INSERT INTO accounts (id, email, name) SELECT gen_random_uuid(), 'many-' || n || $1, 'Many ' || n FROM generate_series(1, 500) n`, [`-${co.tag}@a.test`]));
+  const accounts = await db.asPlatform((tx) => tx.query<{ id: string; email: string; name: string }>(
+    'SELECT id, email, name FROM accounts WHERE email LIKE $1', [`many-%-${co.tag}@a.test`]));
+  await co.sql(`INSERT INTO persons (org_id, account_id, email, name, status)
+    SELECT $1, * , 'active' FROM unnest($2::uuid[], $3::text[], $4::text[])`, [co.org, accounts.map((a) => a.id), accounts.map((a) => a.email), accounts.map((a) => a.name)]);
+  await co.sql(`INSERT INTO metrics (org_id, slug, name, description, unit, grain, rollup, time_zone)
+    SELECT $1, 'bulk-' || n, 'Bulk ' || n, '', 'count', 'day', 'sum', 'UTC' FROM generate_series(1, 500) n`, [co.org]);
+  await co.sql(`INSERT INTO grants (org_id, who_kind, person_id, metric_id, level, granted_by)
+    SELECT $1, 'person', p.id, m.id, 1, $2 FROM (SELECT id FROM persons WHERE name LIKE 'Many %' LIMIT 100) p,
+      (SELECT id FROM metrics WHERE slug LIKE 'bulk-%' LIMIT 50) m`, [co.org, co.people.priya]);
+  for (const [screen, find] of [['people', 'Many 499'], ['metrics', 'Bulk 499'], ['access', 'Dev']] as const) {
+    await open(page, screen);
+    await expect(button(page, 'Show more').first()).toBeVisible();
+    expect(await page.getByRole('row').count(), screen).toBeLessThan(150);
+    const box = page.getByRole('searchbox').first();
+    const from = Date.now();
+    await box.fill(find);
+    await expect(page.getByRole('status').filter({ hasText: /^Showing \d+ of \d+\.$|^Nothing matches\.$/ }).first()).toBeVisible();
+    if (screen !== 'access') await expect(row(page, find)).toHaveCount(1);
+    expect(Date.now() - from, `searching ${screen}`).toBeLessThan(2_000);
+    await checkScreen(page);
+  }
+  await open(page, 'metrics');
+  await page.getByRole('searchbox').first().fill('Bulk 499');
+  await act(page, 'Edit Bulk 499').click();
+  await page.getByLabel('Find a person').fill('Maya');
+  await tick(page, 'Owners', 'Maya').check();
+  await button(page, 'Save changes').click();
+  await said(page, 'Changes to Bulk 499 saved.');
 });

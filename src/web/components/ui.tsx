@@ -114,10 +114,10 @@ export const NewPassword = ({ label = 'Password', error }: { label?: string; err
 );
 export const refusedPassword = (error: Failure | undefined) => error?.code === 'invalid' && !!error.shown;
 
-export const TimeZone = ({ zones, value }: { zones: string[]; value: string }) => (
+export const TimeZone = ({ zones, value, onChange }: { zones: string[]; value: string; onChange?: (zone: string) => void }) => (
   <label className="f grow">
     Time zone
-    <select name="timeZone" defaultValue={value}>
+    <select name="timeZone" defaultValue={value} onChange={(e) => onChange?.(e.target.value)}>
       {zones.map((zone) => <option key={zone}>{zone}</option>)}
     </select>
   </label>
@@ -128,7 +128,9 @@ export const Submit = ({ action, className = 'btn', children }: { action: Action
   <button className={className} aria-disabled={action.busy}>{children}</button>
 );
 
-type FormProps = Omit<ComponentProps<'form'>, 'onSubmit'> & { send: (fields: Record<string, string>, form: FormData) => void };
+type FormProps = Omit<ComponentProps<'form'>, 'onSubmit'> & {
+  send: (fields: Record<string, string>, data: FormData, form: HTMLFormElement) => void;
+};
 export const Form = ({ send, ...form }: FormProps) => (
   <form
     className="col"
@@ -136,7 +138,7 @@ export const Form = ({ send, ...form }: FormProps) => (
     onSubmit={(e) => {
       e.preventDefault();
       const data = new FormData(e.currentTarget);
-      send(Object.fromEntries(data) as Record<string, string>, data);
+      send(Object.fromEntries(data) as Record<string, string>, data, e.currentTarget);
     }}
   />
 );

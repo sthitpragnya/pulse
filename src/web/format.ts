@@ -11,6 +11,10 @@ type When = string | number;
 export const day = (ts: When, timeZone: string) =>
   new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone });
 
+/** "21 Dec 2026", for what may be long ago. */
+export const fullDay = (ts: When, timeZone: string) =>
+  new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone });
+
 /** "Today, 09:40" or "21 Dec, 16:40", a moment in the person's zone (R22). */
 export function moment(ts: string, timeZone: string) {
   const at = wall(Date.parse(ts), timeZone);
@@ -59,3 +63,10 @@ export function timeZones(own: string) {
 export const browserZone = () => canonicalTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone) ?? 'UTC';
 
 export const nameOf = (person: { name: string | null; email: string }) => person.name ?? person.email;
+
+/** The first names, and how many more there are. */
+export const few = (names: string[], most = 10) =>
+  names.length > most ? [...names.slice(0, most), `${names.length - most} more`] : names;
+const and = new Intl.ListFormat('en-GB');
+/** "Dev, Jun and Maya", for a sentence. */
+export const listed = (names: string[]) => and.format(few(names));
