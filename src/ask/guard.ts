@@ -35,6 +35,8 @@ const holdsLink = (text: string) => ADDRESS.test(text) || DOTTED.test(text);
 
 const MAX_DRAFT = 4000;
 const REF = /\{\{(v[0-9]{1,6})\}\}/g;
+/** Short forms of large numbers, as in "45 mn". */
+const SHORT = '(?:k|m|b|t|bn|mn|mm|mil|mio|tn|grand)(?!\\p{L})';
 /** Text beside a reference that changes what its value says. */
 const TOUCHING = [
   /\}\}\{\{/, // two references run together
@@ -42,18 +44,19 @@ const TOUCHING = [
   /\}\}[.,](?:\p{N}|\{\{)|\p{N}[.,]\{\{/u,
   /(?:^|[\s(])[\p{Pd}−]\{\{/u, // a minus sign
   /\+\s*\{\{/, // the value carries its own sign
-  /\}\}\s+(?:k|m|grand)(?!\p{L})/iu,
+  new RegExp(`\\}\\}\\s+${SHORT}`, 'iu'),
 ];
 
-/** Each reference and the one that follows it after spaces only. */
-const SIDE_BY_SIDE = /\{\{v[0-9]{1,6}\}\}[^\S\n]+(?=\{\{(v[0-9]{1,6})\}\})/g;
+/** Each reference and the one that follows it after only spaces and emphasis marks. */
+const SIDE_BY_SIDE = /\{\{v[0-9]{1,6}\}\}(?:[^\S\n]|[*_~])+(?=\{\{(v[0-9]{1,6})\}\})/g;
 
 /** May this follow another reference (R89)? Not a value ("1 284"), nor a name that reads as part of the number. */
 function mayFollow(ref: Ref | undefined): boolean {
   if (ref?.kind !== 'name') return ref?.kind === 'period';
-  const [first] = ref.display.split(/\s/);
+  const name = ref.display.normalize('NFKC'); // a full-width M reads like any other
+  const [first] = name.split(/\s/);
   const numberWord = speaksNumbers(first!) && !/\p{N}/u.test(first!); // "Million users", but not "p95 latency"
-  return /^\p{L}/u.test(ref.display) && !numberWord && !/^(?:k|m|bn|grand)(?!\p{L})/iu.test(ref.display);
+  return /^\p{L}/u.test(name) && !numberWord && !new RegExp(`^${SHORT}`, 'iu').test(name);
 }
 
 export function renderReply(
@@ -64,7 +67,7 @@ export function renderReply(
   const no = (reason: string) => ({ ok: false as const, reason });
   if (draft.length > MAX_DRAFT) return no('too long');
   if (/\p{Cf}/u.test(draft)) return no('invisible characters');
-  const seen = draft.replace(HIDDEN, '').replace(ITALIC_REF, '$1');
+  const seen = draft.replace(HIDDEN, '').normalize('NFKC').replace(ITALIC_REF, '$1');
   if (TOUCHING.some((pattern) => pattern.test(seen))) return no('text joined to a reference');
   const second = (id: string) => mayFollow(refs.find((r) => r.id === id));
   if ([...seen.matchAll(SIDE_BY_SIDE)].some((m) => !second(m[1]!))) return no('two references side by side');
@@ -76,7 +79,7 @@ export function renderReply(
 
   if (speaksNumbers(rest.replace(NOT_A_COUNT, ' '))) return no('a number not taken from a reference');
   // A reference stands as a letter, so "{{v1}}.com" is seen as the address it would make.
-  if (holdsLink(seen.replace(REF, 'x').normalize('NFKC'))) return no('a web address');
+  if (holdsLink(seen.replace(REF, 'x'))) return no('a web address');
   // One pass, so a value that looks like a reference is not expanded again.
   return { ok: true, text: draft.replace(REF, (_, id: string) => values.get(id)!) };
 }

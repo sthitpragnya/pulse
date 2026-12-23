@@ -83,6 +83,9 @@ describe('two references side by side (R89)', () => {
     { display: '1000 club', kind: 'name' },
     { display: 'Million dollar club', kind: 'name' },
     { display: 'k requests', kind: 'name' },
+    ...['B accounts', 't sold', 'mn users', 'mm views', 'mil visits', 'Mio', 'tn', 'Ｍ users', 'ｂｎ rows'].map(
+      (display) => ({ display, kind: 'name' as const }),
+    ),
     { display: '% done', kind: 'name' },
     { display: '$ revenue', kind: 'name' },
     { display: '-errors', kind: 'name' },
@@ -95,6 +98,24 @@ describe('two references side by side (R89)', () => {
     (draft) => {
       expect(beside({ display: 'last week', kind: 'period' }, draft).ok).toBe(false);
     },
+  );
+});
+
+describe('emphasis marks and short forms of large numbers', () => {
+  const two = (draft: string, second: Ref = { id: 'v2', display: '284' }) =>
+    renderReply(draft, [{ id: 'v1', display: '45' }, second], []).ok;
+
+  it.each(['*{{v1}}* *{{v2}}*', '{{v1}} *{{v2}}*', '*{{v1}}* {{v2}}', '~{{v1}}~ ~{{v2}}~', '*{{v1}}**{{v2}}*', '*_{{v1}}_* *_{{v2}}_*'])(
+    'refuses two values in %j',
+    (draft) => expect(two(draft)).toBe(false),
+  );
+  it('lets a name or a period in bold follow, and takes a whole word that starts like a short form', () => {
+    expect(two('*{{v1}}* *{{v2}}*', { id: 'v2', display: 'Signups', kind: 'name' })).toBe(true);
+    expect(two('*{{v1}}* *{{v2}}*', { id: 'v2', display: 'last week', kind: 'period' })).toBe(true);
+    expect(two('{{v1}} {{v2}}', { id: 'v2', display: 'Tickets', kind: 'name' })).toBe(true);
+  });
+  it.each(['b', 'T', 'mn', 'mm', 'mil', 'Mio', 'tn', 'Ｍ'])('refuses {{v1}} %s typed by the model', (short) =>
+    expect(two(`{{v1}} ${short} accounts`)).toBe(false),
   );
 });
 
