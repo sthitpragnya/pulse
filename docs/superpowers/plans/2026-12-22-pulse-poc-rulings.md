@@ -296,6 +296,9 @@ later ruling changed an earlier one, only the current rule is written here.
   three routes answer 409 `conflict`. Every route that adds or removes an owner writes the same audit entries, in Access's
   shape.
 - **R100 (Slack, Ask).** Access is checked again right before a delayed answer is posted.
+- **R104 (Pipeline, Web).** Each point of a series says whether it is still early, so that a chart can mark every unsettled
+  day. A firing alert on Home carries the metric's unit. A metric request whose access ends midway answers 404. A duration
+  is said in full: 150 minutes is `2 hours 30 minutes`.
 - **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
   owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
