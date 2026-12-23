@@ -290,6 +290,8 @@ later ruling changed an earlier one, only the current rule is written here.
   metric owned by a group of 500. An admin change waits at most 3 seconds for the organization's lock and then answers
   `conflict`, "try again". A `group.update` audit entry holds the ids beside the names, and deleting a group or label
   records the grants that go with it. Audit times are when the change was made, not when its request began.
+- **R98 (Connectors, Web).** An admin's metric carries `hasOwner`, true when anyone can own it, through a grant of their own,
+  a group or a label, as `app.metric_owners` says. Lists ask for all metrics in one query.
 - **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
   owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
