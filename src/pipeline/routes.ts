@@ -2,13 +2,24 @@
 import { type Context, Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
-import { ApiError, audit, type Level, NotFound, parseRequest, reply, requireLevel } from '../contracts/access.ts';
+import {
+  ApiError,
+  audit,
+  changeOwners,
+  type Level,
+  limitWait,
+  NotFound,
+  parseRequest,
+  reply,
+  requireLevel,
+  tooBusy,
+} from '../contracts/access.ts';
 import { api, pathId } from '../contracts/api.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import type { Tx } from '../lib/db.ts';
 import { resolvePeriod } from '../metrics/periods.ts';
-import { findMetrics, getMetric, getSeries } from '../metrics/query.ts';
+import { findMetrics, getMetric, getSeries, markEarly } from '../metrics/query.ts';
 import { figures, isMine, type Listed, listMetrics, statuses } from './render.ts';
 
 type Ctx = Context<{ Variables: PersonVars }>;
@@ -28,15 +39,13 @@ const listed = (m: Listed) => {
   return { id, slug, name, unit, grain, rollup, timeZone, description, level, followed, labels };
 };
 
-const early = (label: string, is: boolean) => (is ? `${label}, early figure` : label);
-
 /** Each metric with what it shows now: the last finished day or week, or the last 24 hours. */
 async function withFigures(tx: Tx, metrics: Listed[]) {
   const name = (m: Listed) => (m.grain === 'week' ? 'last-week' : m.grain === 'day' ? 'yesterday' : 'last-24h');
   return (await figures(tx, metrics, name, new Date())).map((f) => ({
     current: {
       ...listed(f.m),
-      periodLabel: early(f.period.label, f.early),
+      periodLabel: markEarly(f.period.label, f.early),
       value: f.value,
       deltaPct: f.deltaPct,
       lastSuccessAt: f.lastSuccessAt,
@@ -97,15 +106,18 @@ export function routes(deps: AppDeps): Hono {
    */
   const change = <T>(c: Ctx, min: Level, fn: (tx: Tx, metric: { id: string; name: string; grain: string }) => Promise<T>) => {
     const id = param(c, 'id');
-    return deps.db.asOrg(c.get('orgId'), async (tx) => {
-      const [metric] = await tx.query<{ name: string; grain: string }>(
-        // NO KEY: a fetch storing points need not wait for this.
-        'SELECT name, grain FROM metrics WHERE id = $1 FOR NO KEY UPDATE',
-        [id],
-      );
-      await requireLevel(tx, c.get('personId'), id, min);
-      return fn(tx, { id, ...metric! });
-    });
+    return deps.db
+      .asOrg(c.get('orgId'), async (tx) => {
+        await limitWait(tx);
+        const [metric] = await tx.query<{ name: string; grain: string }>(
+          // NO KEY: a fetch storing points need not wait for this.
+          'SELECT name, grain FROM metrics WHERE id = $1 FOR NO KEY UPDATE',
+          [id],
+        );
+        await requireLevel(tx, c.get('personId'), id, min);
+        return fn(tx, { id, ...metric! });
+      })
+      .catch(tooBusy);
   };
 
   const audited = (tx: Tx, c: Ctx, metric: { id: string; name: string }, detail: object) =>
@@ -173,7 +185,7 @@ export function routes(deps: AppDeps): Hono {
       const period = resolvePeriod(query.period, metric.timeZone, now);
       const [status] = await statuses(tx, [{ id, until: period.to }], now);
       return {
-        period: { ...period, label: early(period.label, status!.early) },
+        period: { ...period, label: markEarly(period.label, status!.early) },
         points: await getSeries(tx, id, period, query.granularity),
       };
     });
@@ -294,9 +306,6 @@ export function routes(deps: AppDeps): Hono {
     return reply(c, 'GET /api/metrics/:id/owner-candidates', { people: found });
   });
 
-  const auditGrant = (tx: Tx, c: Ctx, action: 'grant.add' | 'grant.remove', grantId: string, m: { id: string; name: string }, personId: string) =>
-    audit(tx, c.get('personId'), action, grantId, { name: m.name, metricId: m.id, personId, level: 3 });
-
   // An invited person can be made owner; messages reach them once they are active.
   app.put('/api/metrics/:id/owners/:personId', signedIn, async (c) => {
     await change(c, 3, async (tx, m) => {
@@ -305,31 +314,14 @@ export function routes(deps: AppDeps): Hono {
         personId,
       ]);
       if (!person) throw new NotFound();
-      const [grant] = await tx.query<{ id: string }>(
-        `INSERT INTO grants (org_id, who_kind, person_id, metric_id, level, granted_by)
-         VALUES (app.current_org(), 'person', $1, $2, 3, $3) ON CONFLICT DO NOTHING RETURNING id`,
-        [personId, m.id, c.get('personId')],
-      );
-      if (grant) await auditGrant(tx, c, 'grant.add', grant.id, m, personId);
+      await changeOwners(tx, c.get('personId'), m.id, [personId], []);
     });
     return reply(c, 'PUT /api/metrics/:id/owners/:personId', {});
   });
 
   // Only the direct personal Own grant: ownership through a group or a label is the admin's to change.
   app.delete('/api/metrics/:id/owners/:personId', signedIn, async (c) => {
-    await change(c, 3, async (tx, m) => {
-      const personId = param(c, 'personId');
-      const wasOwner = (await ownerIds(tx, m.id)).includes(personId);
-      const [grant] = await tx.query<{ id: string }>(
-        'DELETE FROM grants WHERE metric_id = $1 AND person_id = $2 AND level = 3 RETURNING id',
-        [m.id, personId],
-      );
-      // Thrown inside the transaction, so the grant stays.
-      if (wasOwner && !(await ownerIds(tx, m.id)).length) {
-        throw new ApiError('conflict', 'A metric needs at least one owner');
-      }
-      if (grant) await auditGrant(tx, c, 'grant.remove', grant.id, m, personId);
-    });
+    await change(c, 3, (tx, m) => changeOwners(tx, c.get('personId'), m.id, [], [param(c, 'personId')]));
     return reply(c, 'DELETE /api/metrics/:id/owners/:personId', {});
   });
 

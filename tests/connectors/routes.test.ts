@@ -553,6 +553,49 @@ describe('metrics', () => {
     expect(await others()).toEqual(before);
   });
 
+  it('keeps the last owner, and audits each owner as Access does (R99)', async () => {
+    const connection = await connect();
+    const metric = await createMetric(connection.id, { ownerIds: [ids.eng, ids.priya] });
+    const grants = async () =>
+      (await rows(`SELECT action, detail FROM audit_log WHERE action LIKE 'grant.%' AND detail->'what'->>'metricId' = '${metric.id}'
+        ORDER BY action, detail->>'whoName'`)).map((r) => [r.action, r.detail]);
+    const names = await rows(`SELECT id, coalesce(name, email) AS name FROM persons WHERE id IN ('${ids.eng}', '${ids.priya}') ORDER BY 2`);
+    const entry = (p: { id: string; name: string }) => ({
+      name: metric.name, whoName: p.name, who: { kind: 'person', personId: p.id }, what: { metricId: metric.id }, level: 3,
+    });
+    const made = names.map((p) => ['grant.add', { ...entry(p), ...(p.id === ids.priya && { self_grant: true }) }]);
+    expect(await grants()).toEqual(made);
+
+    const res = await call(admin, 'PATCH', `/api/admin/metrics/${metric.id}`, { name: 'Not saved', ownerIds: [] });
+    expect(res).toMatchObject({ status: 409, json: { error: 'conflict', message: 'A metric needs at least one owner' } });
+    expect((await listed(metric.id)).ownerIds).toHaveLength(2);
+    expect(await grants()).toEqual(made);
+
+    await ok('PATCH', `/api/admin/metrics/${metric.id}`, { ownerIds: [ids.priya] });
+    expect(await grants()).toEqual([...made, ['grant.remove', entry(names.find((p) => p.id === ids.eng)!)]]);
+    // One that never had an owner may stay without.
+    const none = await createMetric(connection.id);
+    await ok('PATCH', `/api/admin/metrics/${none.id}`, { ownerIds: [] });
+  });
+
+  it('waits at most 3 seconds for a metric that is being changed', async () => {
+    const connection = await connect();
+    const metric = await createMetric(connection.id);
+    const held = Promise.withResolvers<void>();
+    const locked = Promise.withResolvers<void>();
+    const holder = t.db.asOrg(ids.org, async (tx) => {
+      await tx.query('SELECT FROM metrics WHERE id = $1 FOR UPDATE', [metric.id]);
+      locked.resolve();
+      await held.promise;
+    });
+    await locked.promise;
+    setTimeout(held.resolve, 6000);
+    const res = await call(admin, 'PATCH', `/api/admin/metrics/${metric.id}`, { name: 'Late' });
+    held.resolve();
+    await holder;
+    expect(res).toMatchObject({ status: 409, json: { error: 'conflict', message: expect.stringContaining('try again') } });
+  });
+
   it('updates, creates and deletes default rules, keeping alerts and personal rules', async () => {
     const connection = await connect();
     const metric = await createMetric(connection.id, { rules: [above(5), stale] });

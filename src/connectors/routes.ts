@@ -3,7 +3,17 @@ import { randomUUID } from 'node:crypto';
 import { type Context, Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
-import { ApiError, audit, NotFound, parseBody, reply, requireAdmin } from '../contracts/access.ts';
+import {
+  ApiError,
+  audit,
+  changeOwners,
+  limitWait,
+  NotFound,
+  parseBody,
+  reply,
+  requireAdmin,
+  tooBusy,
+} from '../contracts/access.ts';
 import { api, pathId } from '../contracts/api.ts';
 import { SourceError, type Connector } from '../contracts/connector.ts';
 import type { AppDeps } from '../contracts/deps.ts';
@@ -119,7 +129,7 @@ async function setLabels(tx: Tx, orgId: string, metricId: string, labelIds: stri
 }
 
 /** Makes the direct personal Own grants match `ownerIds` (R35). Group and label grants are never touched. */
-async function setOwners(tx: Tx, orgId: string, personId: string, metricId: string, ownerIds: string[]) {
+async function setOwners(tx: Tx, personId: string, metricId: string, ownerIds: string[]) {
   const now = await tx.query<{ id: string }>(
     `SELECT person_id AS id FROM grants WHERE metric_id = $1 AND who_kind = 'person' AND level = 3`,
     [metricId],
@@ -133,15 +143,7 @@ async function setOwners(tx: Tx, orgId: string, personId: string, metricId: stri
     [added],
   );
   if (found!.n !== added.length) throw invalid('Unknown person');
-  await tx.query(
-    `INSERT INTO grants (org_id, who_kind, person_id, metric_id, level, granted_by)
-     SELECT $1, 'person', id, $2, 3, $3 FROM persons WHERE id = ANY($4::uuid[])`,
-    [orgId, metricId, personId, added],
-  );
-  await tx.query(
-    `DELETE FROM grants WHERE metric_id = $1 AND who_kind = 'person' AND level = 3 AND person_id = ANY($2::uuid[])`,
-    [metricId, removed],
-  );
+  await changeOwners(tx, personId, metricId, added, removed);
   return { added, removed, ...(added.includes(personId) && { self_grant: true }) };
 }
 
@@ -264,6 +266,7 @@ export function routes(deps: AppDeps): Hono {
   const asAdmin = async <T>(c: C, fn: (tx: Tx) => Promise<T>): Promise<T> => {
     try {
       return await deps.db.asOrg(c.var.orgId, async (tx) => {
+        await limitWait(tx);
         await requireAdmin(tx, c.var.personId);
         return fn(tx);
       });
@@ -271,7 +274,7 @@ export function routes(deps: AppDeps): Hono {
       const code = (error as { code?: string }).code;
       if (code === '23505') throw new ApiError('conflict'); // another request took the name or grant first
       if (code === '22003') throw invalid('A number is too large');
-      throw error;
+      return tooBusy(error);
     }
   };
   // Before the body is read, so that others learn nothing but `forbidden`.
@@ -469,7 +472,7 @@ export function routes(deps: AppDeps): Hono {
          VALUES ($1, $2, $3, $4, $5)`,
         [c.var.orgId, id, input.connectionId, JSON.stringify(config), input.cadenceSeconds],
       );
-      const owners = await setOwners(tx, c.var.orgId, c.var.personId, id, input.ownerIds ?? []);
+      const owners = await setOwners(tx, c.var.personId, id, input.ownerIds ?? []);
       await setRules(tx, c.var.orgId, id, input.rules ?? []);
       await audit(tx, c.var.personId, 'metric.create', id, {
         name: input.name,
@@ -627,7 +630,7 @@ export function routes(deps: AppDeps): Hono {
            WHERE metric_id = $1 AND paused_reason IS NULL AND $2`,
           [id, !before.archivedAt],
         );
-      const owners = input.ownerIds && (await setOwners(tx, c.var.orgId, c.var.personId, id, input.ownerIds));
+      const owners = input.ownerIds && (await setOwners(tx, c.var.personId, id, input.ownerIds));
       if (input.rules) await setRules(tx, c.var.orgId, id, input.rules);
       const after = await adminMetric(tx, id);
       await audit(tx, c.var.personId, 'metric.update', id, {

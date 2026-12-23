@@ -80,3 +80,49 @@ export async function audit(tx: Tx, actorId: string | null, action: AuditAction,
     [actorId, action, target, JSON.stringify(detail)],
   );
 }
+
+/** For `.catch` on one query: answers the Postgres errors it is expected to raise, by code. */
+export const refuse = (answers: Record<string, ApiError>) => (error: unknown): never => {
+  throw answers[(error as { code?: string }).code ?? ''] ?? error;
+};
+
+/** For every lock in this transaction: waiting requests hold connections that other organizations need (R97). */
+export const limitWait = (tx: Tx) => tx.query("SET LOCAL lock_timeout = '3s'");
+export const tooBusy = refuse({
+  '55P03': new ApiError('conflict', 'Another change is still running. Please try again.'),
+});
+
+/**
+ * Only in asOrg, with the metric's row locked. Adds and removes direct personal Own grants, each audited as Access does.
+ * A metric that has an owner keeps one (R99).
+ */
+export async function changeOwners(tx: Tx, actorId: string, metricId: string, add: string[], remove: string[]): Promise<void> {
+  const owned = async () => (await tx.query('SELECT app.metric_owners($1)', [metricId])).length > 0;
+  const before = remove.length > 0 && (await owned());
+  const changed = await tx.query<{ id: string; person: string; added: boolean }>(
+    `WITH made AS (
+       INSERT INTO grants (org_id, who_kind, person_id, metric_id, level, granted_by)
+       SELECT app.current_org(), 'person', p, $1, 3, $2 FROM unnest($3::uuid[]) p ON CONFLICT DO NOTHING RETURNING id, person_id
+     ), gone AS (
+       DELETE FROM grants WHERE metric_id = $1 AND who_kind = 'person' AND level = 3 AND person_id = ANY($4::uuid[])
+       RETURNING id, person_id
+     )
+     SELECT id, person_id AS person, true AS added FROM made UNION ALL SELECT id, person_id, false FROM gone`,
+    [metricId, actorId, add, remove],
+  );
+  // Thrown inside the transaction, so the grants stay.
+  if (before && !(await owned())) throw new ApiError('conflict', 'A metric needs at least one owner');
+  for (const { id, person, added } of changed) {
+    const [names] = await tx.query<{ name: string; whoName: string }>(
+      'SELECT m.name, coalesce(p.name, p.email) AS "whoName" FROM metrics m, persons p WHERE m.id = $1 AND p.id = $2',
+      [metricId, person],
+    );
+    await audit(tx, actorId, added ? 'grant.add' : 'grant.remove', id, {
+      ...names,
+      who: { kind: 'person', personId: person },
+      what: { metricId },
+      level: 3,
+      ...(added && person === actorId && { self_grant: true }),
+    });
+  }
+}

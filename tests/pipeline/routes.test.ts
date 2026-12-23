@@ -392,6 +392,42 @@ describe('what owners change', () => {
     for (const a of audits) expect(a.actor_person_id).toBe(s.w.owner);
   });
 
+  it('audits an owner in Access\'s shape, and marks one who adds themselves (R99)', async () => {
+    const s = await setup();
+    const group = randomUUID();
+    await t.db.asOrg(s.w.org, async (tx) => {
+      await insert(tx, 'groups', { id: group, org_id: s.w.org, name: 'Growth' });
+      await insert(tx, 'person_groups', { org_id: s.w.org, person_id: s.nobody, group_id: group });
+      await insert(tx, 'grants', { org_id: s.w.org, granted_by: s.w.admin, level: 3, who_kind: 'group', group_id: group, metric_id: s.m.id });
+    });
+    const self = { ...s.id, personId: s.nobody };
+    for (const route of ['PUT /api/metrics/:id/owners/:personId', 'DELETE /api/metrics/:id/owners/:personId'] as const)
+      expect((await s.is(s.nobody)(route, self)).status).toBe(200);
+    const [{ email }] = await s.w.run<{ email: string }>('SELECT email FROM persons WHERE id = $1', [s.nobody]) as [{ email: string }];
+    const detail = { name: s.m.name, whoName: email, who: { kind: 'person', personId: s.nobody }, what: { metricId: s.m.id }, level: 3 };
+    expect(await s.w.run(`SELECT action, detail FROM audit_log WHERE action LIKE 'grant.%' ORDER BY at`)).toEqual([
+      { action: 'grant.add', detail: { ...detail, self_grant: true } },
+      { action: 'grant.remove', detail },
+    ]);
+  });
+
+  it('waits at most 3 seconds for a metric that is being changed', async () => {
+    const s = await setup();
+    const held = Promise.withResolvers<void>();
+    const locked = Promise.withResolvers<void>();
+    const holder = t.db.asOrg(s.w.org, async (tx) => {
+      await tx.query('SELECT FROM metrics WHERE id = $1 FOR UPDATE', [s.m.id]);
+      locked.resolve();
+      await held.promise;
+    });
+    await locked.promise;
+    setTimeout(held.resolve, 6000);
+    const res = await s.view('PUT /api/metrics/:id/follow', s.id);
+    held.resolve();
+    await holder;
+    expect(res).toMatchObject({ status: 409, body: { error: 'conflict', message: expect.stringContaining('try again') } });
+  });
+
   it('does not take away ownership that comes through a group or a label', async () => {
     const s = await setup();
     const [group, label] = [randomUUID(), randomUUID()];
