@@ -3,6 +3,7 @@ import { defineConfig } from '@playwright/test';
 // The server picks a free port and makes its own database, so runs in several worktrees do not meet.
 export default defineConfig({
   testDir: 'tests/web',
+  testMatch: '*.spec.ts', // *.test.ts is Vitest's
   fullyParallel: true,
   workers: '25%',
   timeout: 20_000,

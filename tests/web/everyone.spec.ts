@@ -286,6 +286,7 @@ test.describe('shell', () => {
     await signIn(co.email('maya'));
     await page.goto(co.page('ctr'));
     await expect(main(page)).toContainText('3.12%');
+    await expect(page.getByText('Show the numbers')).toBeVisible(); // the chart is in, so no answer is on its way
     await co.endSessions();
     await act(page, 'Unfollow').click();
     await expect(heading(page, 'Sign in')).toBeVisible();
@@ -626,6 +627,7 @@ test.describe('metric page', () => {
     await signIn(co.email('maya'));
     await page.goto(co.page('ctr'));
     await expect(main(page)).toContainText('3.12%');
+    await expect(page.getByText('Show the numbers')).toBeVisible(); // the chart is in, so no answer is on its way
     await co.revoke('product');
     await act(page, 'Unfollow').click();
     await expect(heading(page, 'Not available')).toBeVisible();
