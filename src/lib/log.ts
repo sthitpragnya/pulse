@@ -1,11 +1,25 @@
 const sensitive = /secret|token|key|password|authorization|credential|cookie/i;
 
+// A cause is mostly a library's error, whose message can quote what it was given. Everything from a quote or bracket on
+// goes, and addresses and keys do.
+const quoted = new RegExp(
+  `["'\`{<][^]*|\\w+://\\S+|\\b(?:bearer|basic|token)\\s[^]*|(?:${sensitive.source})[\\w-]*\\s*[=:][^]*`,
+  'gi',
+);
+
 function clean(key: string, value: unknown): unknown {
   if (sensitive.test(key)) return '[redacted]';
   // Errors serialise to {}; other properties (pg's detail) can quote row values, so they are left out.
   if (value instanceof Error) {
     const { name, message, stack, code } = value as Error & { code?: string };
-    return { name, message, stack, code };
+    const cause = value.cause instanceof Error ? (value.cause as Error & { code?: string }) : undefined;
+    return {
+      name,
+      message,
+      stack,
+      code,
+      cause: cause && { name: cause.name, code: cause.code, message: cause.message.replace(quoted, '[redacted]') },
+    };
   }
   return value;
 }
