@@ -91,10 +91,9 @@ export async function resolveAlert(tx: Tx, rule: Rule, alertId: string, now: Dat
   }
 }
 
-export async function notifyFailing(tx: Tx, sourceId: string, metricId: string, lastSuccessAt: Date | null, now: Date) {
-  const since = lastSuccessAt?.toISOString() ?? 'never';
+export async function notifyFailing(tx: Tx, sourceId: string, metricId: string, since: Date, now: Date) {
   for (const person of await owners(tx, metricId)) {
-    const key = `failing:${sourceId}:${since}:${person}`;
+    const key = `failing:${sourceId}:${since.toISOString()}:${person}`;
     await queue(tx, 'source_failing', person, { sourceId, metricId, at: now }, key, now);
   }
 }

@@ -311,6 +311,21 @@ describe('failures', () => {
     expect(await w.outbox()).toHaveLength(4);
   });
 
+  it('tells owners again after the history was started again, though it never succeeded (R94)', async () => {
+    const w = await world(t);
+    const m = await w.metric({ owners: [w.owner] });
+    const deps = depsFor(t, fakeSource(failing).fetch);
+    for (const minute of [0, 10, 20]) await runFetchTick(deps, at(minute));
+    expect(await w.outbox()).toHaveLength(1);
+    // What Connectors does when the zone changes.
+    await w.run(
+      `UPDATE metric_sources SET last_success_at = NULL, created_at = $2, next_run_at = $2, consecutive_failures = 0 WHERE metric_id = $1`,
+      [m.id, at(30)],
+    );
+    for (const minute of [30, 40, 50]) await runFetchTick(deps, at(minute));
+    expect(await w.outbox()).toHaveLength(2);
+  });
+
   it('stores no response body or secret in lastError', async () => {
     const w = await world(t);
     const m = await w.metric();

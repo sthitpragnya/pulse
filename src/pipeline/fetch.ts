@@ -23,6 +23,7 @@ type Claim = Due & {
   metricId: string;
   cadence: number;
   lastSuccessAt: Date | null;
+  createdAt: Date;
   grain: Grain;
   settleMinutes: number;
   lease: Date;
@@ -94,7 +95,7 @@ async function claim(deps: AppDeps, source: Due, now: Date): Promise<Claim | nul
          FOR UPDATE OF s SKIP LOCKED
        )
        RETURNING t.metric_id AS "metricId", t.cadence_seconds AS cadence, t.last_success_at AS "lastSuccessAt",
-         mm.grain, mm.settle_minutes AS "settleMinutes"`,
+         t.created_at AS "createdAt", mm.grain, mm.settle_minutes AS "settleMinutes"`,
       [source.id, lease, now],
     ),
   );
@@ -190,7 +191,9 @@ async function fail(tx: Tx, c: Claim, reason: string, ended: Date, now: Date) {
      WHERE id = $1 RETURNING consecutive_failures AS failures`,
     [c.id, reason, ended, Math.min(c.cadence, RETRY_SECONDS)],
   );
-  if (row!.failures === FAILURES_BEFORE_NOTICE) await notifyFailing(tx, c.id, c.metricId, c.lastSuccessAt, now);
+  // A restarted history has no last success but a new created_at, so its owners hear again (R94).
+  if (row!.failures === FAILURES_BEFORE_NOTICE)
+    await notifyFailing(tx, c.id, c.metricId, c.lastSuccessAt ?? c.createdAt, now);
 }
 
 /** Judges the stale rules, which no new datapoint would ever set off. */
