@@ -303,6 +303,14 @@ later ruling changed an earlier one, only the current rule is written here.
   is in view, without disturbing what someone is typing. Whoever it belongs to is checked each time: when the signed-in
   person or organization is no longer the one the page was loaded for, everything is cleared before anything new is shown.
 - **R106 (Web).** A form sends only the fields its user changed, and what it says after a failure names what was saved.
+- **R107 (Connectors, Web).** Every metric on a connector that does not know its own zone gets one when it is made, "A moment"
+  included, since its days follow it (R22): the form offers the admin's own zone first. The edit screen has the zone too, and
+  R94's confirmation. `GET /api/admin/connectors` lists the grains each connector supports.
+- **R108 (Web).** Name, unit, source and settings of a metric are not edited; a wrong one is archived and made again. The one
+  exception: a metric whose connection was removed can be given another connection of the same kind, so that it runs again.
+  A generic connection that has never been tried says `Not tried yet`.
+- **R109 (Pipeline).** A rule's minutes are at most one year (525,600). A person may always remove their own alert, whatever
+  level they have left.
 - **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
   owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.
