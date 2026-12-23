@@ -238,6 +238,8 @@ describe('connections', () => {
   it('lists the connectors', async () => {
     const { connectors: list } = await ok('GET', '/api/admin/connectors');
     expect(list.map((c: { kind: string }) => c.kind)).toContain('generic');
+    const grains = Object.fromEntries(list.map((c: { kind: string; grains: string[] }) => [c.kind, c.grains]));
+    expect(grains).toMatchObject({ generic: ['instant', 'day', 'week'], ga4: ['day'] }); // R107
   });
 
   it('stores credentials encrypted, shows them masked and audits', async () => {

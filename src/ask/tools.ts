@@ -120,12 +120,10 @@ export function createTools(
 
   /** The thinned points of a series, each with its time as a sortable reading. */
   async function series(tx: Tx, metric: MetricSummary, name: PeriodName, granularity?: 'hour' | 'day') {
-    const { current, early, mark } = await periodOf(tx, metric, name, ctx);
+    const { current, mark } = await periodOf(tx, metric, name, ctx);
     const short = name === 'last-24h' || name === 'today' || name === 'yesterday';
     const by = granularity ?? (metric.grain === 'instant' && short ? 'hour' : 'day');
-    const points = thin((await getSeries(tx, metric.id, current, by)) ?? []);
-    // Only the last day or week can be unfinished; an hour more, for a day of 25.
-    const last = current.to.getTime() - ((metric.grain === 'week' ? 7 : 1) * 24 + 1) * 3_600_000;
+    const points = thin((await getSeries(tx, metric.id, current, by, ctx.now)) ?? []);
     return {
       label: mark(current.label),
       // An hour is a moment, so it is told in the reader's zone; a day is the metric's (R102).
@@ -133,7 +131,7 @@ export function createTools(
       points: points.map((p) => ({
         x: stamp(p.ts, by === 'day' ? metric.timeZone : ctx.timeZone, by === 'day'),
         y: p.value,
-        early: early && p.ts.getTime() >= last,
+        early: p.early,
       })),
     };
   }

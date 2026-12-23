@@ -302,11 +302,12 @@ export function routes(deps: AppDeps): Hono {
 
   app.get('/api/admin/connectors', requirePerson, adminOnly, (c) =>
     reply(c, 'GET /api/admin/connectors', {
-      connectors: [...connectors.values()].map(({ kind, displayName, credentialFields, metricTemplates }) => ({
+      connectors: [...connectors.values()].map(({ kind, displayName, credentialFields, metricTemplates, grains }) => ({
         kind,
         displayName,
         credentialFields,
         metricTemplates,
+        grains: grains ?? ['instant', 'day', 'week'],
       })),
     }),
   );

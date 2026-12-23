@@ -302,6 +302,25 @@ later ruling changed an earlier one, only the current rule is written here.
   is not the metric's; the metric's own zone is not added.
 - **R103 (all).** One organization never holds more than part of the database connections, so that others are still served
   while its requests wait.
+- **R104 (Pipeline, Web).** Each point of a series says whether it is still early, so that a chart can mark every unsettled
+  day. A firing alert on Home carries the metric's unit. A metric request whose access ends midway answers 404. A duration
+  is said in full: 150 minutes is `2 hours 30 minutes`.
+- **R105 (Web).** A page that shows numbers reads them again when its tab comes back into view, and every 5 minutes while it
+  is in view, without disturbing what someone is typing. Whoever it belongs to is checked each time: when the signed-in
+  person or organization is no longer the one the page was loaded for, everything is cleared before anything new is shown.
+- **R106 (Web).** A form sends only the fields its user changed, and what it says after a failure names what was saved.
+- **R107 (Connectors, Web).** Every metric on a connector that does not know its own zone gets one when it is made, "A moment"
+  included, since its days follow it (R22): the form offers the admin's own zone first. The edit screen has the zone too, and
+  R94's confirmation. `GET /api/admin/connectors` lists the grains each connector supports.
+- **R108 (Web).** Name, unit, source and settings of a metric are not edited; a wrong one is archived and made again. The one
+  exception: a metric whose connection was removed can be given another connection of the same kind, so that it runs again.
+  A generic connection that has never been tried says `Not tried yet`.
+- **R109 (Pipeline).** A rule's minutes are at most one year (525,600). A person may always remove their own alert, whatever
+  level they have left.
+- **R110 (Web).** An admin form never undoes what another admin changed meanwhile: right before a save that deletes history or
+  widens access it reads the current state again, and asks again when the consequences have changed. After each save the form
+  holds the saved state. Putting a restricted label on a metric only narrows access, so it needs no question: the form says
+  beside the label which groups lose access, and that everyone does.
 - **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
   owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.

@@ -98,21 +98,23 @@ const connection = obj({
 });
 const failure = obj({ ok: z.literal(false), reason: text });
 
+const minutes = z.number().int().max(525_600); // a year (R109)
 const threshold = {
   kind: z.literal('threshold'),
   op: z.enum(['>', '<', '>=', '<=']),
   threshold: z.number(),
-  forMinutes: z.number().int().min(0),
+  forMinutes: minutes.min(0),
 };
-const stale = { kind: z.literal('stale'), staleMinutes: z.number().int().min(1) };
+const stale = { kind: z.literal('stale'), staleMinutes: minutes.min(1) };
 const ruleInput = z.discriminatedUnion('kind', [obj(threshold), obj(stale)]);
 const newRule = z.discriminatedUnion('kind', [
   obj({ ...threshold, personal: z.boolean() }),
   obj({ ...stale, personal: z.boolean() }),
 ]);
+// Without the limit: one saved before there was one is still shown.
 const rule = z.discriminatedUnion('kind', [
-  obj({ ...threshold, id, personal: z.boolean() }),
-  obj({ ...stale, id, personal: z.boolean() }),
+  obj({ ...threshold, forMinutes: z.number().int(), id, personal: z.boolean() }),
+  obj({ ...stale, staleMinutes: z.number().int(), id, personal: z.boolean() }),
 ]);
 
 // A link is shown to every viewer, so a pasted API address must not carry its key along (R34). Whole names only,
@@ -192,6 +194,7 @@ const alert = obj({
   firedAt: time,
   resolvedAt: time.nullable(),
   value: z.number().nullable(),
+  unit: text, // the metric's
   // The condition it fired on (R90): a threshold alert has op and threshold, a stale one staleMinutes.
   op: z.enum(['>', '<', '>=', '<=']).nullable(),
   threshold: z.number().nullable(),
@@ -290,6 +293,7 @@ export const api = {
           kind: text,
           displayName: text,
           credentialFields: z.array(obj({ key: text, label: text, secret: z.boolean(), multiline: z.boolean().optional() })),
+          grains: z.array(grain), // those its metrics can have (R93)
           metricTemplates: z.array(
             obj({
               id: text,
@@ -355,7 +359,7 @@ export const api = {
   ),
   'GET /api/metrics/:id/series': route(
     obj({ period: periodName.default('last-7d'), granularity: z.enum(['raw', 'hour', 'day']).default('day') }),
-    obj({ period: obj({ from: time, to: time, label: text }), points: z.array(obj({ ts: time, value: z.number() })) }),
+    obj({ period: obj({ from: time, to: time, label: text }), points: z.array(obj({ ts: time, value: z.number(), early: z.boolean() })) }),
   ),
   'PUT /api/metrics/:id/follow': route(empty, empty),
   'DELETE /api/metrics/:id/follow': route(empty, empty),

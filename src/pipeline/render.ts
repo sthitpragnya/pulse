@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { OutboundMessage } from '../contracts/messages.ts';
 import { metricLink } from '../contracts/paths.ts';
 import type { Tx } from '../lib/db.ts';
-import { formatValue, sparkline } from '../metrics/format.ts';
+import { duration, formatValue, sparkline } from '../metrics/format.ts';
 import { comparisonPeriod, type PeriodName, resolvePeriod } from '../metrics/periods.ts';
 import { earlySql, type MetricSummary, percentChange, summarizeMany } from '../metrics/query.ts';
 
@@ -75,10 +75,12 @@ export async function figures(tx: Tx, metrics: Listed[], name: (m: Listed) => Pe
       period: comparisonPeriod(periods[i]!, name(m), 'previous', m.timeZone),
     })),
   ]);
-  return metrics.map((m, i) => {
+  return metrics.flatMap((m, i) => {
+    const state = status.get(m.id);
+    if (!state) return []; // the access to it ended since the list was read
     const value = sums[i]?.value ?? null;
     const deltaPct = percentChange(value, sums[metrics.length + i]?.value ?? null);
-    return { m, period: periods[i]!, value, deltaPct, ...status.get(m.id)! };
+    return [{ m, period: periods[i]!, value, deltaPct, ...state }];
   });
 }
 
@@ -97,18 +99,12 @@ async function digest(tx: Tx, at: Date, baseUrl: string): Promise<OutboundMessag
         : ` (${f.deltaPct > 0 ? '+' : ''}${formatValue(f.deltaPct / 100, 'percent')} vs previous ${PREVIOUS[m.grain][1]})`;
     return `${m.name}: ${formatValue(f.value, m.unit)}${delta}${f.early ? ', early figure' : ''} ${sparkline(f.spark)} ${link}`;
   });
-  return { text: 'Your daily digest', lines, buttons: [] };
+  return lines.length ? { text: 'Your daily digest', lines, buttons: [] } : null;
 }
 
 const OPERATORS = { '>': 'above', '<': 'below', '>=': 'at or above', '<=': 'at or below' };
 const alertPayload = z.object({ alertId: z.uuid() });
 const failingPayload = z.object({ metricId: z.uuid(), at: z.coerce.date().optional() });
-
-function duration(ms: number) {
-  const minutes = Math.floor(ms / 60_000);
-  if (minutes < 120) return `${minutes} minutes`;
-  return minutes < 48 * 60 ? `${Math.floor(minutes / 60)} hours` : `${Math.floor(minutes / 1440)} days`;
-}
 
 /** Null when the alert is gone, its source paused, or the reader is no longer one its rule speaks to. */
 async function alert(tx: Tx, kind: string, alertId: string, baseUrl: string): Promise<OutboundMessage | null> {
@@ -133,7 +129,7 @@ async function alert(tx: Tx, kind: string, alertId: string, baseUrl: string): Pr
   // The condition as it was when the alert fired (R90): the rule may have been edited since.
   const condition =
     row.staleMinutes !== null
-      ? `no update for ${duration(row.staleMinutes * 60_000)}`
+      ? `no update for ${duration(row.staleMinutes)}`
       : `${OPERATORS[row.op!]} ${formatValue(row.threshold!, row.unit)}`;
   const resolved = kind === 'alert_resolved';
   // A resolved alert names what it was: after an edit of the rule, "no longer above 500" need not be true.
@@ -155,7 +151,7 @@ async function failing(tx: Tx, metricId: string, at: Date | undefined, baseUrl: 
     [metricId],
   );
   if (!row) return null;
-  const silent = at && row.since ? ` for ${duration(at.getTime() - row.since.getTime())}` : '';
+  const silent = at && row.since ? ` for ${duration(Math.floor((at.getTime() - row.since.getTime()) / 60_000))}` : '';
   return {
     text: `${row.name} is not updating`,
     lines: [`${row.name} has not updated${silent}.`],

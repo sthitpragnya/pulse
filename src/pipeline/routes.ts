@@ -59,7 +59,7 @@ async function withFigures(tx: Tx, metrics: Listed[]) {
 function alerts(tx: Tx, metricIds: string[], firingOnly: boolean) {
   return tx.query(
     `SELECT a.id, m.id AS "metricId", m.name AS "metricName", r.kind, a.state, a.fired_at AS "firedAt",
-       a.resolved_at AS "resolvedAt", a.value,
+       a.resolved_at AS "resolvedAt", a.value, m.unit,
        a.op, a.threshold, a.stale_minutes AS "staleMinutes"
      FROM alerts a JOIN rules r ON r.id = a.rule_id JOIN metrics m ON m.id = r.metric_id
      WHERE (m.id = ANY($1::uuid[]) OR (r.person_id = app.current_person() AND $2))
@@ -102,7 +102,7 @@ export function routes(deps: AppDeps): Hono {
 
   /**
    * A change to one metric. Its row is locked first, so that rules, owners and the grain cannot change under each
-   * other; then the level is checked.
+   * other; then the level is checked. With `min` 0 it is left to `fn`.
    */
   const change = <T>(c: Ctx, min: Level, fn: (tx: Tx, metric: { id: string; name: string; grain: string }) => Promise<T>) => {
     const id = param(c, 'id');
@@ -114,7 +114,7 @@ export function routes(deps: AppDeps): Hono {
           'SELECT name, grain FROM metrics WHERE id = $1 FOR NO KEY UPDATE',
           [id],
         );
-        await requireLevel(tx, c.get('personId'), id, min);
+        if (min) await requireLevel(tx, c.get('personId'), id, min);
         return fn(tx, { id, ...metric! });
       })
       .catch(tooBusy);
@@ -163,11 +163,12 @@ export function routes(deps: AppDeps): Hono {
     });
     const seen = await deps.db.asPerson(c.get('personId'), async (tx) => {
       const m = await visible(tx, id);
-      const { current } = (await withFigures(tx, [m]))[0]!;
-      return {
-        metric: { ...current, synonyms: m.synonyms, sourceUrl: m.sourceUrl },
-        alerts: await alerts(tx, [id], false),
-      };
+      const [figure] = await withFigures(tx, [m]);
+      if (!figure) throw new NotFound();
+      const fired = await alerts(tx, [id], false);
+      // Each query looks again: had the access ended between two of them, a part would be missing without a word.
+      if (!(await getMetric(tx, id))) throw new NotFound();
+      return { metric: { ...figure.current, synonyms: m.synonyms, sourceUrl: m.sourceUrl }, alerts: fired };
     });
     return reply(c, 'GET /api/metrics/:id', { ...seen, owners, followers: seen.metric.level < 3 ? null : followers });
   });
@@ -182,10 +183,10 @@ export function routes(deps: AppDeps): Hono {
       const now = new Date();
       const period = resolvePeriod(query.period, metric.timeZone, now);
       const [status] = await statuses(tx, [{ id, until: period.to }], now);
-      return {
-        period: { ...period, label: markEarly(period.label, status!.early) },
-        points: await getSeries(tx, id, period, query.granularity),
-      };
+      const points = await getSeries(tx, id, period, query.granularity, now);
+      // Each query looks again, so the access can end between two of them. After the last one it would look like no data.
+      if (!status || !points || !(await getMetric(tx, id))) throw new NotFound();
+      return { period: { ...period, label: markEarly(period.label, status.early) }, points };
     });
     return reply(c, 'GET /api/metrics/:id/series', data);
   });
@@ -271,10 +272,18 @@ export function routes(deps: AppDeps): Hono {
   });
 
   app.delete('/api/metrics/:id/rules/:ruleId', signedIn, async (c) => {
-    await change(c, 1, async (tx, m) => {
+    await change(c, 0, async (tx, m) => {
+      // One's own alert may go whatever access is left (R109).
+      const mine = await tx.query('DELETE FROM rules WHERE id = $1 AND metric_id = $2 AND person_id = $3 RETURNING id', [
+        param(c, 'ruleId'),
+        m.id,
+        c.get('personId'),
+      ]);
+      if (mine.length) return;
+      await requireLevel(tx, c.get('personId'), m.id, 1);
       const found = await ownRule(tx, c, m.id);
       await tx.query('DELETE FROM rules WHERE id = $1', [found.id]);
-      if (!found.personal) await audited(tx, c, m, { rule: found.id, removed: true });
+      await audited(tx, c, m, { rule: found.id, removed: true });
     });
     return reply(c, 'DELETE /api/metrics/:id/rules/:ruleId', {});
   });
