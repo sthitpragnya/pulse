@@ -526,6 +526,7 @@ describe('days are the metric\'s own, and honest (R88)', () => {
   it.each([
     ['GET /api/metrics/:id/series', 'metric_sources s ON', 1],
     ['GET /api/metrics/:id/series', 'AND id = $1', 2],
+    ['GET /api/metrics/:id/series', 'WITH old AS', 1], // else "no data yet" beside a metric that has some
     ['GET /api/metrics/:id', 'metric_sources s ON', 1],
   ] as const)('%s: access that ends midway, before "%s" number %i, is a 404 (R104)', async (route, before, nth) => {
     const s = await setup();

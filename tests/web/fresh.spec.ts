@@ -1,7 +1,7 @@
 // A number is shown only while the latest answer for this person and organization says so (R105), and what somebody is
 // typing survives the looking. Then the smaller things a first review of the screens found.
-import type { Page } from '@playwright/test';
-import { act, checkScreen, dayName, expect, heading, hold, main, refuse, test } from './fixtures.ts';
+import type { Locator, Page } from '@playwright/test';
+import { act, checkScreen, type Company, dayName, expect, heading, hold, main, refuse, test } from './fixtures.ts';
 
 const nav = (page: Page) => page.getByRole('navigation', { name: 'Main' });
 const row = (page: Page, name: string) => page.getByRole('row').filter({ hasText: name });
@@ -136,6 +136,160 @@ test.describe('numbers are the latest, and one\'s own', () => {
   });
 });
 
+test.describe('a look that fails', () => {
+  test.beforeEach(({ co, signIn }) => signIn(co.email('maya')));
+
+  test('once is tried again before anybody notices', async ({ page }) => {
+    await page.goto('/ask');
+    await ask(page, 'signups yesterday');
+    await expect(main(page)).toContainText('1,184');
+    let failed = 0;
+    await page.route('**/api/me', (route) => (failed++ ? route.fallback() : route.abort()));
+    const field = page.getByLabel('Your question');
+    await field.click();
+    await lookAgain(page);
+    await page.keyboard.type('how were signups last week', { delay: 20 });
+    await expect.poll(() => failed).toBe(2);
+    await expect(field).toHaveValue('how were signups last week');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(main(page)).toContainText('1,184');
+  });
+
+  const FIELDS: [string, (co: Company) => string, (page: Page) => Promise<Locator>, string][] = [
+    ['ask', () => '/ask', async (page) => { await ask(page, 'signups yesterday'); return page.getByLabel('Your question'); }, '1,184'],
+    ['explore', () => '/explore', async (page) => page.getByRole('searchbox'), 'Accounts created'],
+    ['an alert', (co) => co.page('signups'), async (page) => {
+      await page.getByRole('button', { name: 'Add my alert' }).click();
+      return page.getByRole('textbox', { name: 'Signups' });
+    }, '1,184'],
+    ['a rule', (co) => co.page('signups'), async (page) => {
+      await page.getByRole('button', { name: /^Edit.*Below 1,190/ }).click();
+      return page.getByLabel('Number');
+    }, '1,184'],
+  ];
+  for (const [name, path, open, number] of FIELDS) {
+    test(`twice hides the numbers and leaves the typing alone: ${name}`, async ({ page, co }) => {
+      await page.goto(path(co));
+      const field = await open(page);
+      const old = main(page).getByText(number).filter({ visible: true });
+      await expect(old.first()).toBeVisible();
+      await field.fill('12');
+      await refuse(page, '**/api/me', 500, { error: 'internal' });
+      await lookAgain(page);
+      await expect(page.getByRole('alert').filter({ visible: true })).toContainText('did not load');
+      await expect(old).toHaveCount(0);
+      await expect(field).toBeFocused();
+      await page.keyboard.type('34');
+      await expect(field).toHaveValue('1234');
+      await page.unroute('**/api/me');
+      await field.fill(name === 'explore' ? '' : '1234');
+      await page.getByRole('button', { name: 'Try again' }).click();
+      await expect(old.first()).toBeVisible();
+      if (name !== 'explore') await expect(field).toHaveValue('1234');
+    });
+  }
+
+  const SCREENS: [string, (co: Company) => string, RegExp][] = [
+    ['home', () => '/', /\/api\/home$/],
+    ['explore', () => '/explore', /\/api\/metrics$/],
+    ['metric', (co) => co.page('ctr'), /\/api\/metrics\/.+/],
+    ['ask', () => '/ask', /\/api\/metrics$/],
+    ['settings', () => '/settings', /\/api\/me\/access$/],
+  ];
+  for (const [name, path, url] of SCREENS) {
+    test(`then shows nothing old before a fresh answer: ${name}`, async ({ page, co }) => {
+      await page.goto(path(co));
+      if (name === 'ask') await ask(page, 'Click-through yesterday');
+      const old = main(page).getByText(/3\.12%|Click-through/).filter({ visible: true });
+      await expect(old.first()).toBeVisible();
+      if (name === 'ask') await expect(main(page)).toContainText('3.12%');
+      await co.revoke('product');
+      await refuse(page, '**/api/me', 500, { error: 'internal' });
+      await lookAgain(page);
+      await expect(page.getByRole('alert').filter({ visible: true })).toContainText('did not load');
+      const release = await hold(page, url);
+      await page.unroute('**/api/me');
+      const asked = page.waitForRequest(url);
+      await page.getByRole('button', { name: 'Try again' }).click();
+      await asked;
+      await page.waitForTimeout(200);
+      await expect(old.filter({ hasNotText: 'yesterday' })).toHaveCount(0); // in Ask one's own question stays
+      release();
+      await expect(name === 'metric' ? heading(page, 'Not available') : main(page).getByText(name === 'ask' ? 'no longer see' : 'Signups').first()).toBeVisible();
+      await expect(page.getByText('3.12%')).toHaveCount(0);
+    });
+  }
+});
+
+test('a session change: only a tab in view looks, a hidden one is covered and looks when it comes back', async ({ page, co, signIn }) => {
+  await signIn(co.email('maya'));
+  const hidden = await page.context().newPage();
+  await hidden.addInitScript(() => {
+    Object.defineProperty(document, 'visibilityState', { get: () => (window as { away?: boolean }).away ? 'hidden' : 'visible' });
+  });
+  await hidden.goto('/');
+  await expect(row(hidden, 'Signups')).toBeVisible();
+  await hidden.evaluate(() => { (window as { away?: boolean }).away = true; });
+  let looks = 0;
+  hidden.on('request', (r) => { if (r.url().includes('/api/')) looks++; });
+  await signIn(co.email('rosa'));
+  await page.goto('/'); // says that it is Rosa's now
+  await expect(page.getByRole('main')).toContainText('MRR');
+  await expect(hidden.getByText('1,184')).toHaveCount(0);
+  await page.waitForTimeout(300);
+  expect(looks).toBe(0);
+  await hidden.evaluate(() => { (window as { away?: boolean }).away = false; });
+  await lookAgain(hidden);
+  await expect(hidden.getByRole('main')).toContainText('MRR');
+});
+
+test('many tabs that load at once do not set each other off', async ({ page, co, signIn }) => {
+  await signIn(co.email('maya'));
+  const tabs = [page, ...(await Promise.all(Array.from({ length: 5 }, () => page.context().newPage())))];
+  await Promise.all(tabs.map((tab) => tab.goto('/')));
+  for (const tab of tabs) await expect(row(tab, 'Signups')).toBeVisible();
+  let looks = 0;
+  page.context().on('request', (r) => { if (r.url().endsWith('/api/me')) looks++; });
+  await signIn(co.email('rosa'));
+  await lookAgain(page);
+  for (const tab of tabs) await expect(tab.getByRole('main')).toContainText('MRR');
+  expect(looks).toBeLessThanOrEqual(tabs.length + 1);
+});
+
+test('quick returns to a tab do not pile up', async ({ page, co, signIn }) => {
+  await signIn(co.email('maya'));
+  await page.goto('/');
+  await expect(row(page, 'Signups')).toBeVisible();
+  const asked: string[] = [];
+  page.on('request', (r) => asked.push(new URL(r.url()).pathname));
+  const release = await hold(page, '**/api/home');
+  for (let i = 0; i < 10; i++) {
+    await lookAgain(page);
+    await page.waitForTimeout(20);
+  }
+  release();
+  await page.waitForTimeout(1000);
+  for (const path of ['/api/me', '/api/home']) expect(asked.filter((p) => p === path).length, path).toBe(2); // that one, and one after it
+});
+
+test('a space beside a name is never lost', async ({ page, co, signIn }) => {
+  await signIn(co.email('maya'));
+  await page.goto('/');
+  const open = page.getByRole('region', { name: 'Firing alerts' }).getByRole('link', { name: 'Open Signups' });
+  expect(await open.innerText()).toBe('Open Signups');
+  for (const path of ['/', '/explore', co.page('signups'), co.page('tickets'), '/settings', '/ask']) {
+    await page.goto(path);
+    await expect(page.getByText(/^Loading/)).toHaveCount(0);
+    // A flex container makes an item of each piece of text, and the spaces at its ends go.
+    const lost = await main(page).evaluate((el) =>
+      [...el.querySelectorAll('*')].filter((e) => getComputedStyle(e).display.includes('flex')).flatMap((e) => [...e.childNodes])
+        .filter((n) => n.nodeType === 3 && n.textContent!.trim()
+          && ((/\s$/.test(n.textContent!) && n.nextSibling?.nodeType === 1) || (/^\s/.test(n.textContent!) && n.previousSibling?.nodeType === 1)))
+        .map((n) => n.parentElement!.outerHTML.slice(0, 200)));
+    expect(lost).toEqual([]);
+  }
+});
+
 test.describe('explore', () => {
   test.beforeEach(({ co, signIn }) => signIn(co.email('maya')));
 
@@ -207,6 +361,17 @@ test.describe('metric page', () => {
     await page.getByLabel('For, in minutes').fill('99999999999');
     expect(await page.getByLabel('For, in minutes').evaluate((el: HTMLInputElement) => el.validity.rangeOverflow)).toBe(true);
     expect(await co.sql('SELECT 1 FROM rules WHERE person_id = $1', [co.people.maya])).toEqual([]);
+  });
+
+  test('a rule removed elsewhere while its form is open leaves the page usable', async ({ page, co }) => {
+    await page.goto(co.page('signups'));
+    await page.getByRole('button', { name: /^Edit.*Below 1,190/ }).click();
+    await page.getByLabel('Number').fill('5');
+    await co.sql('DELETE FROM alerts WHERE rule_id = $1', [co.rules.signups]);
+    await co.sql('DELETE FROM rules WHERE id = $1', [co.rules.signups]);
+    await lookAgain(page);
+    await expect(page.getByRole('button', { name: 'Add a rule' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Rules' })).toBeFocused();
   });
 
   test('a reading that must last says for how long, and one\'s own alert below Alert has no Remove', async ({ page, co }) => {

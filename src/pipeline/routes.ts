@@ -186,8 +186,8 @@ export function routes(deps: AppDeps): Hono {
       const period = resolvePeriod(query.period, metric.timeZone, now);
       const [status] = await statuses(tx, [{ id, until: period.to }], now);
       const points = await getSeries(tx, id, period, query.granularity, now);
-      // Each query looks again, so the access can end between two of them.
-      if (!status || !points) throw new NotFound();
+      // Each query looks again, so the access can end between two of them. After the last one it would look like no data.
+      if (!status || !points || !(await getMetric(tx, id))) throw new NotFound();
       return { period: { ...period, label: markEarly(period.label, status.early) }, points };
     });
     return reply(c, 'GET /api/metrics/:id/series', data);

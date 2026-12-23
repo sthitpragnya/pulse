@@ -54,8 +54,8 @@ export const LoadError = ({ what, again }: { what: string; again: () => void }) 
   </>
 );
 /**
- * A page that was loaded before. While that cannot be confirmed its numbers are hidden (R105), but the page stays, so that
- * nothing typed in it is lost.
+ * A page that was loaded before. While that cannot be confirmed only what can be typed in stays in view (R105), with what
+ * was typed and the focus.
  */
 export const Kept = ({ load, title, what, children }: {
   load: { data?: unknown; error?: Failure | undefined; retry: () => void }; title: string; what: string; children: ReactNode;
@@ -64,7 +64,7 @@ export const Kept = ({ load, title, what, children }: {
     {load.data === undefined && (load.error
       ? <><Head title={title} /><LoadError what={capital(what)} again={load.retry} /></>
       : <Loading what={what} />)}
-    <div className="kept" hidden={load.data === undefined}>{children}</div>
+    <div className={load.data === undefined ? 'kept unsure' : 'kept'}>{children}</div>
   </>
 );
 export const Failed = ({ error, own }: { error: Failure | undefined; own?: Parameters<typeof words>[1] }) =>
@@ -143,22 +143,16 @@ export const Form = ({ send, ...form }: FormProps) => (
 
 type Person = { id: string; name: string | null; email: string };
 const SHORT = 8;
-/** Ticks people, as checkboxes called `name`. Those ticked now or at first are always listed, of the others the first who match. */
+/** Ticks people, as checkboxes called `name`. Those ticked at first or since are always listed, of the others the first who match. */
 export function People({ legend, name, people, first, children }: {
   legend: string; name: string; people: Person[]; /** Ids. */ first: string[]; children?: ReactNode;
 }) {
   const [q, setQ] = useState('');
-  const [ticked, setTicked] = useState(new Set(first));
+  const [ticked, setTicked] = useState(new Map(first.map((id) => [id, true])));
   const typed = q.trim().toLowerCase();
-  const fixed = (p: Person) => first.includes(p.id) || ticked.has(p.id);
-  const others = people.filter((p) => !fixed(p));
+  const others = people.filter((p) => !ticked.has(p.id));
   const found = others.filter((p) => `${p.name ?? ''} ${p.email}`.toLowerCase().includes(typed));
   const listed = new Set(found.slice(0, SHORT));
-  const tick = (id: string) => {
-    const next = new Set(ticked);
-    if (!next.delete(id)) next.add(id);
-    setTicked(next);
-  };
   return (
     <fieldset className="set">
       <legend>{legend}</legend>
@@ -174,9 +168,9 @@ export function People({ legend, name, people, first, children }: {
         </div>
       )}
       <div className="cks">
-        {people.filter((p) => fixed(p) || listed.has(p)).map((p) => (
+        {people.filter((p) => ticked.has(p.id) || listed.has(p)).map((p) => (
           <label className="ck" key={p.id}>
-            <input type="checkbox" name={name} value={p.id} checked={ticked.has(p.id)} onChange={() => tick(p.id)} />
+            <input type="checkbox" name={name} value={p.id} checked={!!ticked.get(p.id)} onChange={(e) => setTicked(new Map(ticked).set(p.id, e.target.checked))} />
             <span>{nameOf(p)}{p.name && <><br /><span className="mut">{p.email}</span></>}</span>
           </label>
         ))}

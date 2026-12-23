@@ -93,7 +93,9 @@ dialog{border:1px solid var(--card);border-radius:10px;padding:24px;max-width:48
 dialog::backdrop{background:rgba(36,19,41,.55)}
 .text{white-space:pre-line}
 .tight{gap:16px}
-[hidden]{display:none!important}.kept{display:contents}
+.kept{display:contents}
+/* Everything but forms, open questions and what they stand in. */
+.unsure :not(:has(form,dialog),form,form *,dialog,dialog *){display:none!important}
 .hide{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 @media(max-width:760px){
 .app{flex-direction:column}

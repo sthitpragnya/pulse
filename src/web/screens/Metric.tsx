@@ -188,7 +188,8 @@ export function Metric({ id, me }: { id: string; me: Me }) {
           <strong><bdi>{m.name}</bdi> has not updated for {duration(silent.staleMinutes!)}.</strong> The number below may be old.
         </div>
       )}
-      <Chart metric={m} rules={rules} gone={(e) => { focusHeading(); page.fail(e); }} />
+      {/* Afresh after a failure: its last answer must not come back before the next one. */}
+      {page.data && <Chart metric={m} rules={rules} gone={(e) => { focusHeading(); page.fail(e); }} />}
       <section className="thirds">
         <Rules metric={m} rules={rules} alerts={alerts} refresh={page.refresh} lost={lost} />
         <div className="sec">

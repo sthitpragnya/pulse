@@ -32,7 +32,7 @@ function Firing({ alert: a, metric, zone }: { alert: Alert; metric: Metric | und
           : 'You get this alert because you set it.'}
         </div>
       </div>
-      <Link className="btn" to={metricLink('', a.metricId)}>Open {name}</Link>
+      <Link className="btn" to={metricLink('', a.metricId)}><span>Open {name}</span></Link>
     </div>
   );
 }
