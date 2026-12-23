@@ -1,6 +1,6 @@
 import type { AppDeps } from '../contracts/deps.ts';
 import { log } from '../lib/log.ts';
-import { deliverDue, sendsDone } from '../pipeline/deliver.ts';
+import { deliverDue, sendsDone, stopSending } from '../pipeline/deliver.ts';
 import { queueDigests } from '../pipeline/digests.ts';
 import { fetchesDone, runFetchTick, runStaleTick } from '../pipeline/fetch.ts';
 import { runRetention } from '../pipeline/retention.ts';
@@ -15,6 +15,7 @@ export function createWorker(deps: AppDeps) {
 
   /** Never rejects, so that one failing step stops neither the others nor the process. */
   async function step(name: string, run: (deps: AppDeps, now: Date) => Promise<void>, now: Date) {
+    if (stopped) return;
     try {
       await run(deps, now);
     } catch (error) {
@@ -33,7 +34,8 @@ export function createWorker(deps: AppDeps) {
     async tick(now: Date): Promise<void> {
       if (stopped) return;
       void step('fetch', runFetchTick, now); // not awaited (R68)
-      if (now.getTime() - cleanedAt >= DAY_MS) {
+      // In both directions: a clock that ran ahead and was put right must not put this off.
+      if (Math.abs(now.getTime() - cleanedAt) >= DAY_MS) {
         cleanedAt = now.getTime();
         void step('retention', runRetention, now);
       }
@@ -44,6 +46,7 @@ export function createWorker(deps: AppDeps) {
     /** Starts nothing new, and waits for the round, the fetches and the sends that run, but not for ever. */
     async stop(withinMs = STOP_MS): Promise<void> {
       stopped = true;
+      stopSending();
       const ended = (async () => {
         await round;
         await Promise.allSettled([fetchesDone(), sendsDone()]);

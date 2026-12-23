@@ -1,13 +1,13 @@
 // How the worker runs its steps. What each step does is tested in tests/pipeline; here each is a stand-in.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppDeps } from '../../src/contracts/deps.ts';
-import { deliverDue, sendsDone } from '../../src/pipeline/deliver.ts';
+import { deliverDue, sendsDone, stopSending } from '../../src/pipeline/deliver.ts';
 import { queueDigests } from '../../src/pipeline/digests.ts';
 import { fetchesDone, runFetchTick, runStaleTick } from '../../src/pipeline/fetch.ts';
 import { runRetention } from '../../src/pipeline/retention.ts';
 import { createWorker } from '../../src/worker/run.ts';
 
-vi.mock('../../src/pipeline/deliver.ts', () => ({ deliverDue: vi.fn(), sendsDone: vi.fn() }));
+vi.mock('../../src/pipeline/deliver.ts', () => ({ deliverDue: vi.fn(), sendsDone: vi.fn(), stopSending: vi.fn() }));
 vi.mock('../../src/pipeline/digests.ts', () => ({ queueDigests: vi.fn() }));
 vi.mock('../../src/pipeline/fetch.ts', () => ({ runFetchTick: vi.fn(), runStaleTick: vi.fn(), fetchesDone: vi.fn() }));
 vi.mock('../../src/pipeline/retention.ts', () => ({ runRetention: vi.fn() }));
@@ -115,6 +115,16 @@ describe('retention', () => {
     expect(steps.retention).toHaveBeenCalledTimes(2);
   });
 
+  it('still runs after a clock that was far ahead was put right', async () => {
+    const worker = createWorker(deps);
+    await worker.tick(at(400 * 24 * HOUR));
+    await worker.tick(at(0));
+    await worker.tick(at(HOUR));
+    await soon();
+    expect(steps.retention).toHaveBeenCalledTimes(2);
+    expect(steps.retention).toHaveBeenLastCalledWith(deps, at(0));
+  });
+
   it('holds up nothing, however long it takes', async () => {
     steps.retention.mockImplementation(never);
     const worker = createWorker(deps);
@@ -133,6 +143,21 @@ describe('stop', () => {
     await worker.tick(at(0));
     await soon();
     for (const name of NAMES) expect(steps[name], name).not.toHaveBeenCalled();
+  });
+
+  it('ends the deliveries that run, and starts no later step of the round', async () => {
+    const slow = held();
+    steps.stale.mockImplementation(() => slow.promise);
+    vi.mocked(stopSending).mockClear();
+    const worker = createWorker(deps);
+    void worker.tick(at(0));
+    await soon();
+    const stopped = worker.stop();
+    expect(stopSending).toHaveBeenCalledTimes(1);
+    slow.release();
+    await stopped;
+    expect(steps.digests).not.toHaveBeenCalled();
+    expect(steps.deliver).not.toHaveBeenCalled();
   });
 
   it.each(['fetches', 'sends'] as const)('waits for the %s that run', async (which) => {

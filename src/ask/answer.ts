@@ -306,28 +306,33 @@ export function createAsk(
     }
 
     let { reply, ids, interpretation, fallback = false } = await decide();
+    const record = () =>
+      db.asOrg(person.org, (tx) =>
+        tx.query(
+          `UPDATE ask_log SET interpretation = $2, tool_calls = $3, metric_ids = $4, reply = $5, fallback_used = $6
+           WHERE id = $1`,
+          [
+            rowId,
+            interpretation ? json(interpretation) : null,
+            json(toolCalls),
+            reply.kind === 'refused' ? [] : ids,
+            reply.text,
+            fallback,
+          ],
+        ),
+      );
+    await record();
     if (reply.kind !== 'refused') {
-      // Access again, now: it may have been taken away while the question was being answered.
+      // Access again, last: it may have been taken away while the answer was made, or while the log waited.
       const lost = await read(async (tx) => {
         for (const id of ids) if (!(await getMetric(tx, id))) return true;
         return false;
       });
-      if (lost) reply = refused(NOT_FOUND);
+      if (lost) {
+        reply = refused(NOT_FOUND);
+        await record();
+      }
     }
-    await db.asOrg(person.org, (tx) =>
-      tx.query(
-        `UPDATE ask_log SET interpretation = $2, tool_calls = $3, metric_ids = $4, reply = $5, fallback_used = $6
-         WHERE id = $1`,
-        [
-          rowId,
-          interpretation ? json(interpretation) : null,
-          json(toolCalls),
-          reply.kind === 'refused' ? [] : ids,
-          reply.text,
-          fallback,
-        ],
-      ),
-    );
     return reply;
   };
 

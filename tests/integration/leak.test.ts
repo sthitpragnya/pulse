@@ -39,7 +39,9 @@ afterAll(async () => {
 });
 
 // Not inside a longer number or id: random ids hold every digit sequence sooner or later.
-const VALUES = /(?<![\w-])918[,.]?27\d?/;
+// 459137 is the day before's: comparisons and charts hold it.
+const VALUES = /(?<![\w-])(918[,.]?27\d?|459[,.]?13\d?)/;
+const BEFORE = /(?<![\w-])459[,.]?13\d?/;
 /** What of the metric a text gives away. `id`: the metric's. The limit of its rule hints at the value. */
 function findings(text: string, id: string, { nameAllowed = false } = {}): string[] {
   return [
@@ -364,6 +366,8 @@ describe('the owner', () => {
     const shows = (path: string, what: RegExp) =>
       expect(seen.filter((s) => s.path.startsWith(path) && what.test(s.text)).length, `${what} at ${path}`).toBeGreaterThan(0);
     for (const path of ['web GET /api/home', `web GET /api/metrics/${w.mrr}`, `web GET /api/metrics/${w.mrr}/series`]) shows(path, VALUES);
+    shows(`web GET /api/metrics/${w.mrr}/series`, BEFORE);
+    shows('model prompt', BEFORE);
     shows('web GET /api/metrics', /Zebra/);
     shows(`web GET /api/metrics/${w.mrr}/rules`, /900000/);
     shows('web GET /api/me/access', /Zebra/);

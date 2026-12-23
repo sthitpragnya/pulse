@@ -152,6 +152,15 @@ export function routes(deps: AppDeps): Hono {
 
   app.get('/api/metrics/:id', signedIn, async (c) => {
     const id = param(c, 'id');
+    // Other people's names need the organization's view. Read first: what the person may see is checked last.
+    const { owners, followers } = await deps.db.asOrg(c.get('orgId'), async (tx) => {
+      const following = await tx.query<{ id: string }>(
+        `SELECT s.person_id AS id FROM subscriptions s JOIN persons p ON p.id = s.person_id
+         WHERE s.metric_id = $1 AND p.status = 'active' AND app.effective_level(p.id, $1) > 0`,
+        [id],
+      );
+      return { owners: await people(tx, await ownerIds(tx, id)), followers: await people(tx, following.map((f) => f.id)) };
+    });
     const seen = await deps.db.asPerson(c.get('personId'), async (tx) => {
       const m = await visible(tx, id);
       const { current } = (await withFigures(tx, [m]))[0]!;
@@ -160,18 +169,7 @@ export function routes(deps: AppDeps): Hono {
         alerts: await alerts(tx, [id], false),
       };
     });
-    // Other people's names need the organization's view, after the level was checked above (R14).
-    const others = await deps.db.asOrg(c.get('orgId'), async (tx) => {
-      const owners = await people(tx, await ownerIds(tx, id));
-      if (seen.metric.level < 3) return { owners, followers: null };
-      const following = await tx.query<{ id: string }>(
-        `SELECT s.person_id AS id FROM subscriptions s JOIN persons p ON p.id = s.person_id
-         WHERE s.metric_id = $1 AND p.status = 'active' AND app.effective_level(p.id, $1) > 0`,
-        [id],
-      );
-      return { owners, followers: await people(tx, following.map((f) => f.id)) };
-    });
-    return reply(c, 'GET /api/metrics/:id', { ...seen, ...others });
+    return reply(c, 'GET /api/metrics/:id', { ...seen, owners, followers: seen.metric.level < 3 ? null : followers });
   });
 
   app.get('/api/metrics/:id/series', signedIn, async (c) => {

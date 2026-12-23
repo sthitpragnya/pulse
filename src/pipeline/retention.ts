@@ -18,7 +18,8 @@ async function prune(deps: AppDeps, orgId: string, metricId: string, now: Date) 
        GROUP BY date_trunc('day', d.ts, m.time_zone)`,
       [metricId, now, RAW_RETENTION_DAYS, RECENT_DAYS],
     );
-    if (days.length) await rollUp(tx, metricId, days.map((d) => d.ts), now);
+    // In parts: after months without a worker, one query for all days would run into the time limit, every day anew.
+    for (let i = 0; i < days.length; i += 30) await rollUp(tx, metricId, days.slice(i, i + 30).map((d) => d.ts), now);
     // By metric, so that the primary key finds them.
     await tx.query(
       `DELETE FROM rollups_daily WHERE metric_id = $1 AND day < ($2::timestamptz - interval '2 years')::date`,

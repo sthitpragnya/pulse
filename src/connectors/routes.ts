@@ -414,14 +414,16 @@ export function routes(deps: AppDeps): Hono {
           ? periodStart(new Date(to.getTime() - 86_400_000), 'instant', timeZone)
           : resolvePeriod(input.grain === 'week' ? 'last-week' : 'yesterday', timeZone, to).from;
       let sample: string | null = null;
+      let result: object;
       try {
         const window = { from, to, ...(!connector.timeZone && { timeZone }) };
         const points = await fetchPoints(deps.env, c.var.orgId, connection, config, window, (s) => (sample = s));
-        return reply(c, 'POST /api/admin/preview', { ok: true, points, sample });
+        result = { ok: true, points, sample };
       } catch (error) {
-        const reason = error instanceof SourceError ? error.reason : 'Fetch failed';
-        return reply(c, 'POST /api/admin/preview', { ok: false, reason, sample });
+        result = { ok: false, reason: error instanceof SourceError ? error.reason : 'Fetch failed', sample };
       }
+      await asAdmin(c, async () => {}); // still an admin, after the tool took its time
+      return reply(c, 'POST /api/admin/preview', result);
     } finally {
       const left = previews.get(c.var.orgId)! - 1;
       if (left) previews.set(c.var.orgId, left);

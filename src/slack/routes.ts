@@ -8,7 +8,7 @@ import type { AppDeps } from '../contracts/deps.ts';
 import type { PersonVars } from '../contracts/session.ts';
 import { paths, toolsErrorLink } from '../contracts/paths.ts';
 import { log } from '../lib/log.ts';
-import { claim, onClick, onCommand, onEvent } from './events.ts';
+import { claim, onClick, onCommand, onEvent, track } from './events.ts';
 import { completeInstall, liveWorkspace, newState, revokeIfDead, SCOPES, SlackError, validState } from './install.ts';
 import { validSignature } from './verify.ts';
 
@@ -127,7 +127,7 @@ export function routes(deps: AppDeps): Hono {
       if (workspace && typeof eventId === 'string' && /^\w{1,100}$/.test(eventId)) {
         // A redelivery or a replay does nothing. Not awaited: Slack wants its answer within 3 seconds.
         if (await claim(deps, workspace.orgId, eventId)) {
-          void revokeIfDead(deps, workspace, event.type).catch((error) => log.error('slack uninstall failed', { error }));
+          track(revokeIfDead(deps, workspace, event.type).catch((error) => log.error('slack uninstall failed', { error })));
         }
       }
     } else if (body.type === 'event_callback') await onEvent(deps, body);

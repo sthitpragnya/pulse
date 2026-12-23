@@ -530,7 +530,9 @@ describe('escaping and limits', () => {
   });
 
   it('escapes a clarification', async () => {
-    const w = await world({ kind: 'clarify', text: hostile, options: [{ metricId: randomUUID(), label: `${'n'.repeat(200)} <!here>` }] });
+    let metricId = '';
+    const w = await world(async () => ({ kind: 'clarify', text: hostile, options: [{ metricId, label: `${'n'.repeat(200)} <!here>` }] }));
+    metricId = (await metric(w, w.person.id)).id;
     await w.deliver(w.envelope(w.mention()));
     await eventually(() => expect(said()).toContain('&lt;!channel&gt;'));
     for (const s of shown()) expect(markup(s.args)).not.toMatch(/<[!@#h]/);

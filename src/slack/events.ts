@@ -13,6 +13,7 @@ const SORRY = 'Something went wrong. Please try again.';
 const UNAVAILABLE = "That metric isn't available.";
 const CHART_SENT = 'Chart sent to your DM.';
 const FOLLOWING = 'You now follow this metric.';
+const RESTARTING = 'Sorry, Pulse is restarting. Please ask again.';
 const HINT = 'Ask me about a metric, for example: signups last week';
 const SPREAD = 10; // seconds over which the messages of a refused burst are sent again
 const KEPT = 245; // of a question, in a button's block_id, after its length (Slack allows 255 in all)
@@ -56,17 +57,49 @@ async function respond(url: string, body: object): Promise<void> {
   throw Object.assign(new Error('response_url refused'), { retryAfter });
 }
 
+const running = new Set<Promise<void>>();
+/** Work that outlives its request. It must not reject. */
+export function track(task: Promise<void>): void {
+  running.add(task);
+  void task.then(() => running.delete(task));
+}
+/** For shutdown: resolves when nothing runs any more. Take no new request first, and bound the wait. */
+export async function answersDone(): Promise<void> {
+  while (running.size) await Promise.all(running);
+}
+
+/** One for each person who waits for an answer. */
+const waiting = new Set<() => Promise<void>>();
+/** For shutdown, when the time is up: asks those who still wait to ask again. Their answers are not posted any more. */
+export const apologise = async (): Promise<void> => void (await Promise.allSettled([...waiting].map((sorry) => sorry())));
+
 function outlet(workspace: Workspace, userId: string, where: Where) {
   const client = botClient(workspace);
   const thread = where.thread ? { thread_ts: where.thread } : {};
-  let placeholder: string | undefined;
+  let placeholder: Promise<string | undefined> | undefined;
+  let posting: Promise<void> | undefined;
+  let over = false; // the last message went out, or is on its way
   const post = async (message: Message) => {
     const body = message as { text: string; blocks?: never };
+    const ts = await placeholder?.catch(() => undefined);
     if ('url' in where) await respond(where.url, { replace_original: where.command, ...thread, ...body });
     else if ('channel' in where) {
       await attempt(client.chat.postEphemeral({ channel: where.channel, user: userId, ...thread, ...body }));
-    } else if (placeholder) await attempt(client.chat.update({ channel: where.dm, ts: placeholder, ...body }));
+    } else if (ts) await attempt(client.chat.update({ channel: where.dm, ts, ...body }));
     else await attempt(client.chat.postMessage({ channel: where.dm, ...thread, ...body }));
+  };
+  /** False when `allowed` says no, asked directly before the post, or when it is too late. */
+  const send = async (message: Message, allowed: () => Promise<boolean>): Promise<boolean> => {
+    const still = await allowed();
+    if (over) return false;
+    over = true;
+    try {
+      await (posting = post(still ? message : { text: UNAVAILABLE }));
+    } catch (error) {
+      over = false;
+      throw error;
+    }
+    return still;
   };
   return {
     client,
@@ -74,7 +107,8 @@ function outlet(workspace: Workspace, userId: string, where: Where) {
     /** A placeholder, where it can be replaced by the answer. */
     async wait() {
       if ('dm' in where) {
-        placeholder = (await attempt(client.chat.postMessage({ channel: where.dm, ...thread, text: LOOKING }))).ts;
+        placeholder = attempt(client.chat.postMessage({ channel: where.dm, ...thread, text: LOOKING })).then((r) => r.ts);
+        await placeholder;
       } else if ('url' in where && where.command) await respond(where.url, { text: LOOKING });
     },
     /**
@@ -83,16 +117,18 @@ function outlet(workspace: Workspace, userId: string, where: Where) {
      */
     async say(message: Message, allowed = async () => true): Promise<boolean> {
       try {
-        await post(message);
-        return true;
+        return await send(message, allowed);
       } catch (error) {
         const { retryAfter } = error as { retryAfter?: number };
         if (retryAfter === undefined) throw error;
         await sleep((Math.min(retryAfter, 60) + Math.random() * SPREAD) * 1000);
-        const still = await allowed();
-        await post(still ? message : { text: UNAVAILABLE });
-        return still;
+        return send(message, allowed);
       }
+    },
+    /** In place of an answer that will not come. A message that is on its way is waited for instead. */
+    async giveUp(): Promise<void> {
+      await posting?.catch(() => {});
+      if (!over) await send({ text: RESTARTING }, async () => true);
     },
   };
 }
@@ -109,18 +145,22 @@ function work(
 ): void {
   const run = async () => {
     const out = outlet(workspace, userId, where);
+    const sorry = async () => void (await Promise.all([out.giveUp(), release()]));
     try {
       const who = await resolvePerson(deps, workspace.teamId, userId);
       if ('refused' in who || who.orgId !== workspace.orgId) return await release();
+      waiting.add(sorry);
       await act(who.personId, out);
     } catch (error) {
       log.error('slack request failed', safe(error));
       await release();
       if (isRevoked(error)) await revoke(deps, workspace);
       else await out.say({ text: SORRY });
+    } finally {
+      waiting.delete(sorry);
     }
   };
-  void run().catch((error) => log.error('slack request failed', safe(error)));
+  track(run().catch((error) => log.error('slack request failed', safe(error))));
 }
 
 async function sendChart(
@@ -128,13 +168,16 @@ async function sendChart(
   out: Out,
   channel: () => Promise<string>,
   spec: ChartSpec,
+  allowed: () => Promise<boolean>,
   thread: { thread_ts?: string } = {}, // only one of the conversation it is uploaded to
 ): Promise<boolean> {
   try {
     const file = deps.renderPng(spec);
+    const to = await channel();
+    if (!(await allowed())) return false;
     await attempt(
       out.client.files.uploadV2({
-        channel_id: await channel(),
+        channel_id: to,
         ...(thread as { thread_ts: string }),
         file,
         filename: 'chart.png',
@@ -197,12 +240,12 @@ async function answer(
   const allowed = () => sees(deps, input.personId, about);
   if ('dm' in where) {
     const said = await out.say(message(reply, input, []), allowed);
-    if (chart && said) await sendChart(deps, out, async () => where.dm, chart, out.thread);
+    if (chart && said) await sendChart(deps, out, async () => where.dm, chart, allowed, out.thread);
     return;
   }
   // An ephemeral message cannot carry a private file, so the chart goes to the asker's DM first.
   const dm = async () => (await attempt(out.client.conversations.open({ users: userId }))).channel!.id!;
-  const sent = chart ? await sendChart(deps, out, dm, chart) : false;
+  const sent = chart ? await sendChart(deps, out, dm, chart, allowed) : false;
   await out.say(message(reply, input, sent ? [CHART_SENT] : []), allowed);
 }
 
@@ -231,10 +274,12 @@ export async function onEvent(deps: AppDeps, payload: Record<string, any>): Prom
 
 /** Nobody redelivers a command or a click, so Slack is answered at once and a failure is told to the person. */
 function inBackground(url: string, task: Promise<void>): void {
-  void task.catch(async (error) => {
-    log.error('slack request failed', safe(error));
-    await respond(url, { replace_original: false, text: SORRY }).catch((e) => log.error('slack apology failed', safe(e)));
-  });
+  track(
+    task.catch(async (error) => {
+      log.error('slack request failed', safe(error));
+      await respond(url, { replace_original: false, text: SORRY }).catch((e) => log.error('slack apology failed', safe(e)));
+    }),
+  );
 }
 
 export const onCommand = (deps: AppDeps, form: URLSearchParams) =>

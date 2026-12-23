@@ -25,6 +25,10 @@ const ALL_ORGS = 30;
 const PLATFORM = 10;
 const WAIT_MS = 10_000;
 
+// The longest honest query seen took 7 s: the clean-up of 60 overdue days of a value a minute. A round of the worker that
+// meets a silent connection must still end within the minute.
+const QUERY_MS = 25_000;
+
 /** No place became free in time: too much is going on at once. */
 export class Busy extends Error {}
 
@@ -54,8 +58,17 @@ function createShares() {
   };
 }
 
-export function createDb(url: string): Db {
-  const pool = new pg.Pool({ connectionString: url, max: ALL_ORGS + PLATFORM, connectionTimeoutMillis: 10_000 });
+export function createDb(url: string, { queryMs = QUERY_MS } = {}): Db {
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: ALL_ORGS + PLATFORM,
+    connectionTimeoutMillis: 10_000,
+    // The server ends a slow query or a wait for a lock first, which keeps the connection. The limit on this side is for
+    // a connection that went silent; the server then ends its transaction, whose locks others wait for.
+    query_timeout: queryMs,
+    statement_timeout: queryMs * 0.8,
+    idle_in_transaction_session_timeout: queryMs * 0.6,
+  });
   const within = createShares();
   // Without a listener a dropped connection ends the process.
   pool.on('error', (error) => log.error('idle database connection failed', { error }));
@@ -66,26 +79,38 @@ export function createDb(url: string): Db {
     client.on('error', ignore);
     let open = true;
     let broken = false;
+    let silent: Error | undefined;
+    /** Nothing is sent after a query that got no answer: it would wait as long again. */
+    const send = async (query: string | pg.QueryConfig, values?: unknown[]) => {
+      if (silent) throw silent;
+      try {
+        return await client.query(query as string, values);
+      } catch (error) {
+        if ((error as Error).message !== 'Query read timeout') throw error;
+        const message = `the database did not answer within ${queryMs / 1000} s; the connection is given up`;
+        throw (silent = Object.assign(new Error(message), { code: 'DB_TIMEOUT' }));
+      }
+    };
     const tx: Tx = {
       async query<R>(sql: string, params?: unknown[]) {
         // A tx kept past its transaction would run on someone else's.
         if (!open) throw new Error('transaction has ended');
         // The extended protocol takes one statement per call, so no 'COMMIT; SET ...' can slip through.
-        return (await client.query({ text: sql, values: params, queryMode: 'extended' } as pg.QueryConfig)).rows as R[];
+        return (await send({ text: sql, values: params, queryMode: 'extended' } as pg.QueryConfig)).rows as R[];
       },
     };
     try {
-      await client.query('BEGIN');
-      await client.query(`SET LOCAL ROLE ${role}`);
-      if (setting) await client.query('SELECT set_config($1, $2, true)', setting);
+      await send('BEGIN');
+      await send(`SET LOCAL ROLE ${role}`);
+      if (setting) await send('SELECT set_config($1, $2, true)', setting);
       const result = await fn(tx);
       open = false;
       // COMMIT of a failed transaction rolls back without an error: fn swallowed a query error.
-      if ((await client.query('COMMIT')).command !== 'COMMIT') throw new Error('transaction was rolled back');
+      if ((await send('COMMIT')).command !== 'COMMIT') throw new Error('transaction was rolled back');
       return result;
     } catch (error) {
       open = false;
-      await client.query('ROLLBACK').catch(() => (broken = true));
+      await send('ROLLBACK').catch(() => (broken = true));
       throw error;
     } finally {
       client.off('error', ignore);

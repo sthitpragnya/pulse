@@ -23,6 +23,8 @@ export const slack = {
   revoked: new Map<string, string>(), // token -> Slack error code
   /** auth.test answers only once this resolves */
   held: null as Promise<void> | null,
+  /** Runs before each call is answered. */
+  before: async (_method: string) => {},
   of(method: string) {
     return this.calls.filter((c) => c.method === method);
   },
@@ -94,6 +96,7 @@ export function mockWebApi(actual: typeof WebApi) {
       const token = args.token ?? this.token;
       slack.calls.push({ method, token, args, options: this.options });
       if (method === 'auth.test') await slack.held;
+      await slack.before(method);
       const failure = slack.failing.get(method);
       if (failure) throw failure();
       return answer(method, token, args);

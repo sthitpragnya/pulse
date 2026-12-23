@@ -1,7 +1,7 @@
 // The 15 seconds of a delivery run, and the daily clean-up of Slack's event ids.
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { deliverDue } from '../../src/pipeline/deliver.ts';
+import { deliverDue, sendsDone, stopSending } from '../../src/pipeline/deliver.ts';
 import { queueDigests } from '../../src/pipeline/digests.ts';
 import { runRetention } from '../../src/pipeline/retention.ts';
 import { createTestDb, ownerQuery, type TestDb } from '../helpers/db.ts';
@@ -73,6 +73,33 @@ it('starts no send after 15 seconds; the next run sends the rest, alerts first',
   expect(f.calls).toHaveLength(left.length + 1);
   expect(f.calls.slice(0, 8).some((c) => JSON.stringify(c.msg).includes(`${urgent.name} is 600`))).toBe(true);
   expect((await digests()).every((r) => r.status === 'sent')).toBe(true);
+});
+
+it('starts no send once the worker stops, and leaves the rest for the next worker', async () => {
+  const w = await world(t);
+  const people = [w.owner];
+  while (people.length < 20) people.push(await w.person('reader'));
+  await w.metric({ grain: 'day', owners: people, nextRunAt: null });
+  const f = fakeMessenger();
+  const deps = sendDeps(t.db, f.messenger);
+  await ownerQuery(t.ownerUrl, `UPDATE outbox SET status = 'skipped'`);
+  await queueDigests(deps, T0);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const send = f.handle;
+  f.handle = async (person) => (await held, send(person));
+  const run = deliverDue(deps, T0);
+  await vi.waitFor(() => expect(f.calls).toHaveLength(8), { timeout: 5000 });
+  stopSending();
+  release();
+  await Promise.all([run, sendsDone()]);
+  expect(f.calls).toHaveLength(8);
+  const all = await rows(w, undefined, 'digest');
+  expect(all.filter((r) => r.status === 'sent')).toHaveLength(8);
+  expect(all.filter((r) => r.status === 'sending')).toEqual([]);
+  // The next worker's run is not stopped.
+  await deliverDue(deps, at(1));
+  expect((await rows(w, undefined, 'digest')).filter((r) => r.status === 'pending')).toEqual([]);
 });
 
 it('forgets Slack’s event ids after a day, in every organization', async () => {

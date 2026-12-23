@@ -61,7 +61,8 @@ async function claim(deps: AppDeps, row: Row, now: Date): Promise<Claimed | null
 
 /** Rendered as the recipient, so that access is what it is now. Null: skip. */
 async function compose(deps: AppDeps, org: string, c: Claimed): Promise<OutboundMessage | null> {
-  const msg = await deps.db.asPerson(c.personId, (tx) => render(tx, c.kind, c.payload, deps.env.baseUrl));
+  const rendered = () => deps.db.asPerson(c.personId, (tx) => render(tx, c.kind, c.payload, deps.env.baseUrl));
+  const msg = await rendered();
   if (!msg || c.kind !== 'source_failing') return msg;
   // Only now, with the recipient's level checked. Nothing to report once the source has recovered.
   const [source] = await deps.db.asOrg(org, (tx) =>
@@ -69,12 +70,14 @@ async function compose(deps: AppDeps, org: string, c: Claimed): Promise<Outbound
       c.payload.metricId,
     ]),
   );
-  return source?.reason ? { ...msg, lines: [...msg.lines, `Reason: ${source.reason}`] } : null;
+  // The level again, last: this read may have waited.
+  return source?.reason && (await rendered()) ? { ...msg, lines: [...msg.lines, `Reason: ${source.reason}`] } : null;
 }
 
 type Result = Awaited<ReturnType<AppDeps['messenger']['sendDm']>>;
 
-const runs = new Set<Promise<void>>();
+type Run = { stopping: boolean };
+const runs = new Map<Promise<void>, Run>();
 const sending = new Set<Promise<unknown>>();
 
 /**
@@ -82,8 +85,13 @@ const sending = new Set<Promise<unknown>>();
  * run first, and bound the wait: a send that never answers never ends.
  */
 export async function sendsDone(): Promise<void> {
-  await Promise.allSettled(runs);
+  await Promise.allSettled(runs.keys());
   await Promise.allSettled(sending);
+}
+
+/** For shutdown: the runs now going start no new send. */
+export function stopSending(): void {
+  for (const run of runs.values()) run.stopping = true;
 }
 
 /** `blocked`: organizations the messenger has rate limited during this run. */
@@ -149,14 +157,15 @@ async function deliver(deps: AppDeps, row: Row, now: Date, blocked: Set<string>)
 
 /** Sends what is due, alerts before digests, several at once so that one slow send does not hold up the rest. */
 export function deliverDue(deps: AppDeps, now: Date): Promise<void> {
-  const run = deliverAll(deps, now);
-  runs.add(run);
-  const ended = () => void runs.delete(run);
-  run.then(ended, ended);
-  return run;
+  const run: Run = { stopping: false };
+  const result = deliverAll(deps, now, run);
+  runs.set(result, run);
+  const ended = () => void runs.delete(result);
+  result.then(ended, ended);
+  return result;
 }
 
-async function deliverAll(deps: AppDeps, now: Date) {
+async function deliverAll(deps: AppDeps, now: Date, run: Run) {
   const due = await deps.db.asPlatform((tx) =>
     tx.query<Row>(`SELECT id, org_id AS org FROM outbox WHERE ${DUE} ORDER BY kind = 'digest', not_before, id`, [now]),
   );
@@ -164,7 +173,7 @@ async function deliverAll(deps: AppDeps, now: Date) {
   let next = 0;
   const blocked = new Set<string>();
   const lane = async () => {
-    while (next < due.length && performance.now() - started < START_MS) {
+    while (next < due.length && !run.stopping && performance.now() - started < START_MS) {
       const row = due[next++]!;
       if (blocked.has(row.org)) continue;
       // Claims are dated when made, not when the run began, or a long run's claims would look abandoned.

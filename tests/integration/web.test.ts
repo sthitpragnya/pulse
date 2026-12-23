@@ -59,6 +59,26 @@ describe('with the built pages', () => {
     expect(await res.text()).toContain('the script');
   });
 
+  it('lets browsers keep hashed files, but always ask for the page', async () => {
+    const kept = async (path: string) => (await pages.request(path)).headers.get('cache-control');
+    expect(await kept('/assets/app.js')).toBe('public, max-age=31536000, immutable');
+    for (const path of ['/', '/index.html', '/explore']) expect(await kept(path), path).toBe('no-cache');
+    // A file that is missing now may come with the next version.
+    for (const path of ['/assets/gone.js', '/api/home', '/healthz']) expect(await kept(path), path).toBeNull();
+  });
+
+  it('sends the safety headers with everything', async () => {
+    for (const path of ['/', '/explore', '/assets/app.js', '/assets/gone.js', '/api/home', '/api/nope', '/auth/google']) {
+      const { headers } = await pages.request(path);
+      expect(headers.get('x-content-type-options'), path).toBe('nosniff');
+      expect(headers.get('x-frame-options'), path).toBe('DENY');
+      expect(headers.get('referrer-policy'), path).toBe('same-origin');
+      const policy = headers.get('content-security-policy') ?? '';
+      for (const rule of ["default-src 'self'", "frame-ancestors 'none'", "object-src 'none'", "base-uri 'none'"]) expect(policy, path).toContain(rule);
+      expect(policy, 'no scripts written into a page').not.toMatch(/script-src|unsafe-eval|default-src[^;]*unsafe/);
+    }
+  });
+
   it('keeps unknown API, sign-in and Slack paths as a JSON 404', async () => {
     for (const path of ['/api', '/api/nope', '/api/metrics/x/y/z', '/auth', '/auth/nope', '/slack/nope']) {
       for (const method of ['GET', 'POST']) await missing(method, path);
