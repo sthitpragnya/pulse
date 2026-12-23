@@ -1,0 +1,8 @@
+{
+  "name": "properties/100200300",
+  "parent": "accounts/1000",
+  "displayName": "Invented property",
+  "timeZone": "America/Los_Angeles",
+  "currencyCode": "USD",
+  "propertyType": "PROPERTY_TYPE_ORDINARY"
+}

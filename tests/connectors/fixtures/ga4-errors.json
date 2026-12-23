@@ -1,0 +1,9 @@
+{
+  "400": { "error": { "code": 400, "message": "Field eventNme is not a valid dimension. reply-marker-7c1f", "status": "INVALID_ARGUMENT" } },
+  "401": { "error": { "code": 401, "message": "Request had invalid authentication credentials. reply-marker-7c1f", "status": "UNAUTHENTICATED" } },
+  "403": { "error": { "code": 403, "message": "User does not have sufficient permissions for this property. reply-marker-7c1f", "status": "PERMISSION_DENIED" } },
+  "404": { "error": { "code": 404, "message": "Requested entity was not found. reply-marker-7c1f", "status": "NOT_FOUND" } },
+  "429": { "error": { "code": 429, "message": "Exhausted property tokens per day. reply-marker-7c1f", "status": "RESOURCE_EXHAUSTED" } },
+  "500": { "error": { "code": 500, "message": "Internal error encountered. reply-marker-7c1f", "status": "INTERNAL" } },
+  "invalid_grant": { "error": "invalid_grant", "error_description": "Invalid JWT Signature. reply-marker-7c1f" }
+}
