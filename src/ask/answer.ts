@@ -5,14 +5,14 @@ import type { AppDeps } from '../contracts/deps.ts';
 import type { Tx } from '../lib/db.ts';
 import { log } from '../lib/log.ts';
 import { formatValue } from '../metrics/format.ts';
-import { comparisonPeriod, type PeriodName, periodTimeZone, resolvePeriod } from '../metrics/periods.ts';
+import { comparisonPeriod, type PeriodName } from '../metrics/periods.ts';
 import { compare, findMetrics, getMetric, type MetricSummary, summarize } from '../metrics/query.ts';
 import { parseExact, PERIODS } from './exact.ts';
 import { renderReply } from './guard.ts';
 import { createInterpret, type Interpretation } from './interpret.ts';
 import { CapReached, metered, ModelFailed, startQuestion } from './limits.ts';
 import { createLlm, type Llm, type LlmMessage } from './llm.ts';
-import { createTools } from './tools.ts';
+import { createTools, periodOf } from './tools.ts';
 
 const MAX_QUESTION = 500;
 const MAX_STEPS = 5;
@@ -53,6 +53,13 @@ const chartFor = (tools: Tools, query: Query) =>
     return of.period === query.period && of.ids.every((id) => query.metricIds.includes(id));
   });
 
+/** With its chart, whose metrics the reply is then about too: access to them is checked again before a late post (R100). */
+function answered(tools: Tools, query: Query, text: string, about: string[]): AskReply {
+  const chart = chartFor(tools, query);
+  if (!chart) return { kind: 'answer', text, metricIds: about };
+  return { kind: 'answer', text, metricIds: [...new Set([...about, ...tools.chartsOf.get(chart)!.ids])], chart };
+}
+
 const citedIn = (draft: string) => new Set([...draft.matchAll(/\{\{(v\d+)\}\}/g)].map((m) => m[1]!));
 
 /**
@@ -62,9 +69,10 @@ const citedIn = (draft: string) => new Set([...draft.matchAll(/\{\{(v\d+)\}\}/g)
 function figures(draft: string, tools: Tools, metrics: number): string {
   const cited = citedIn(draft);
   const values = [...tools.claims].filter(([id]) => cited.has(id));
-  const plain = ([, v]: (typeof values)[number]) => v.part === v.period.replaceAll('-', ' ');
-  if (metrics < 2 && values.length === 1 && plain(values[0]!)) return '';
   const displays = new Map(tools.refs.map((r) => [r.id, r.display]));
+  const plain = ([, v]: (typeof values)[number]) =>
+    v.needs.some((id) => tools.periodRefs.has(id) && displays.get(id) === v.part);
+  if (metrics < 2 && values.length === 1 && plain(values[0]!)) return '';
   const lines = new Map<string, Set<string>>();
   for (const [id, { metric, part }] of values) {
     lines.set(metric, (lines.get(metric) ?? new Set()).add(`${part}: ${displays.get(id)}`));
@@ -143,20 +151,16 @@ export function createAsk(
       });
       // What the model read before this answer replaced its draft counts too (R9).
       const ids = [...new Set([...used, ...tools.ids])];
-      const chart = chartFor(tools, query);
-      const reply: AskReply = lines.length
-        ? { kind: 'answer', text: lines.join('\n'), metricIds: used, ...(chart && { chart }) }
-        : refused(NOT_FOUND);
+      const reply = lines.length ? answered(tools, query, lines.join('\n'), used) : refused(NOT_FOUND);
       return { reply, ids, interpretation: query, fallback };
     }
 
     async function line(tx: Tx, metric: MetricSummary, name: PeriodName, comparison: Query['comparison']) {
-      const zone = periodTimeZone(metric, person!.timeZone);
-      const current = resolvePeriod(name, zone, now);
+      const { current, mark } = await periodOf(tx, metric, name, { timeZone: person!.timeZone, now });
       const show = (v: number | null) => (v === null ? 'no data' : formatValue(v, metric.unit));
-      const head = `${label(metric)}, ${current.label}: `;
+      const head = `${label(metric)}, ${mark(current.label)}: `;
       if (!comparison) return head + show((await summarize(tx, metric.id, current))!.value);
-      const earlier = comparisonPeriod(current, name, comparison, zone);
+      const earlier = comparisonPeriod(current, name, comparison, metric.timeZone);
       const { a, b, deltaPct } = (await compare(tx, metric.id, current, earlier))!;
       const change = deltaPct === null ? '' : `; change: ${formatValue(deltaPct / 100, 'percent')}`;
       return `${head}${show(a)}; ${earlier.label}: ${show(b)}${change}`;
@@ -179,10 +183,8 @@ export function createAsk(
           if (!rendered.ok || !metricIds) break;
           // For the log, everything the model was shown counts: its reply may name any of it (R9).
           const ids = [...new Set([...query.metricIds, ...tools.ids])];
-          const chart = chartFor(tools, query);
           const text = rendered.text + figures(draft, tools, metricIds.length);
-          const reply: AskReply = { kind: 'answer', text, metricIds, ...(chart && { chart }) };
-          return { reply, ids, interpretation: query };
+          return { reply: answered(tools, query, text, metricIds), ids, interpretation: query };
         }
         if (step === MAX_STEPS) break;
         messages.push({ role: 'assistant', content: out.text, toolCalls: out.toolCalls });

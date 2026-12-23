@@ -6,7 +6,7 @@ import { renderReply } from '../../src/ask/guard.ts';
 import type { Llm } from '../../src/ask/llm.ts';
 import { createTools } from '../../src/ask/tools.ts';
 import { formatValue } from '../../src/metrics/format.ts';
-import { comparisonPeriod, periodTimeZone, type PeriodName, resolvePeriod } from '../../src/metrics/periods.ts';
+import { comparisonPeriod, type PeriodName, resolvePeriod } from '../../src/metrics/periods.ts';
 import { compare, findMetrics, getMetric, getSeries, stats } from '../../src/metrics/query.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
 import { insert, type Personas, seedPersonas } from '../helpers/seed.ts';
@@ -233,9 +233,8 @@ describe('bad arguments', () => {
 async function library(person: string, metricId: string, period: PeriodName) {
   return t.db.asPerson(person, async (tx) => {
     const metric = (await getMetric(tx, metricId))!;
-    const zone = periodTimeZone(metric, ZONE);
-    const current = resolvePeriod(period, zone, NOW);
-    const previous = comparisonPeriod(current, period, 'previous', zone);
+    const current = resolvePeriod(period, metric.timeZone, NOW);
+    const previous = comparisonPeriod(current, period, 'previous', metric.timeZone);
     return { metric, current, previous, result: (await compare(tx, metricId, current, previous))! };
   });
 }
@@ -243,7 +242,7 @@ async function library(person: string, metricId: string, period: PeriodName) {
 describe('numbers', () => {
   it.each([
     ['daily', 'last-week', 1007],
-    ['live', 'today', 7],
+    ['live', 'today', 1007],
   ] as const)('resolves the period of the %s metric in the right zone (R22)', async (which, period, expected) => {
     const tools = junior();
     await tools.execute('compare', { metricId: own[which], period, comparison: 'previous' });
@@ -349,11 +348,11 @@ describe('series and charts', () => {
       await tools.execute('make_chart', { kind, metricIds: [metricId], period });
       return tools.charts[0]!.title;
     };
-    expect(await title(own.live, 'line', 'today')).toMatch(/, today \(America\/Los_Angeles\)$/);
+    expect(await title(own.live, 'line', 'today')).toMatch(/, today \(Asia\/Kolkata\)$/);
     expect(await title(own.live, 'line', 'last-7d')).toMatch(/, last 7d \(Asia\/Kolkata\)$/); // day buckets
     expect(await title(own.daily, 'bar', 'last-week')).toMatch(/, last week \(Asia\/Kolkata\)$/);
     const long = await title(own.longName, 'bar', 'month-to-date');
-    expect(long).toMatch(/…, month to date \(America\/Los_Angeles\)$/);
+    expect(long).toMatch(/…, month to date \(UTC\)$/);
     expect(long.length).toBeLessThanOrEqual(90);
   });
 

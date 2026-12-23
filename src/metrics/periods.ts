@@ -1,5 +1,3 @@
-import type { Grain } from '../contracts/connector.ts';
-
 export type PeriodName =
   | 'last-24h' | 'today' | 'yesterday' | 'last-7d' | 'last-30d'
   | 'this-week' | 'last-week' | 'month-to-date' | 'last-month';
@@ -110,11 +108,6 @@ export function comparisonPeriod(
   }
   const start = instant(a, timeZone);
   return { from: new Date(start), to: new Date(Math.max(start, instant(b, timeZone))), label };
-}
-
-/** The zone to resolve a metric's periods in: its source's for day and week data, the person's otherwise (R22). */
-export function periodTimeZone(metric: { grain: Grain; timeZone: string }, personTimeZone: string): string {
-  return metric.grain === 'instant' ? personTimeZone : metric.timeZone;
 }
 
 // Names Node or a browser reports that Postgres refuses (R19).

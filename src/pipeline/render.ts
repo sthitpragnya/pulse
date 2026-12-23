@@ -5,7 +5,7 @@ import { metricLink } from '../contracts/paths.ts';
 import type { Tx } from '../lib/db.ts';
 import { formatValue, sparkline } from '../metrics/format.ts';
 import { comparisonPeriod, type PeriodName, resolvePeriod } from '../metrics/periods.ts';
-import { type MetricSummary, percentChange, summarizeMany } from '../metrics/query.ts';
+import { earlySql, type MetricSummary, percentChange, summarizeMany } from '../metrics/query.ts';
 
 export type Listed = MetricSummary & {
   level: 1 | 2 | 3;
@@ -47,12 +47,7 @@ export type Status = {
 export function statuses(tx: Tx, asked: { id: string; until: Date }[], now: Date): Promise<Status[]> {
   return tx.query<Status>(
     `SELECT m.id, s.last_success_at AS "lastSuccessAt", s.paused_reason AS "pausedReason",
-       ((m.grain <> 'instant' OR q.until < $3) AND q.until + make_interval(mins => m.settle_minutes) > $3)
-       OR (m.grain <> 'instant' AND EXISTS (
-         SELECT FROM datapoints d WHERE d.metric_id = m.id AND d.ts < q.until
-           AND d.ts >= ((q.until AT TIME ZONE m.time_zone)
-             - CASE m.grain WHEN 'week' THEN interval '7 days' ELSE interval '1 day' END) AT TIME ZONE m.time_zone
-           AND d.created_at < q.until + make_interval(mins => m.settle_minutes))) AS early,
+       ${earlySql('q.until', '$3')} AS early,
        ARRAY(
          SELECT CASE m.rollup WHEN 'sum' THEN r.sum WHEN 'avg' THEN r.avg WHEN 'max' THEN r.max ELSE r.last END
          FROM rollups_daily r

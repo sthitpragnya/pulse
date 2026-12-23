@@ -299,6 +299,21 @@ describe('figures under a draft that compares (R86)', () => {
     ]);
   });
 
+  it('is about every metric of its chart, also one the draft leaves out (R100)', async () => {
+    const w = await world(t);
+    const both = [w.p.signups, w.p.latency];
+    const model = w.ask({
+      interpret: query(...both),
+      answer: (call, n) => {
+        if (n === 0) return [{ name: 'make_chart', input: { kind: 'line', metricIds: both, period: 'last-week' } }];
+        const r = result(call);
+        return `Here is {{${r.metrics[0].nameRef}}} for the {{${r.period.ref}}}.`;
+      },
+    });
+    const reply = await model.say(w.p.junior, 'q');
+    expect(reply).toMatchObject({ chart: { kind: 'line' }, metricIds: both });
+  });
+
   it('is not added under one value of one metric', async () => {
     const w = await world(t);
     expect((await signups(w).say(w.p.junior, 'q')).text).toBe(`${w.name('signups')} in the last week was 40.`);

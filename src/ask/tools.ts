@@ -6,8 +6,8 @@ import type { ChartSpec } from '../contracts/ask.ts';
 import type { Tx } from '../lib/db.ts';
 import { log } from '../lib/log.ts';
 import { formatValue } from '../metrics/format.ts';
-import { comparisonPeriod, type PeriodName, periodTimeZone, resolvePeriod } from '../metrics/periods.ts';
-import { compare, findMetrics, getMetric, getSeries, type MetricSummary, stats } from '../metrics/query.ts';
+import { comparisonPeriod, type PeriodName, resolvePeriod } from '../metrics/periods.ts';
+import { compare, earlySql, findMetrics, getMetric, getSeries, markEarly, type MetricSummary, stats } from '../metrics/query.ts';
 import { edgeLabels, thin } from './chart.ts';
 import { PERIODS } from './exact.ts';
 import type { Ref } from './guard.ts';
@@ -56,10 +56,27 @@ function stamp(ts: Date, timeZone: string, day: boolean): string {
   }).format(ts);
 }
 
+type Reader = { timeZone: string; now: Date };
+
+/**
+ * A period of a metric, in the metric's zone. A named day says that zone when the reader's own is another (R22). `mark`
+ * adds that the figure is an early one, where it is (R88).
+ */
+export async function periodOf(tx: Tx, metric: MetricSummary, name: PeriodName, { timeZone, now }: Reader) {
+  const current = resolvePeriod(name, metric.timeZone, now);
+  if ((name === 'today' || name === 'yesterday') && metric.timeZone !== timeZone) current.label += ` (${metric.timeZone})`;
+  const [row] = await tx.query<{ early: boolean }>(
+    `SELECT ${earlySql('$2::timestamptz', '$3::timestamptz')} AS early FROM metrics m WHERE m.id = $1`,
+    [metric.id, current.to, now],
+  );
+  const early = !!row?.early;
+  return { current, early, mark: (text: string) => markEarly(text, early) };
+}
+
 export function createTools(
   run: <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>,
   // The person's zone, and how a metric is called when its name alone would not tell it from another.
-  ctx: { timeZone: string; now: Date; label?: (metric: MetricSummary) => string },
+  ctx: Reader & { label?: (metric: MetricSummary) => string },
 ) {
   const refs: Ref[] = [];
   const charts: ChartSpec[] = [];
@@ -101,22 +118,21 @@ export function createTools(
     return { id, name, nameRef };
   }
 
-  function resolve(metric: MetricSummary, name: PeriodName) {
-    const zone = periodTimeZone(metric, ctx.timeZone);
-    return { zone, current: resolvePeriod(name, zone, ctx.now) };
-  }
-
   /** The thinned points of a series, each with its time as a sortable reading. */
   async function series(tx: Tx, metric: MetricSummary, name: PeriodName, granularity?: 'hour' | 'day') {
-    const { zone, current } = resolve(metric, name);
+    const { current, early, mark } = await periodOf(tx, metric, name, ctx);
     const short = name === 'last-24h' || name === 'today' || name === 'yesterday';
     const by = granularity ?? (metric.grain === 'instant' && short ? 'hour' : 'day');
     const points = thin((await getSeries(tx, metric.id, current, by)) ?? []);
-    const at = (ts: Date) => stamp(ts, by === 'day' ? metric.timeZone : zone, by === 'day');
+    // Only the last day or week can be unfinished; an hour more, for a day of 25.
+    const last = current.to.getTime() - ((metric.grain === 'week' ? 7 : 1) * 24 + 1) * 3_600_000;
     return {
-      label: current.label,
-      zone: by === 'day' ? metric.timeZone : zone, // the one the times are read in
-      points: points.map((p) => ({ x: at(new Date(p.ts)), y: p.value })),
+      label: mark(current.label),
+      points: points.map((p) => ({
+        x: stamp(p.ts, metric.timeZone, by === 'day'),
+        y: p.value,
+        early: early && p.ts.getTime() >= last,
+      })),
     };
   }
 
@@ -139,7 +155,7 @@ export function createTools(
         points: line.points.map((p) => {
           const time = ref(p.x);
           const needs = [about.nameRef, period.ref, time.ref];
-          return { time, value: value(p.y, metric.unit, { period: input.period, needs, metric: label(metric), part: p.x }) };
+          return { time, value: value(p.y, metric.unit, { period: input.period, needs, metric: label(metric), part: markEarly(p.x, p.early) }) };
         }),
       };
     },
@@ -147,39 +163,39 @@ export function createTools(
     async compare(tx, input) {
       const metric = await getMetric(tx, input.metricId);
       if (!metric) return NOT_FOUND;
-      const { zone, current } = resolve(metric, input.period);
-      const earlier = comparisonPeriod(current, input.period, input.comparison, zone);
+      const { current, mark } = await periodOf(tx, metric, input.period, ctx);
+      const earlier = comparisonPeriod(current, input.period, input.comparison, metric.timeZone);
       const result = await compare(tx, metric.id, current, earlier);
       if (!result) return NOT_FOUND;
       const about = named(metric);
-      const period = periodRef(current.label, input.period);
+      const period = periodRef(mark(current.label), input.period);
       const comparedWith = ref(earlier.label, 'period');
       const of = (v: number | null, unit: string, part: string, when = period) =>
         value(v, unit, { period: input.period, needs: [about.nameRef, when.ref], metric: label(metric), part });
       return {
         metric: about,
         period,
-        value: of(result.a, metric.unit, current.label),
+        value: of(result.a, metric.unit, mark(current.label)),
         comparedWith,
         comparedValue: of(result.b, metric.unit, earlier.label, comparedWith),
-        change: of(result.deltaPct === null ? null : result.deltaPct / 100, 'percent', `change from ${earlier.label}`),
+        change: of(result.deltaPct === null ? null : result.deltaPct / 100, 'percent', mark(`change from ${earlier.label}`)),
       };
     },
 
     async stats(tx, input) {
       const metric = await getMetric(tx, input.metricId);
       if (!metric) return NOT_FOUND;
-      const { current } = resolve(metric, input.period);
+      const { current, mark } = await periodOf(tx, metric, input.period, ctx);
       const s = await stats(tx, metric.id, current);
       const about = named(metric);
-      const period = periodRef(current.label, input.period);
+      const period = periodRef(mark(current.label), input.period);
       if (!s) return { metric: about, period, noData: true };
       const of = (v: number, part: string, unit = metric.unit) =>
         value(v, unit, {
           period: input.period,
           needs: [about.nameRef, period.ref],
           metric: label(metric),
-          part: `${current.label} ${part}`,
+          part: mark(`${current.label} ${part}`),
         });
       return {
         metric: about,
@@ -209,17 +225,17 @@ export function createTools(
       if (kind === 'histogram' && metrics.length > 1) return { error: 'a histogram takes one metric' };
 
       const drawn: ChartSpec['series'] = [];
-      const zones = new Set<string>();
+      const zones = new Set(metrics.map((m) => m.timeZone));
+      let early = false;
+      let said = name.replaceAll('-', ' ');
       for (const metric of metrics) {
-        const { zone, current } = resolve(metric, name);
-        if (kind !== 'line') zones.add(zone);
+        const { current, early: unfinished } = await periodOf(tx, metric, name, ctx);
+        early ||= unfinished;
+        if (zones.size === 1) said = current.label;
         let points: { x: string; y: number }[] = [];
-        if (kind === 'line') {
-          const line = await series(tx, metric, name);
-          points = line.points;
-          zones.add(line.zone);
-        } else if (kind === 'bar') {
-          const earlier = comparisonPeriod(current, name, 'previous', zone);
+        if (kind === 'line') points = (await series(tx, metric, name)).points.map(({ x, y }) => ({ x, y }));
+        else if (kind === 'bar') {
+          const earlier = comparisonPeriod(current, name, 'previous', metric.timeZone);
           const result = await compare(tx, metric.id, current, earlier);
           points = [
             { x: earlier.label, y: result?.b },
@@ -236,7 +252,7 @@ export function createTools(
       }
       // The names are cut, never the period and zone after them.
       const zone = zones.size === 1 ? [...zones][0]! : 'several time zones';
-      const suffix = `, ${name.replaceAll('-', ' ')} (${zone})`;
+      const suffix = `, ${markEarly(name.replaceAll('-', ' '), early)} (${zone})`;
       const joined = metrics.map(label).join(', ');
       const room = MAX_TITLE - suffix.length;
       const title = (joined.length > room ? `${joined.slice(0, room - 1)}…` : joined) + suffix;
@@ -246,7 +262,7 @@ export function createTools(
       return {
         drawn: kind,
         metrics: metrics.map(named),
-        period: periodRef(name.replaceAll('-', ' '), name),
+        period: periodRef(markEarly(said, early), name),
         hasData: drawn.some((s) => s.points.length > 0),
       };
     },

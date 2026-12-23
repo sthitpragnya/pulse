@@ -136,6 +136,20 @@ export async function summarizeMany(
   return rows.map(({ found, value, count }) => (found ? { value, count } : null));
 }
 
+/**
+ * SQL: is the value of metric `m` up to `until` unfinished? Its last day or week before then is not settled, or was last
+ * read before it was (R88).
+ */
+export const earlySql = (until: string, now: string) => `(
+  ((m.grain <> 'instant' OR ${until} < ${now}) AND ${until} + make_interval(mins => m.settle_minutes) > ${now})
+  OR (m.grain <> 'instant' AND EXISTS (
+    SELECT FROM datapoints d WHERE d.metric_id = m.id AND d.ts < ${until}
+      AND d.ts >= ((${until} AT TIME ZONE m.time_zone)
+        - CASE m.grain WHEN 'week' THEN interval '7 days' ELSE interval '1 day' END) AT TIME ZONE m.time_zone
+      AND d.created_at < ${until} + make_interval(mins => m.settle_minutes))))`;
+
+export const markEarly = (text: string, early: boolean) => (early ? `${text}, early figure` : text);
+
 /** The change from b to a in percent; null without both, or from zero. */
 export const percentChange = (a: number | null, b: number | null) =>
   a === null || !b ? null : ((a - b) / Math.abs(b)) * 100;
