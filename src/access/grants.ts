@@ -83,8 +83,17 @@ export function grantRoutes(app: Hono, deps: AppDeps) {
         );
       const { gone, detail } = await describe(tx, made!);
       if (gone) throw new NotFound();
+      if (who.kind !== 'person') {
+        // Without a lock: a label attached or restricted at this moment only leaves the grant without effect (R96).
+        const [label] = await tx.query<{ name: string }>(
+          'SELECT l.name FROM metric_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.metric_id = $1 AND l.restricted ORDER BY l.name',
+          [made!.metric_id],
+        );
+        if (label) throw new ApiError('conflict', `This metric has the restricted label ${label.name}: grant it to named people only.`);
+      }
+      const [inGroup] = await tx.query('SELECT 1 FROM person_groups WHERE group_id = $1 AND person_id = $2', [made!.group_id, c.var.personId]);
       // From the stored row: an id in the request may be in capitals.
-      const self = made!.person_id === c.var.personId;
+      const self = made!.person_id === c.var.personId || !!inGroup;
       await audit(tx, c.var.personId, 'grant.add', made!.id, { ...detail, ...(self && { self_grant: true }) });
       return shape(made!);
     });
@@ -93,8 +102,22 @@ export function grantRoutes(app: Hono, deps: AppDeps) {
 
   app.delete('/api/admin/grants/:id', requirePerson, async (c) => {
     await asAdmin(deps, c, async (tx) => {
-      const [gone] = await tx.query<GrantRow>('DELETE FROM grants WHERE id = $1 RETURNING *', [target(c)]);
+      const id = target(c);
+      // The lock Pipeline's owner routes take, so that two owners removed at once cannot both go.
+      const [metric] = await tx.query<{ id: string }>(
+        `SELECT id FROM metrics WHERE id = (SELECT metric_id FROM grants WHERE id = $1 AND who_kind = 'person' AND level = 3)
+         FOR NO KEY UPDATE`,
+        [id],
+      );
+      const owners = async () =>
+        metric ? (await tx.query<{ id: string }>('SELECT o AS id FROM app.metric_owners($1) o', [metric.id])).map((o) => o.id) : [];
+      const before = await owners();
+      const [gone] = await tx.query<GrantRow>('DELETE FROM grants WHERE id = $1 RETURNING *', [id]);
       if (!gone) throw new NotFound();
+      // As in Pipeline (R81, R96): the grant of someone who owned nothing, such as an invited person, may always go.
+      if (before.includes(gone.person_id!) && !(await owners()).length) {
+        throw new ApiError('conflict', 'A metric needs at least one owner');
+      }
       await audit(tx, c.var.personId, 'grant.remove', gone.id, (await describe(tx, gone)).detail);
     });
     return reply(c, 'DELETE /api/admin/grants/:id', {});

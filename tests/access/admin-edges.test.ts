@@ -87,3 +87,71 @@ it('a direct grant is dated in the zone of the person who holds it', async () =>
   const { metrics } = await call(c.b, 'GET /api/admin/people/:id/access', { id: u.person });
   expect(metrics[0]!.reasons[0]!.via).toBe('granted by Priya, 12 Dec');
 });
+
+it('a new group or everyone grant on a metric with a restricted label is refused, naming the label (R96)', async () => {
+  const [metric, label] = [await c.metric('Margin'), await c.label('restricted:margin', true)];
+  await c.tag(metric, label);
+  const [group, u] = [await c.group('Margin'), await c.member()];
+  const before = [await c.state(), await c.audits()];
+  for (const who of [{ kind: 'group', groupId: group }, { kind: 'everyone' }]) {
+    expect(await answer(await c.b.post('/api/admin/grants', { who, what: { metricId: metric }, level: 1 }))).toEqual([
+      409,
+      { error: 'conflict', message: expect.stringContaining('restricted:margin') },
+    ]);
+  }
+  expect([await c.state(), await c.audits()]).toEqual(before);
+  expect((await c.b.post('/api/admin/grants', forPerson(u.person, metric))).status).toBe(200);
+});
+
+it('access an admin gives themselves through a group is a self-grant (R96)', async () => {
+  const mark = async (run: () => Promise<unknown>) => (await c.audited(run)).entry.detail.self_grant;
+  const u = await c.member();
+  const metric = await c.metric('Through');
+  const grant = (who: object, level: number) => () =>
+    call(c.b, 'POST /api/admin/grants', { body: { who, what: { metricId: metric }, level } });
+  const members = (id: string, ...memberIds: string[]) => () => call(c.b, 'PATCH /api/admin/groups/:id', { id, body: { memberIds } });
+  const group = await c.group('Through');
+  const toGroup = { kind: 'group', groupId: group };
+
+  expect(await mark(members(group, c.person))).toBeUndefined(); // the group has no grants yet
+  expect(await mark(grant(toGroup, 1))).toBe(true);
+  expect(await mark(members(group, c.person, u.person))).toBeUndefined(); // already in
+  expect(await mark(members(group, u.person))).toBeUndefined(); // leaves
+  expect(await mark(grant(toGroup, 2))).toBeUndefined();
+  expect(await mark(members(group, u.person, c.person))).toBe(true);
+  expect(await mark(grant({ kind: 'everyone' }, 1))).toBeUndefined();
+});
+
+it('the last owner’s grant on a metric stays, unless the person is removed (R96)', async () => {
+  const [a, b, invited] = [await c.member(), await c.member(), await c.member()];
+  await w.inOrg(c.org, "UPDATE persons SET status = 'invited' WHERE id = $1", [invited.person]);
+  const metric = await c.metric('Owned');
+  const own = (values: object) => c.grant({ metric_id: metric, level: 3, ...values });
+  const revoke = async (id: string) => (await answer(await c.b.delete(`/api/admin/grants/${id}`)))[0];
+  const toPerson = (person_id: string, level = 3) => own({ who_kind: 'person', person_id, level });
+
+  const [ofA, seesOnly, notYet] = [await toPerson(a.person), await toPerson(a.person, 1), await toPerson(invited.person)];
+  const before = [await c.state(), await c.audits()];
+  expect(await answer(await c.b.delete(`/api/admin/grants/${ofA}`))).toEqual([
+    409,
+    { error: 'conflict', message: 'A metric needs at least one owner' },
+  ]);
+  expect([await c.state(), await c.audits()]).toEqual(before);
+  expect(await revoke(seesOnly)).toBe(200);
+  expect(await revoke(notYet)).toBe(200); // someone who has not accepted owns nothing
+
+  // Of two owners' grants removed at once, one stays.
+  const ofB = await toPerson(b.person);
+  expect((await Promise.all([revoke(ofA), revoke(ofB)])).sort()).toEqual([200, 409]);
+  const [left] = await w.inOrg<{ id: string; person_id: string }>(c.org, 'SELECT id, person_id FROM grants WHERE metric_id = $1', [metric]);
+
+  // An owner through a group counts.
+  const group = await c.group('Owners', b.person);
+  const ofGroup = await own({ who_kind: 'group', group_id: group });
+  expect(await revoke(left!.id)).toBe(200);
+  const last = await toPerson(a.person);
+  expect(await revoke(ofGroup)).toBe(200);
+  expect(await revoke(last)).toBe(409);
+  await call(c.b, 'DELETE /api/admin/people/:id', { id: a.person });
+  expect(await w.inOrg(c.org, 'SELECT id FROM grants WHERE metric_id = $1', [metric])).toEqual([]);
+});

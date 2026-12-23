@@ -86,11 +86,13 @@ export function peopleRoutes(app: Hono, deps: AppDeps) {
         'INSERT INTO person_groups (org_id, group_id, person_id) SELECT app.current_org(), $1, unnest($2::uuid[])',
         [id, added],
       );
+      const [granted] = await tx.query('SELECT 1 FROM grants WHERE group_id = $1 LIMIT 1', [id]);
       await audit(tx, c.var.personId, 'group.update', id, {
         name,
         ...(name !== before.name && { oldName: before.name }),
         added: names(added),
         removed: names(removed),
+        ...(!!granted && added.includes(c.var.personId) && { self_grant: true }),
       });
       return (await tx.query<Group>(byId, [id]))[0];
     });
