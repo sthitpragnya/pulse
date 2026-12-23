@@ -57,7 +57,7 @@ it('ids in capitals still mark a self-grant and name a member once', async () =>
   const memberIds = [u.person, u.person.toUpperCase()];
   const changed = await c.audited(() => call(c.b, 'PATCH /api/admin/groups/:id', { id, body: { memberIds } }));
   expect(changed.result.group.memberIds).toEqual([u.person]);
-  expect(changed.entry.detail).toEqual({ name: 'Caps', added: [u.email], removed: [] });
+  expect(changed.entry.detail).toEqual({ name: 'Caps', added: [{ id: u.person, name: u.email }], removed: [] });
 });
 
 it('a grant on an archived metric is not found, and a change that changes nothing is not recorded', async () => {
@@ -154,4 +154,73 @@ it('the last owner’s grant on a metric stays, unless the person is removed (R9
   expect(await revoke(last)).toBe(409);
   await call(c.b, 'DELETE /api/admin/people/:id', { id: a.person });
   expect(await w.inOrg(c.org, 'SELECT id FROM grants WHERE metric_id = $1', [metric])).toEqual([]);
+});
+
+/** Holds a row lock while `run` runs, and lets go after it, or after `ms`. */
+async function whileLocked<T>(table: 'orgs' | 'metrics', id: string, run: () => Promise<T>, ms?: number) {
+  const locked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const holder = w.t.db.asOrg(c.org, async (tx) => {
+    await tx.query(`SELECT FROM ${table} WHERE id = $1 FOR NO KEY UPDATE`, [id]);
+    locked.resolve();
+    await release.promise;
+  });
+  await locked.promise;
+  if (ms) setTimeout(release.resolve, ms);
+  try {
+    return await run();
+  } finally {
+    release.resolve();
+    await holder;
+  }
+}
+
+it('a change that cannot get its lock within 3 seconds answers conflict and does nothing (R97)', async () => {
+  const [u, metric] = [await c.member(), await c.metric('Locked')];
+  const own = await c.grant({ who_kind: 'person', person_id: u.person, metric_id: metric, level: 3 });
+  const before = [await c.state(), await c.audits()];
+  for (const [table, id, run] of [
+    ['orgs', c.org, () => c.b.post('/api/admin/groups', { name: 'Late' })],
+    ['metrics', metric, () => c.b.delete(`/api/admin/grants/${own}`)], // taken by Pipeline's and Connectors' routes
+  ] as const) {
+    const started = performance.now();
+    // Released after 8 seconds, so that a route without a limit fails here instead of hanging.
+    expect(await answer(await whileLocked(table, id, run, 8000))).toEqual([
+      409,
+      { error: 'conflict', message: expect.stringContaining('try again') },
+    ]);
+    expect(performance.now() - started).toBeGreaterThan(2500);
+    expect(performance.now() - started).toBeLessThan(6000);
+  }
+  expect([await c.state(), await c.audits()]).toEqual(before);
+});
+
+it('an audit entry has the time of the change, not of the request (R97)', async () => {
+  const [{ at: asked }] = (await w.sql('SELECT clock_timestamp() AS at')) as [{ at: Date }];
+  const { entry } = await c.audited(() => whileLocked('orgs', c.org, () => c.b.post('/api/admin/groups', { name: 'Waited' }), 1000));
+  const [{ at }] = (await w.inOrg(c.org, 'SELECT at FROM audit_log WHERE id = $1', [entry.id])) as [{ at: Date }];
+  expect(at.getTime() - asked.getTime()).toBeGreaterThan(900);
+});
+
+it('deleting a group or a label records the grants that go with it (R97)', async () => {
+  const [group, label, metric] = [await c.group('Leaving'), await c.label('leaving'), await c.metric('Left')];
+  await c.grant({ who_kind: 'group', group_id: group, metric_id: metric, level: 2 });
+  await c.grant({ who_kind: 'person', person_id: c.person, label_id: label, level: 1 });
+  const ofGroup = await c.audited(() => call(c.b, 'DELETE /api/admin/groups/:id', { id: group }));
+  expect(ofGroup.entry.detail).toEqual({
+    name: 'Leaving',
+    grants: [{ name: 'Left', whoName: 'Leaving', who: { kind: 'group', groupId: group }, what: { metricId: metric }, level: 2 }],
+  });
+  const ofLabel = await c.audited(() => call(c.b, 'DELETE /api/admin/labels/:id', { id: label }));
+  expect(ofLabel.entry.detail).toEqual({
+    name: 'leaving',
+    grants: [{ name: 'leaving', whoName: 'Priya', who: { kind: 'person', personId: c.person }, what: { labelId: label }, level: 1 }],
+  });
+});
+
+it('a name with half a surrogate pair is invalid', async () => {
+  const name = 'a\ud800';
+  expect(await answer(await c.b.post('/api/admin/groups', { name }))).toEqual([400, { error: 'invalid' }]);
+  expect(await answer(await c.b.post('/api/admin/labels', { name, restricted: false }))).toEqual([400, { error: 'invalid' }]);
+  expect((await c.b.post('/api/admin/groups', { name: 'ok 😀' })).status).toBe(200);
 });

@@ -32,17 +32,23 @@ const shape = (g: GrantRow) => ({
   createdAt: g.created_at,
 });
 
-/** What the audit log keeps of a grant, and whether its person was removed or its metric archived. */
-async function describe(tx: Tx, g: GrantRow) {
-  const [row] = await tx.query<{ name: string; whoName: string; gone: boolean }>(
-    `SELECT coalesce((SELECT name FROM metrics WHERE id = $1), (SELECT name FROM labels WHERE id = $2)) AS name,
-       coalesce((SELECT coalesce(name, email) FROM persons WHERE id = $3), (SELECT name FROM groups WHERE id = $4), 'everyone') AS "whoName",
-       EXISTS (SELECT FROM persons WHERE id = $3 AND status = 'removed')
-         OR EXISTS (SELECT FROM metrics WHERE id = $1 AND archived_at IS NOT NULL) AS gone`,
-    [g.metric_id, g.label_id, g.person_id, g.group_id],
+/** What the audit log keeps of the grants, and whether their person was removed or their metric archived. */
+export async function describe(tx: Tx, by: 'id' | 'group_id' | 'label_id', id: string) {
+  const rows = await tx.query<GrantRow & { name: string; whoName: string; gone: boolean }>(
+    `SELECT g.*, coalesce(m.name, l.name) AS name, coalesce(p.name, p.email, gr.name, 'everyone') AS "whoName",
+       coalesce(p.status = 'removed', false) OR m.archived_at IS NOT NULL AS gone
+     FROM grants g
+     LEFT JOIN metrics m ON m.id = g.metric_id
+     LEFT JOIN labels l ON l.id = g.label_id
+     LEFT JOIN persons p ON p.id = g.person_id
+     LEFT JOIN groups gr ON gr.id = g.group_id
+     WHERE g.${by} = $1 ORDER BY g.created_at, g.id`,
+    [id],
   );
-  const { who, what, level } = shape(g);
-  return { gone: row!.gone, detail: { name: row!.name, whoName: row!.whoName, who, what, level } };
+  return rows.map((g) => {
+    const { who, what, level } = shape(g);
+    return { gone: g.gone, detail: { name: g.name, whoName: g.whoName, who, what, level } };
+  });
 }
 
 const labelTaken = new ApiError('conflict', 'A label with that name already exists.');
@@ -81,7 +87,7 @@ export function grantRoutes(app: Hono, deps: AppDeps) {
             23514: new ApiError('conflict', 'A restricted label accepts grants to named people only.'),
           }),
         );
-      const { gone, detail } = await describe(tx, made!);
+      const { gone, detail } = (await describe(tx, 'id', made!.id))[0]!;
       if (gone) throw new NotFound();
       if (who.kind !== 'person') {
         // Without a lock: a label attached or restricted at this moment only leaves the grant without effect (R96).
@@ -112,13 +118,14 @@ export function grantRoutes(app: Hono, deps: AppDeps) {
       const owners = async () =>
         metric ? (await tx.query<{ id: string }>('SELECT o AS id FROM app.metric_owners($1) o', [metric.id])).map((o) => o.id) : [];
       const before = await owners();
+      const [described] = await describe(tx, 'id', id);
       const [gone] = await tx.query<GrantRow>('DELETE FROM grants WHERE id = $1 RETURNING *', [id]);
       if (!gone) throw new NotFound();
       // As in Pipeline (R81, R96): the grant of someone who owned nothing, such as an invited person, may always go.
       if (before.includes(gone.person_id!) && !(await owners()).length) {
         throw new ApiError('conflict', 'A metric needs at least one owner');
       }
-      await audit(tx, c.var.personId, 'grant.remove', gone.id, (await describe(tx, gone)).detail);
+      await audit(tx, c.var.personId, 'grant.remove', gone.id, described!.detail);
     });
     return reply(c, 'DELETE /api/admin/grants/:id', {});
   });
@@ -169,11 +176,13 @@ export function grantRoutes(app: Hono, deps: AppDeps) {
 
   app.delete('/api/admin/labels/:id', requirePerson, async (c) => {
     await asAdmin(deps, c, async (tx) => {
+      const id = target(c);
+      const grants = await describe(tx, 'label_id', id); // they go with it
       const [gone] = await tx
-        .query<Label>('DELETE FROM labels WHERE id = $1 RETURNING id, name', [target(c)])
+        .query<Label>('DELETE FROM labels WHERE id = $1 RETURNING id, name', [id])
         .catch(refuse({ 23503: new ApiError('conflict', 'A metric still carries this label. Detach it first.') }));
       if (!gone) throw new NotFound();
-      await audit(tx, c.var.personId, 'label.delete', gone.id, { name: gone.name });
+      await audit(tx, c.var.personId, 'label.delete', gone.id, { name: gone.name, grants: grants.map((g) => g.detail) });
     });
     return reply(c, 'DELETE /api/admin/labels/:id', {});
   });

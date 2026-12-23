@@ -171,7 +171,7 @@ CREATE TABLE audit_log (
   action text NOT NULL,
   target text NOT NULL,
   detail jsonb NOT NULL DEFAULT '{}',
-  at timestamptz NOT NULL DEFAULT now(),
+  at timestamptz NOT NULL DEFAULT clock_timestamp(), -- not now(): the change may have waited for a lock
   created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (org_id, actor_person_id) REFERENCES persons (org_id, id)
 );

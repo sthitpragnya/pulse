@@ -5,6 +5,7 @@ import type { AppDeps } from '../contracts/deps.ts';
 import { hhmm } from '../lib/db.ts';
 import { canonicalTimeZone } from '../metrics/periods.ts';
 import { asAdmin, refuse, signedIn, target } from './admin.ts';
+import { describe } from './grants.ts';
 
 type Group = { id: string; name: string; memberIds: string[] };
 
@@ -78,7 +79,6 @@ export function peopleRoutes(app: Hono, deps: AppDeps) {
         [[...added, ...removed]],
       );
       if (people.length < added.length + removed.length) throw new NotFound();
-      const names = (ids: string[]) => people.filter((p) => ids.includes(p.id)).map((p) => p.name);
 
       await tx.query('UPDATE groups SET name = $2 WHERE id = $1', [id, name]).catch(nameTaken);
       await tx.query('DELETE FROM person_groups WHERE group_id = $1 AND person_id = ANY($2::uuid[])', [id, removed]);
@@ -90,8 +90,8 @@ export function peopleRoutes(app: Hono, deps: AppDeps) {
       await audit(tx, c.var.personId, 'group.update', id, {
         name,
         ...(name !== before.name && { oldName: before.name }),
-        added: names(added),
-        removed: names(removed),
+        added: people.filter((p) => added.includes(p.id)),
+        removed: people.filter((p) => removed.includes(p.id)),
         ...(!!granted && added.includes(c.var.personId) && { self_grant: true }),
       });
       return (await tx.query<Group>(byId, [id]))[0];
@@ -101,9 +101,11 @@ export function peopleRoutes(app: Hono, deps: AppDeps) {
 
   app.delete('/api/admin/groups/:id', requirePerson, async (c) => {
     await asAdmin(deps, c, async (tx) => {
-      const [gone] = await tx.query<{ id: string; name: string }>('DELETE FROM groups WHERE id = $1 RETURNING id, name', [target(c)]);
+      const id = target(c);
+      const grants = await describe(tx, 'group_id', id); // they go with it
+      const [gone] = await tx.query<{ id: string; name: string }>('DELETE FROM groups WHERE id = $1 RETURNING id, name', [id]);
       if (!gone) throw new NotFound();
-      await audit(tx, c.var.personId, 'group.delete', gone.id, { name: gone.name });
+      await audit(tx, c.var.personId, 'group.delete', gone.id, { name: gone.name, grants: grants.map((g) => g.detail) });
     });
     return reply(c, 'DELETE /api/admin/groups/:id', {});
   });
