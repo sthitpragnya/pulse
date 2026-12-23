@@ -87,6 +87,13 @@ describe('sendDm', () => {
     expect(f.slack.sent()).toEqual([]);
   });
 
+  it('sends a digest line with a link that can be pressed', async () => {
+    const { person, messenger } = await setup();
+    const url = `${f.BASE}/metrics/m-1`;
+    await messenger.sendDm(person.id, { text: 'Your daily digest', lines: [`Signups: 4 ${url}`], buttons: [] });
+    expect(JSON.stringify(posts()[0]!.args.blocks)).toContain(`<${url}|Open>`);
+  });
+
   it('stops at once for a removed person, also after sending before', async () => {
     const { o, person, messenger } = await setup();
     await messenger.sendDm(person.id, msg);
@@ -232,6 +239,16 @@ describe('toBlocks', () => {
   it('keeps Slack from linking URLs and channel names in text', () => {
     const blocks = toBlocks({ text: 'see https://evil.test', lines: ['#general'], buttons: [] }) as any[];
     expect(blocks.map((b) => b.text.verbatim)).toEqual(blocks.map(() => true));
+  });
+
+  it('writes our own address at the end of a line as a link, after the escaped name, and no other', () => {
+    const url = `${f.BASE}/metrics/m-1`;
+    const lines = [`${hostile}: 4 ${url}`, `see https://evil.test/x`, `${url} is not last`, `x ${f.BASE}.evil.test/a`];
+    const blocks = toBlocks({ text: 'Digest', lines, buttons: [] }, f.BASE);
+    const markup = mrkdwn(blocks);
+    expect(markup).toContain(`a&amp;b: 4 <${url}|Open>`);
+    expect(markup.match(/<[^>]*>/g)).toEqual([`<${url}|Open>`]);
+    expect((blocks as any[]).every((b) => b.text.verbatim)).toBe(true);
   });
 
   it('turns buttons into Slack buttons', () => {

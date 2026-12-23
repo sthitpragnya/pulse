@@ -844,6 +844,26 @@ describe('a rate limit', () => {
     expect(w.ask).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['the answer', (id: string): AskReply => answer({ metricIds: [id], chart })],
+    ['a choice', (id: string): AskReply => ({ kind: 'clarify', text: 'Which 4321?', options: [{ metricId: id, label: 'Hidden' }] })],
+  ])('does not post %s when access was taken away during the wait (R100)', async (_name, reply) => {
+    quiet();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    let id = '';
+    const w = await world(async () => reply(id));
+    id = (await metric(w, w.person.id)).id;
+    limitOnce('chat.update');
+    await w.deliver(w.envelope(w.dmEvent()));
+    await eventually(() => expect(f.slack.of('chat.update')).toHaveLength(1));
+    await ungrant(w, id);
+    f.slack.calls.length = 0;
+    await eventually(() => expect(times(UNAVAILABLE)).toBe(1));
+    await settle();
+    expect(said()).not.toMatch(/4321|Hidden/);
+    expect(f.slack.of('files.uploadV2')).toEqual([]);
+  });
+
   it('adds a random part to the wait, so that a burst does not come back at once', async () => {
     quiet();
     vi.spyOn(Math, 'random').mockReturnValue(0.2);

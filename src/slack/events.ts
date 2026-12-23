@@ -77,15 +77,21 @@ function outlet(workspace: Workspace, userId: string, where: Where) {
         placeholder = (await attempt(client.chat.postMessage({ channel: where.dm, ...thread, text: LOOKING }))).ts;
       } else if ('url' in where && where.command) await respond(where.url, { text: LOOKING });
     },
-    /** A paid answer is not thrown away over a rate limit: one more try after the wait Slack asks for. */
-    async say(message: Message) {
+    /**
+     * A paid answer is not thrown away over a rate limit: one more try after the wait Slack asks for, if the person may
+     * still have it then (R100). False when not.
+     */
+    async say(message: Message, allowed = async () => true): Promise<boolean> {
       try {
         await post(message);
+        return true;
       } catch (error) {
         const { retryAfter } = error as { retryAfter?: number };
         if (retryAfter === undefined) throw error;
         await sleep((Math.min(retryAfter, 60) + Math.random() * SPREAD) * 1000);
-        await post(message);
+        const still = await allowed();
+        await post(still ? message : { text: UNAVAILABLE });
+        return still;
       }
     },
   };
@@ -160,6 +166,14 @@ function message(reply: AskReply, { question, surface }: Parameters<Ask>[0], not
   };
 }
 
+/** Does the person see all of these metrics now? */
+async function sees(deps: AppDeps, personId: string, ids: string[]): Promise<boolean> {
+  const seen = await deps.db.asPerson(personId, (tx) =>
+    tx.query('SELECT FROM metrics WHERE id = ANY($1::uuid[]) AND archived_at IS NULL', [ids]),
+  );
+  return seen.length === new Set(ids).size;
+}
+
 async function answer(
   deps: AppDeps,
   userId: string,
@@ -168,7 +182,7 @@ async function answer(
   input: Parameters<Ask>[0],
   release = async () => {},
 ): Promise<void> {
-  if (!input.question) return out.say({ text: HINT });
+  if (!input.question) return void (await out.say({ text: HINT }));
   await out.wait();
   let reply: AskReply;
   try {
@@ -176,18 +190,20 @@ async function answer(
   } catch (error) {
     log.error('ask failed', safe(error));
     await release();
-    return out.say({ text: SORRY });
+    return void (await out.say({ text: SORRY }));
   }
   const chart = reply.kind === 'answer' ? reply.chart : undefined;
+  const about = reply.kind === 'answer' ? reply.metricIds : reply.kind === 'clarify' ? reply.options.map((o) => o.metricId) : [];
+  const allowed = () => sees(deps, input.personId, about);
   if ('dm' in where) {
-    await out.say(message(reply, input, []));
-    if (chart) await sendChart(deps, out, async () => where.dm, chart, out.thread);
+    const said = await out.say(message(reply, input, []), allowed);
+    if (chart && said) await sendChart(deps, out, async () => where.dm, chart, out.thread);
     return;
   }
   // An ephemeral message cannot carry a private file, so the chart goes to the asker's DM first.
   const dm = async () => (await attempt(out.client.conversations.open({ users: userId }))).channel!.id!;
   const sent = chart ? await sendChart(deps, out, dm, chart) : false;
-  await out.say(message(reply, input, sent ? [CHART_SENT] : []));
+  await out.say(message(reply, input, sent ? [CHART_SENT] : []), allowed);
 }
 
 /** Slack escapes these three in what people type. */
@@ -269,11 +285,7 @@ async function click(deps: AppDeps, payload: Record<string, any>): Promise<void>
   const where: Where = inDm ? { dm: channel, thread } : privately;
   work(deps, workspace, userId, where, async (personId, out) => {
     const metricId = String(action.value);
-    const visible =
-      pathId.safeParse(metricId).success &&
-      (await deps.db.asPerson(personId, (tx) =>
-        tx.query('SELECT id FROM metrics WHERE id = $1 AND archived_at IS NULL', [metricId]),
-      )).length > 0;
+    const visible = pathId.safeParse(metricId).success && (await sees(deps, personId, [metricId]));
     if (!visible) {
       await release();
       // One note for a double click, though a press after access is granted still works.
@@ -288,7 +300,7 @@ async function click(deps: AppDeps, payload: Record<string, any>): Promise<void>
           [workspace.orgId, personId, metricId],
         ),
       );
-      return out.say({ text: FOLLOWING });
+      return void (await out.say({ text: FOLLOWING }));
     }
     const blockId = String(action.block_id ?? '');
     const [, slash, length, kept] = /^(\/?)(\d+):([\s\S]*)$/.exec(blockId) ?? [];

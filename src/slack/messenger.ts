@@ -58,7 +58,7 @@ export function createMessenger(deps: AppDeps): Messenger {
               channel,
               ...thread,
               text: escape(msg.text),
-              blocks: toBlocks(msg) as never,
+              blocks: toBlocks(msg, deps.env.baseUrl) as never,
               unfurl_links: false,
             }),
           );

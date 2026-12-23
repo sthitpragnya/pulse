@@ -9,7 +9,13 @@ const cut = (text: string, max: number) => (text.length <= max ? text : `${head(
 // Never leaves half an entity behind.
 const fit = (line: string) => (line.length <= 3000 ? line : `${head(line, 2999).replace(/&[a-z]*$/, '')}…`);
 
-export function toBlocks(msg: OutboundMessage): object[] {
+/** Slack makes no link of a bare address here (verbatim), so our own at the end of a line is written as one. */
+const linked = (line: string, baseUrl: string) => {
+  const at = line.lastIndexOf(` ${baseUrl}/`) + 1;
+  return at && !/[\s|]/.test(line.slice(at)) ? `${line.slice(0, at)}<${line.slice(at)}|Open>` : line;
+};
+
+export function toBlocks(msg: OutboundMessage, baseUrl?: string): object[] {
   const actions: object[] = [];
   const buttons = msg.buttons.map((b, i) => ({
     type: 'button',
@@ -22,7 +28,7 @@ export function toBlocks(msg: OutboundMessage): object[] {
   }
 
   const texts: string[] = [];
-  for (const line of [msg.text, ...msg.lines].filter(Boolean).map((l) => fit(escape(l)))) {
+  for (const line of [msg.text, ...msg.lines].filter(Boolean).map((l) => fit(baseUrl ? linked(escape(l), baseUrl) : escape(l)))) {
     const last = texts.at(-1);
     if (last !== undefined && texts.length > 1 && last.length + 1 + line.length <= 3000) texts[texts.length - 1] += `\n${line}`;
     else texts.push(line);
