@@ -220,7 +220,7 @@ export async function seedPersonas(db: Db) {
     });
     await insert(tx, 'slack_identities', { org_id: org, team_id: ids.team, slack_user_id: `U${tag}`, person_id: ids.junior });
     await insert(tx, 'slack_events', { org_id: org, event_id: `Ev${tag}` });
-    await insert(tx, 'audit_log', { org_id: org, actor_person_id: priya, action: 'seed', target: 'org', detail: {} });
+    await insert(tx, 'audit_log', { org_id: org, actor_person_id: priya, action: 'settings.update', target: 'org', detail: {} });
   });
 
   // The second organization reuses names and slugs: uniqueness is per organization.
