@@ -21,9 +21,9 @@ const DAY = 86_400_000;
 const daysAgo = (n: number) => new Date(Math.floor(NOW.getTime() / DAY) * DAY - n * DAY);
 
 /** Calls the app as this person. A 200 must match the route's contract. */
-function client(orgId: string, personId: string | null) {
+function client(orgId: string, personId: string | null, db = t.db) {
   const as = personId ? { accountId: randomUUID(), personId, orgId } : null;
-  const { app } = testApp({ db: t.db, as });
+  const { app } = testApp({ db, as });
   return async (route: keyof typeof api, params: Record<string, string> = {}, body?: unknown, query = '') => {
     const [method, path] = route.split(' ') as [string, string];
     const url = path.replace(/:(\w+)/g, (_, key: string) => params[key]!) + query;
@@ -162,7 +162,7 @@ describe('reading', () => {
     const s = await setup();
     await s.w.store(s.m.id, point(daysAgo(20), 5), point(daysAgo(1), 1300));
     const week = await s.view('GET /api/metrics/:id/series', s.id);
-    expect(week.body.points).toEqual([{ ts: daysAgo(1).toISOString(), value: 1300 }]);
+    expect(week.body.points).toEqual([{ ts: daysAgo(1).toISOString(), value: 1300, early: false }]);
     const month = await s.view('GET /api/metrics/:id/series', s.id, undefined, '?period=last-30d');
     expect(month.body.points.map((p: any) => p.value)).toEqual([5, 1300]);
     expect((await s.view('GET /api/metrics/:id/series', s.id, undefined, '?period=forever')).status).toBe(400);
@@ -201,8 +201,8 @@ describe('reading', () => {
     await s.w.run('UPDATE rules SET threshold = 1000 WHERE id = $1', [limit]);
     await s.w.run(`UPDATE rules SET stale_minutes = 5 WHERE kind = 'stale' AND metric_id = $1`, [s.m.id]);
     const said = [
-      { kind: 'stale', op: null, threshold: null, staleMinutes: 60, value: null },
-      { kind: 'threshold', op: '>', threshold: 500, staleMinutes: null, value: 600 },
+      { kind: 'stale', op: null, threshold: null, staleMinutes: 60, value: null, unit: 'count' },
+      { kind: 'threshold', unit: 'count', op: '>', threshold: 500, staleMinutes: null, value: 600 },
     ];
     const byKind = (list: any[]) => list.sort((a, b) => a.kind.localeCompare(b.kind));
     const shown = async () => [
@@ -503,6 +503,49 @@ describe('days are the metric\'s own, and honest (R88)', () => {
     expect((await s.owner('GET /api/metrics/:id', s.id)).body.metric.periodLabel).toBe(label);
     const chart = (await s.owner('GET /api/metrics/:id/series', s.id)).body;
     expect(chart.period.label).toBe('last 7d, early figure');
+  });
+
+  it('says of every point whether it is still early (R104)', async () => {
+    const s = await setup({ settle: 48 * 60 });
+    await s.w.store(s.m.id, ...[4, 3, 2, 1].map((n) => point(daysAgo(n), 180)));
+    const early = async (id: string, query = '') =>
+      (await s.owner('GET /api/metrics/:id/series', { id }, undefined, query)).body.points.map((p: any) => p.early);
+    expect(await early(s.m.id)).toEqual([false, false, true, true]);
+    // An old day read before it had settled, and in raw points as in days.
+    await s.w.run('UPDATE datapoints SET created_at = ts WHERE metric_id = $1 AND ts = $2', [s.m.id, daysAgo(4)]);
+    for (const by of ['day', 'raw']) expect(await early(s.m.id, `?granularity=${by}`)).toEqual([true, false, true, true]);
+    // A week is over seven days after it began.
+    const week = await s.w.metric({ grain: 'week' });
+    await s.w.store(week.id, point(daysAgo(6), 5));
+    expect(await early(week.id)).toEqual([true]);
+    const live = await s.w.metric({ grain: 'instant' });
+    await s.w.store(live.id, point(daysAgo(1), 5));
+    expect(await early(live.id, '?granularity=hour')).toEqual([false]);
+  });
+
+  it.each([
+    ['GET /api/metrics/:id/series', 'metric_sources s ON', 1],
+    ['GET /api/metrics/:id/series', 'AND id = $1', 2],
+    ['GET /api/metrics/:id', 'metric_sources s ON', 1],
+  ] as const)('%s: access that ends midway, before "%s" number %i, is a 404 (R104)', async (route, before, nth) => {
+    const s = await setup();
+    await s.w.store(s.m.id, point(daysAgo(1), 180));
+    let seen = 0;
+    const db: typeof t.db = {
+      ...t.db,
+      asPerson: (id, fn) =>
+        t.db.asPerson(id, (tx) =>
+          fn({
+            query: async (sql, params) => {
+              if (sql.includes(before) && ++seen === nth) await s.w.run('DELETE FROM grants WHERE person_id = $1', [s.viewer]);
+              return tx.query(sql, params);
+            },
+          }),
+        ),
+    };
+    const got = await client(s.w.org, s.viewer, db)(route, s.id);
+    expect(seen).toBeGreaterThanOrEqual(nth);
+    expect(got).toEqual({ status: 404, body: { error: 'not_found' } });
   });
 
   it('marks a day last read before it settled, and no other', async () => {

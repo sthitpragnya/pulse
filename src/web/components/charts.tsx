@@ -19,6 +19,8 @@ type Lines = {
   /** Where each reading stands, from 0 to 1, in order. */
   xs: number[];
   series: (number | undefined)[][];
+  /** Early figures, by index (R88): drawn hollow. */
+  early?: boolean[];
   /** Alert lines. */
   marks?: { at: number; text: string }[];
   ends: [string, string];
@@ -27,7 +29,7 @@ type Lines = {
 };
 const TOP = 12;
 const BOTTOM = 270;
-export function LineChart({ label, xs, series, marks = [], ends, picked, onPick }: Lines) {
+export function LineChart({ label, xs, series, early = [], marks = [], ends, picked, onPick }: Lines) {
   const [box, width] = useWidth();
   const [left, right] = width < 600 ? [8, width - 8] : [40, width - 10];
   const [low, high] = axis([...series.flat().filter((v) => v !== undefined), ...marks.map((m) => m.at)]);
@@ -38,16 +40,18 @@ export function LineChart({ label, xs, series, marks = [], ends, picked, onPick 
     const far = xs.map((at) => Math.abs(px(at) - x));
     onPick(far.indexOf(Math.min(...far)));
   };
+  // From the top down a label makes room for the one above it, then back up from the axis.
+  const lines = marks.map((m) => ({ ...m, y: py(m.at) })).sort((a, b) => a.y - b.y);
+  const labels = lines.map(({ y }) => (y > BOTTOM - 24 ? y - 8 : y + 20));
+  for (let i = 1; i < labels.length; i++) labels[i] = Math.max(labels[i]!, labels[i - 1]! + 18);
+  for (let i = labels.length - 1, floor = BOTTOM - 8; i >= 0; floor = labels[i]! - 18, i--) labels[i] = Math.min(labels[i]!, floor);
   return (
     <div ref={box} className="lines">
-      <svg role="img" aria-label={label} onPointerDown={pick} onPointerMove={pick} onPointerLeave={() => onPick(undefined)}>
+      <svg role="img" aria-label={label} onPointerDown={pick} onPointerMove={pick} onPointerLeave={(e) => e.pointerType === 'mouse' && onPick(undefined)}>
         {width > 0 && (
           <>
-            {marks.map(({ at, text }) => (
-              <g key={text}>
-                <line x1={left} x2={right} y1={py(at)} y2={py(at)} stroke="var(--red)" strokeWidth="1.5" strokeDasharray="6 5" />
-                <text x={left + 4} y={py(at) + (py(at) > BOTTOM - 24 ? -8 : 20)} fill="var(--red)">{text}</text>
-              </g>
+            {lines.map(({ text, y }) => (
+              <line key={text} x1={left} x2={right} y1={y} y2={y} stroke="var(--red)" strokeWidth="1.5" strokeDasharray="6 5" />
             ))}
             <line x1={left} x2={right} y1={BOTTOM} y2={BOTTOM} stroke="var(--line)" />
             {series.map((ys, i) => (
@@ -57,8 +61,15 @@ export function LineChart({ label, xs, series, marks = [], ends, picked, onPick 
                 fill="none" stroke={COLORS[i]} strokeWidth="2.5" strokeLinejoin="round"
               />
             ))}
+            {series.map((ys, i) => ys.map((y, k) => early[k] && y !== undefined && (
+              <circle key={`${i} ${k}`} className="early" cx={px(xs[k]!)} cy={py(y)} r="4" fill="#fff" stroke={COLORS[i]} strokeWidth="2" />
+            )))}
+            {/* Over the lines, with a white edge, since a moved label can lie on one. */}
+            {lines.map(({ text }, i) => (
+              <text key={text} x={left + 4} y={labels[i]} fill="var(--red)" stroke="#fff" strokeWidth="4" paintOrder="stroke">{text}</text>
+            ))}
             {picked !== undefined && series.map((ys, i) => ys[picked] !== undefined && (
-              <circle key={i} cx={px(xs[picked]!)} cy={py(ys[picked])} r="6" fill={COLORS[i]} stroke="#fff" strokeWidth="2" />
+              <circle key={i} cx={px(xs[picked]!)} cy={py(ys[picked])} r="6" {...(early[picked] ? { fill: '#fff', stroke: COLORS[i] } : { fill: COLORS[i], stroke: '#fff' })} strokeWidth="2" />
             ))}
             <text x={left} y="292" fill="var(--mut)">{ends[0]}</text>
             <text x={right} y="292" fill="var(--mut)" textAnchor="end">{ends[1]}</text>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { axis } from '../../src/web/components/charts.tsx';
-import { condition, duration, fromTyped, nextDigest, timeZones, toTyped } from '../../src/web/format.ts';
+import { duration } from '../../src/metrics/format.ts';
+import { condition, fromTyped, nextDigest, timeZones, toTyped } from '../../src/web/format.ts';
 
 describe('numbers as they are typed', () => {
   it('stores a percentage as a fraction and shows it back unchanged', () => {
@@ -8,9 +9,10 @@ describe('numbers as they are typed', () => {
     expect(fromTyped('1.1', 'percent')).toBe(0.011);
     expect(fromTyped('1190', 'count')).toBe(1190);
   });
-  it('never rounds the time of a rule', () => {
-    expect([1, 45, 60, 150, 360, 1440, 2880, 3000].map(duration)).toEqual([
-      '1 minute', '45 minutes', '60 minutes', '150 minutes', '6 hours', '24 hours', '2 days', '50 hours',
+  it('says a time in full (R104)', () => {
+    expect([1, 45, 60, 121, 150, 360, 1440, 2880, 3000, 4381].map(duration)).toEqual([
+      '1 minute', '45 minutes', '60 minutes', '2 hours 1 minute', '2 hours 30 minutes', '6 hours', '24 hours', '2 days',
+      '2 days 2 hours', '3 days 1 hour 1 minute',
     ]);
     expect(condition({ op: '<=', threshold: 0.025 }, 'percent')).toBe('at or below 2.5%');
   });

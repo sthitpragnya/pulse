@@ -27,7 +27,7 @@ export function SignUp() {
         send={({ name, email, password }) =>
           action.run(async () => {
             await call('POST /auth/signup', { name: name!, email: email!, password: password! });
-            focusHeading();
+            if (action.here()) focusHeading();
             setSent(email);
           })
         }
@@ -66,7 +66,7 @@ export function Verify() {
             action.run(async () => {
               await call('POST /auth/verify', { token, password: password! });
               dropToken();
-              go(paths.login, { replace: true, note: 'Your email is confirmed. Sign in to go on.' });
+              if (action.here()) go(paths.login, { replace: true, note: 'Your email is confirmed. Sign in to go on.' });
             })
           }
         >

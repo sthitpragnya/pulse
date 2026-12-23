@@ -299,6 +299,10 @@ later ruling changed an earlier one, only the current rule is written here.
 - **R104 (Pipeline, Web).** Each point of a series says whether it is still early, so that a chart can mark every unsettled
   day. A firing alert on Home carries the metric's unit. A metric request whose access ends midway answers 404. A duration
   is said in full: 150 minutes is `2 hours 30 minutes`.
+- **R105 (Web).** A page that shows numbers reads them again when its tab comes back into view, and every 5 minutes while it
+  is in view, without disturbing what someone is typing. Whoever it belongs to is checked each time: when the signed-in
+  person or organization is no longer the one the page was loaded for, everything is cleared before anything new is shown.
+- **R106 (Web).** A form sends only the fields its user changed, and what it says after a failure names what was saved.
 - **R81 (Pipeline).** A `source_failing` message goes only to people who own the metric when it is sent. Removing the last
   owner answers 409 `conflict`; a person who cannot be made owner answers 404.
 - **R55 (Connectors).** An archived metric keeps its slug and labels, and a PATCH never restarts its fetching.

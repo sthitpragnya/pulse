@@ -8,11 +8,11 @@ import { Google } from './SignIn.tsx';
 
 const TITLE = 'Accept your invitation';
 
-async function join(token: string, account: { name?: string; password?: string } = {}) {
+async function join(token: string, account: { name?: string; password?: string }, here: () => boolean) {
   await call('POST /auth/accept-invite', { token, ...account });
   dropToken();
   sessionChanged();
-  go(paths.home, { replace: true });
+  if (here()) go(paths.home, { replace: true });
 }
 
 export function AcceptInvite() {
@@ -31,7 +31,7 @@ export function AcceptInvite() {
     });
     if (!account) return { state: 'new' as const, ...invitation };
     if (account.email !== invitation.email) return { state: 'other' as const, email: account.email };
-    await join(token);
+    await join(token, {}, () => !signal.aborted);
     return undefined; // on the way to Home
   }, []);
   const action = useAction();
@@ -62,7 +62,7 @@ export function AcceptInvite() {
       action.run(async () => {
         await call('POST /auth/logout', {});
         sessionChanged();
-        retry();
+        if (action.here()) retry();
       });
     return (
       <>
@@ -86,7 +86,7 @@ export function AcceptInvite() {
           forbidden: 'You are signed in with a different email in another tab. Reload this page.',
         }} />
       )}
-      <Form send={({ name, password }) => action.run(() => join(token!, { name: name!, password: password! }))}>
+      <Form send={({ name, password }) => action.run(() => join(token!, { name: name!, password: password! }, action.here))}>
         <Field label="Your name" name="name" autoComplete="name" required maxLength={200} />
         <NewPassword error={action.error} />
         <Submit action={action}>Create account and join</Submit>

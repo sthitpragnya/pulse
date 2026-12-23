@@ -12,6 +12,16 @@ export function formatValue(value: number, unit: string): string {
   return n;
 }
 
+const counted = (n: number, unit: string) => (n ? [`${n} ${unit}${n === 1 ? '' : 's'}`] : []);
+
+/** In full: 150 minutes is "2 hours 30 minutes" (R104). Below 2 of the next unit it stays in the smaller one. */
+export function duration(minutes: number): string {
+  if (minutes < 120) return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+  const days = minutes < 2880 ? 0 : Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes - days * 1440) / 60);
+  return [...counted(days, 'day'), ...counted(hours, 'hour'), ...counted(minutes % 60, 'minute')].join(' ');
+}
+
 const TICKS = '▁▂▃▄▅▆▇█';
 
 export function sparkline(values: number[]): string {

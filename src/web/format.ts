@@ -1,5 +1,5 @@
 import type { Reply } from './api.ts';
-import { formatValue } from '../metrics/format.ts';
+import { duration, formatValue } from '../metrics/format.ts';
 import { canonicalTimeZone, wall } from '../metrics/periods.ts';
 
 export const LEVEL = { 1: 'See', 2: 'Alert', 3: 'Own' } as const;
@@ -27,13 +27,6 @@ export const updated = (ts: string | null, timeZone: string) => (ts ? `updated $
 export function nextDigest({ digestTime, timeZone }: { digestTime: string; timeZone: string }) {
   const now = new Date(wall(Date.now(), timeZone)).toISOString().slice(11, 16);
   return `${now < digestTime ? 'today' : 'tomorrow'} at ${digestTime}`;
-}
-
-/** Whole hours or days only: a rule for 150 minutes must not read "2 hours". */
-export function duration(minutes: number) {
-  if (minutes >= 2880 && minutes % 1440 === 0) return `${minutes / 1440} days`;
-  if (minutes >= 120 && minutes % 60 === 0) return `${minutes / 60} hours`;
-  return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
 }
 
 export const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);

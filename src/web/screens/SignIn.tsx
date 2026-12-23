@@ -36,7 +36,7 @@ export function SignIn() {
           action.run(async () => {
             await call('POST /auth/login', { email: email!, password: password! });
             sessionChanged();
-            go(next ?? paths.home);
+            if (action.here()) go(next && !next.startsWith('//') ? next : paths.home);
           })
         }
       >
@@ -71,7 +71,7 @@ export function Forgot() {
         send={({ email }) =>
           action.run(async () => {
             await call('POST /auth/forgot', { email: email! });
-            focusHeading();
+            if (action.here()) focusHeading();
             setSent(email);
           })
         }
@@ -103,7 +103,7 @@ export function Reset() {
               await call('POST /auth/reset', { token, password: password! });
               dropToken();
               sessionChanged();
-              go(paths.login, { replace: true, note: 'Your new password is saved. Sign in with it.' });
+              if (action.here()) go(paths.login, { replace: true, note: 'Your new password is saved. Sign in with it.' });
             })
           }
         >
