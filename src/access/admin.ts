@@ -12,6 +12,17 @@ type Ctx = Context<{ Variables: PersonVars }>;
 export const signedIn = (deps: AppDeps) =>
   createMiddleware<{ Variables: PersonVars }>((c, next) => deps.session.requirePerson(c, next));
 
+/** For `.catch` on one query: answers the Postgres errors it is expected to raise, by code. */
+export const refuse = (answers: Record<string, ApiError>) => (error: unknown): never => {
+  throw answers[(error as { code?: string }).code ?? ''] ?? error;
+};
+
+/** For every lock in this transaction: waiting requests hold connections that other organizations need (R97). */
+export const limitWait = (tx: Tx) => tx.query("SET LOCAL lock_timeout = '3s'");
+export const tooBusy = refuse({
+  '55P03': new ApiError('conflict', 'Another change is still running. Please try again.'),
+});
+
 /**
  * Runs an admin route in one transaction. Changes in an organization go one after another, and the role is checked
  * once it is their turn: what `fn` reads stays true, and an admin demoted a moment ago changes nothing more.
@@ -20,15 +31,14 @@ export const asAdmin = <T>({ db }: AppDeps, c: Ctx, fn: (tx: Tx) => Promise<T>):
   db
     .asOrg(c.var.orgId, async (tx) => {
       if (c.req.method !== 'GET') {
-        // For every lock in this transaction: waiting requests hold connections that other organizations need (R97).
-        await tx.query("SET LOCAL lock_timeout = '3s'");
+        await limitWait(tx);
         // The lock app.lock_org takes, so accepting an invitation waits too.
         await tx.query('SELECT FROM orgs WHERE id = app.current_org() FOR NO KEY UPDATE');
       }
       await requireAdmin(tx, c.var.personId);
       return fn(tx);
     })
-    .catch(refuse({ '55P03': new ApiError('conflict', 'Another change is still running. Please try again.') }));
+    .catch(tooBusy);
 
 /** The id in the path. */
 export function target(c: Ctx): string {
@@ -36,8 +46,3 @@ export function target(c: Ctx): string {
   if (!id.success) throw new NotFound();
   return id.data;
 }
-
-/** For `.catch` on one query: answers the Postgres errors it is expected to raise, by code. */
-export const refuse = (answers: Record<string, ApiError>) => (error: unknown): never => {
-  throw answers[(error as { code?: string }).code ?? ''] ?? error;
-};

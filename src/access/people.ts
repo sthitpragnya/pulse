@@ -4,7 +4,7 @@ import { api } from '../contracts/api.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import { hhmm } from '../lib/db.ts';
 import { canonicalTimeZone } from '../metrics/periods.ts';
-import { asAdmin, refuse, signedIn, target } from './admin.ts';
+import { asAdmin, limitWait, refuse, signedIn, target, tooBusy } from './admin.ts';
 import { describe } from './grants.ts';
 
 type Group = { id: string; name: string; memberIds: string[] };
@@ -114,16 +114,19 @@ export function peopleRoutes(app: Hono, deps: AppDeps) {
     const { timeZone, digestTime } = await parseBody(c, api['PATCH /api/me/settings'].request);
     const zone = timeZone === undefined ? null : canonicalTimeZone(timeZone);
     if (timeZone !== undefined && !zone) throw new ApiError('invalid');
-    const [mine] = await deps.db.asOrg(c.var.orgId, (tx) =>
-      tx
-        .query<{ timeZone: string; digestTime: string }>(
-          `UPDATE persons SET time_zone = coalesce($2, time_zone), digest_time = coalesce($3, digest_time)
-           WHERE id = $1 AND status = 'active' RETURNING time_zone AS "timeZone", digest_time AS "digestTime"`,
-          [c.var.personId, zone, digestTime ?? null],
-        )
-        // A zone that Node knows and Postgres does not.
-        .catch(refuse({ 23514: new ApiError('invalid') })),
-    );
+    const [mine] = await deps.db
+      .asOrg(c.var.orgId, async (tx) => {
+        await limitWait(tx);
+        return tx
+          .query<{ timeZone: string; digestTime: string }>(
+            `UPDATE persons SET time_zone = coalesce($2, time_zone), digest_time = coalesce($3, digest_time)
+             WHERE id = $1 AND status = 'active' RETURNING time_zone AS "timeZone", digest_time AS "digestTime"`,
+            [c.var.personId, zone, digestTime ?? null],
+          )
+          // A zone that Node knows and Postgres does not.
+          .catch(refuse({ 23514: new ApiError('invalid') }));
+      })
+      .catch(tooBusy);
     if (!mine) throw new ApiError('unauthenticated'); // removed a moment ago
     return reply(c, 'PATCH /api/me/settings', { ...mine, digestTime: hhmm(mine.digestTime) });
   });

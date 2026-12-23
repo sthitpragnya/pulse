@@ -7,7 +7,7 @@ import type { AccountVars } from '../contracts/session.ts';
 import { inviteLink } from '../contracts/paths.ts';
 import { hhmm } from '../lib/db.ts';
 import { canonicalTimeZone } from '../metrics/periods.ts';
-import { asAdmin, refuse, signedIn, target } from './admin.ts';
+import { asAdmin, limitWait, refuse, signedIn, target, tooBusy } from './admin.ts';
 import { callerAddress, count, inviteKeys, tokenKeys } from './limits.ts';
 import { checkStrength, hashPassword } from './passwords.ts';
 import { currentSession, newToken, sameOrigin, sha256, startSession, switchSession } from './session.ts';
@@ -86,17 +86,28 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
 
     // A session left over from an earlier membership must not come back to life.
     await db.asPlatform((tx) => tx.query('DELETE FROM sessions WHERE person_id = $1', [invite.id]));
-    await db.asOrg(invite.org_id, async (tx) => {
-      // By token and status in one UPDATE, so an invitation works once.
-      const [person] = await tx.query<{ id: string }>(
-        `UPDATE persons SET status = 'active', account_id = $2, name = $3, invite_token_hash = NULL, invite_expires_at = NULL
-         WHERE invite_token_hash = $1 AND status = 'invited' AND invite_expires_at > clock_timestamp()
-         RETURNING id`,
-        [sha256(token), account.id, account.name],
-      );
-      if (!person) throw new NotFound();
-      await audit(tx, person.id, 'person.join', person.id, { name: account.name });
-    });
+    await db
+      .asOrg(invite.org_id, async (tx) => {
+        await limitWait(tx);
+        // By token and status in one UPDATE, so an invitation works once.
+        const [person] = await tx.query<{ id: string }>(
+          `UPDATE persons SET status = 'active', account_id = $2, name = $3, invite_token_hash = NULL, invite_expires_at = NULL
+           WHERE invite_token_hash = $1 AND status = 'invited' AND invite_expires_at > clock_timestamp()
+           RETURNING id`,
+          [sha256(token), account.id, account.name],
+        );
+        if (!person) throw new NotFound();
+        await audit(tx, person.id, 'person.join', person.id, { name: account.name });
+      })
+      .catch(async (error) => {
+        if (error.code === '55P03')
+          await db.asPlatform(async (tx) => {
+            await forget(tx);
+            // The account is confirmed by now, so the link works again only for someone signed in to it.
+            if (!found?.verified) await startSession(tx, env, c, account.id);
+          });
+        return tooBusy(error);
+      });
     await db.asPlatform(async (tx) => {
       await forget(tx); // only failed tries count
       await startSession(tx, env, c, account.id, invite.id);

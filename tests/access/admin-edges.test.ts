@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { call, company, type Company } from './admin.ts';
-import { answer, world, type World } from './helpers.ts';
+import { answer, PASSWORD, uniqueEmail, world, type World } from './helpers.ts';
 
 let w: World;
 let c: Company;
@@ -194,6 +194,30 @@ it('a change that cannot get its lock within 3 seconds answers conflict and does
   }
   expect([await c.state(), await c.audits()]).toEqual(before);
 });
+
+it.each(['a new person', 'someone with an account'])(
+  'own settings and an invitation wait at most 3 seconds, and %s can use the invitation afterwards',
+  async (who) => {
+    const known = who !== 'a new person';
+    const u = known ? await w.user() : { b: w.browser(), email: uniqueEmail() };
+    await call(c.b, 'POST /api/admin/people', { body: { email: u.email } });
+    const token = await w.mail.token(u.email, '/invite');
+    const accept = () => u.b.post('/auth/accept-invite', { token, ...(!known && { name: 'New', password: PASSWORD }) });
+    const before = await w.inOrg(c.org, 'SELECT * FROM persons ORDER BY id');
+    for (const run of [accept, () => c.b.req('PATCH', '/api/me/settings', { body: { digestTime: '07:30' } })]) {
+      const started = performance.now();
+      expect(await answer(await whileLocked('orgs', c.org, run, 8000))).toEqual([
+        409,
+        { error: 'conflict', message: expect.stringContaining('try again') },
+      ]);
+      expect(performance.now() - started).toBeGreaterThan(2500);
+      expect(performance.now() - started).toBeLessThan(6000);
+    }
+    expect(await w.inOrg(c.org, 'SELECT * FROM persons ORDER BY id')).toEqual(before);
+    expect((await accept()).status).toBe(200);
+    expect(await (await u.b.get('/test/person')).json()).toMatchObject({ orgId: c.org });
+  },
+);
 
 it('an audit entry has the time of the change, not of the request (R97)', async () => {
   const [{ at: asked }] = (await w.sql('SELECT clock_timestamp() AS at')) as [{ at: Date }];
