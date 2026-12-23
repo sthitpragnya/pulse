@@ -114,6 +114,13 @@ describe('emphasis marks and short forms of large numbers', () => {
     expect(two('*{{v1}}* *{{v2}}*', { id: 'v2', display: 'last week', kind: 'period' })).toBe(true);
     expect(two('{{v1}} {{v2}}', { id: 'v2', display: 'Tickets', kind: 'name' })).toBe(true);
   });
+  it.each([
+    '*{{v1}}* M accounts', '**{{v1}}** k', '`{{v1}}` M', '~{{v1}}~ bn', '"{{v1}}" M', '({{v1}}) M', '{{v1}} (M)', '{{v1}}-M',
+    '{{v1}} – M', '{{v1}} · M', '{{v1}}/M', '{{v1}} lac', '{{v1}} lacs', '{{v1}} cr', '`{{v1}}` `{{v2}}`',
+  ])('refuses %j', (draft) => expect(two(draft)).toBe(false));
+  it.each(['*{{v1}}* accounts', '{{v1}} (more)', '{{v1}}, but', '{{v1}} – credit'])('still takes %j', (draft) =>
+    expect(two(draft)).toBe(true),
+  );
   it.each(['b', 'T', 'mn', 'mm', 'mil', 'Mio', 'tn', 'Ｍ'])('refuses {{v1}} %s typed by the model', (short) =>
     expect(two(`{{v1}} ${short} accounts`)).toBe(false),
   );
