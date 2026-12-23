@@ -1,8 +1,8 @@
 // What the admin screens have in common.
 import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from 'react';
 import { call, type Failure, type Reply, words } from '../../api.ts';
-import { Alert, Confirm, Failed, Head, LoadError, Loading, Say } from '../../components/ui.tsx';
-import { capital, LEVEL, nameOf } from '../../format.ts';
+import { Alert, Confirm, Failed, Head, Kept, Say } from '../../components/ui.tsx';
+import { LEVEL, nameOf } from '../../format.ts';
 import { useAction, useLoad } from '../../hooks.ts';
 import type { ScreenProps } from '../../main.tsx';
 import { focusHeading, pageState } from '../../nav.tsx';
@@ -74,9 +74,8 @@ export function Loaded<T>({ admin: { page, dialog }, what, children, about, ...h
   const shown = page.data ?? page.kept;
   return (
     <>
-      <Head {...head}>{about}</Head>
-      {page.data === undefined && (page.error ? <LoadError what={capital(what)} again={page.retry} /> : <Loading what={what} />)}
-      {shown !== undefined && <div className="kept" hidden={page.data === undefined}>{children(shown)}</div>}
+      <Head {...head}>{page.data === undefined && page.kept !== undefined ? undefined : about}</Head>
+      <Kept load={page} what={what}>{shown !== undefined && children(shown)}</Kept>
       {dialog}
     </>
   );

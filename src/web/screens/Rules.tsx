@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { call, type Failure, type Reply } from '../api.ts';
 import { Failed, Field, Fire, Form, Submit } from '../components/ui.tsx';
 import { capital, condition, fromTyped, type Op, toTyped, typedIn } from '../format.ts';
@@ -126,6 +126,10 @@ export function Rules({ metric: m, rules, alerts, refresh, lost }: {
     setEditing(undefined);
     heading.current!.focus();
   };
+  const gone = editing !== undefined && editing !== 'new' && !rules.some((r) => r.id === editing);
+  useEffect(() => {
+    if (gone) close(); // removed elsewhere
+  }, [gone]);
   const saved = (here: boolean) => {
     if (here) close();
     refresh();

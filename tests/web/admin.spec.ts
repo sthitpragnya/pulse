@@ -84,6 +84,18 @@ async function addApi(page: Page, name: string): Promise<string> {
   return (await res.json()).connection.id;
 }
 
+async function anyApi(page: Page, query = '') {
+  await open(page, 'metrics');
+  await act(page, 'Add a metric').click();
+  await pick(choice(page, 'Connection'), 'Status API');
+  await page.getByLabel('URL').fill(`${process.env.PULSE_E2E_URL}/__test/tool${query}`);
+  await page.getByLabel('Header name').fill('Authorization');
+  await page.getByLabel('Header value').fill('Bearer {{secret:token}}');
+  await page.getByLabel('Path to the number').fill('data[*].late');
+  await pick(choice(page, 'Combine values by'), 'Sum');
+  await page.getByLabel('Name', { exact: true }).fill('Late deliveries');
+}
+
 test.beforeEach(({ co, signIn }) => signIn(co.email('priya')));
 
 test.describe('people', () => {
@@ -461,18 +473,6 @@ test.describe('metrics', () => {
     await expect(page.getByText('100%').first()).toBeVisible();
     expect(previews[0]).toMatchObject({ grain: 'day', rollup: 'avg', config: { measure: 'eventRatio', numeratorEvent: 'sign_up', denominatorEvent: 'page_view' } });
   });
-
-  async function anyApi(page: Page, query = '') {
-    await open(page, 'metrics');
-    await act(page, 'Add a metric').click();
-    await pick(choice(page, 'Connection'), 'Status API');
-    await page.getByLabel('URL').fill(`${process.env.PULSE_E2E_URL}/__test/tool${query}`);
-    await page.getByLabel('Header name').fill('Authorization');
-    await page.getByLabel('Header value').fill('Bearer {{secret:token}}');
-    await page.getByLabel('Path to the number').fill('data[*].late');
-    await pick(choice(page, 'Combine values by'), 'Sum');
-    await page.getByLabel('Name', { exact: true }).fill('Late deliveries');
-  }
 
   test('any API: the tool\'s reply is shown as text, without the key', async ({ page, co }) => {
     const previews = sent(page, 'POST /api/admin/preview');
@@ -1200,6 +1200,40 @@ test.describe('every admin screen', () => {
     // The button is gone, so the focus goes somewhere a person can go on from, not to the top of the document.
     await expect.poll(() => page.evaluate(() => document.activeElement !== document.body)).toBe(true);
   });
+});
+
+test.describe('a look at the account that fails twice hides what was loaded, not what is being typed', () => {
+  const FORMS: [string, string, (page: Page) => Promise<unknown>][] = [
+    ['add a metric', 'Other names people use', async (page) => {
+      await anyApi(page);
+      await button(page, 'Fetch preview').click();
+      await expect(button(page, 'Save metric')).toBeEnabled();
+    }],
+    ['edit a metric', 'What it means', (page) => edit(page, 'Signups')],
+    ['edit a group', 'Group name', async (page) => { await open(page, 'people'); await act(page, 'Edit Product').click(); }],
+    ['add a connection', 'Name for this connection', (page) => page.goto(`${PATHS.tools}/new`)],
+    ['invite', 'Email', (page) => open(page, 'people')],
+  ];
+  for (const [name, label, start] of FORMS) {
+    test(name, async ({ page, co }) => {
+      await start(page);
+      const field = page.getByLabel(label);
+      await field.fill('12');
+      const loaded = name === 'invite' ? row(page, co.email('jun')) : name === 'add a metric' ? page.getByText('14', { exact: true }) : undefined;
+      if (loaded) await expect(loaded.first()).toBeVisible();
+      await refuse(page, '**/api/me', 500, { error: 'internal' });
+      await page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')));
+      await expect(alertBox(page).filter({ visible: true })).toContainText('did not load');
+      if (loaded) await expect(loaded.filter({ visible: true })).toHaveCount(0);
+      await expect(field).toBeFocused();
+      await page.keyboard.type('34');
+      await page.unroute('**/api/me');
+      await button(page, 'Try again').click();
+      await expect(alertBox(page)).toHaveCount(0);
+      await expect(field).toHaveValue('1234');
+      if (loaded) await expect(loaded.first()).toBeVisible();
+    });
+  }
 });
 
 test('lists stay usable with 500 people, 500 metrics and 5,000 grants', async ({ page, co, db }) => {

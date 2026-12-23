@@ -135,7 +135,7 @@ export function Ask({ me }: ScreenProps) {
                 <Bubble who={me.name} mine><p>{t.said}</p></Bubble>
                 {t.error ? <Failed error={t.error} /> : (
                   <Bubble who="Pulse">
-                    {t.reply?.kind === 'answer' && !data ? <p>This answer shows once your metrics have loaded.</p>
+                    {t.reply && t.reply.kind !== 'refused' && !data ? <p>This answer shows once your metrics have loaded.</p>
                       : t.reply ? <Answer reply={t.reply} metrics={data?.metrics ?? []} choose={(option) => ask(t.question, option)} />
                       : <p role="status">Looking that up…</p>}
                   </Bubble>

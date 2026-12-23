@@ -17,7 +17,8 @@ export function EditMetric({ metric, owners: now, me, done, lost, close }: {
   const [{ m, owners }] = useState({ m: metric, owners: now });
   const path = { id: m.id };
   const candidates = useLoad((signal) => call('GET /api/metrics/:id/owner-candidates', {}, { path, signal }), [], lost);
-  const people = [...owners, ...(candidates.data ?? candidates.kept)?.people ?? []];
+  const others = (candidates.data ?? candidates.kept)?.people;
+  const people = [...owners, ...(others ?? []).filter((p) => !owners.some((o) => o.id === p.id))]; // an owner removed meanwhile is in both
   const action = useAction(lost);
   const [leaving, setLeaving] = useState<[Step[], string[]]>();
   const myId = me.person.id;
@@ -81,7 +82,7 @@ export function EditMetric({ metric, owners: now, me, done, lost, close }: {
           hint="Search and Ask understand these. Separate them with commas."
         />
         <People legend="Owners" name="owner" people={people} first={owners.map((o) => o.id)}>
-          {candidates.error ? <LoadError what="The other people" again={candidates.retry} /> : !candidates.data && <Loading what="the other people" />}
+          {!others && (candidates.error ? <LoadError what="The other people" again={candidates.again} /> : <Loading what="the other people" />)}
           <p className="mut">Owners can see the numbers and get the alerts.</p>
         </People>
         <Failed error={action.error} own={{ invalid: 'Use at most 50 other names, each up to 100 characters.' }} />

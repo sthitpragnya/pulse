@@ -1,11 +1,23 @@
 // What an owner may change on the metric page (PRD 3 and 8), and what must not outlive a session or an access.
 import type { Page } from '@playwright/test';
+import type { Db } from '../../src/lib/db.ts';
 import { act, checkScreen, type Company, expect, heading, main, refuse, tabTo, test } from './fixtures.ts';
 
 const owner = (page: Page, name: string) => page.getByRole('group', { name: 'Owners' }).getByRole('checkbox', { name });
 const save = (page: Page) => page.getByRole('button', { name: 'Save changes' });
 const owners = async (co: Company) =>
   (await co.sql('SELECT p.name FROM app.metric_owners($1) o JOIN persons p ON p.id = o ORDER BY 1', [co.metrics.signups])).map((r) => r.name);
+/** This many more people, called Person 1 and so on. */
+async function crowd(db: Db, co: Company, size: number) {
+  const accounts = await db.asPlatform((tx) =>
+    tx.query<{ id: string }>(`INSERT INTO accounts (email, name) SELECT $1 || n, 'x' FROM generate_series(1, $2::int) n RETURNING id`, [`${co.tag}-`, size]),
+  );
+  await co.sql(
+    `INSERT INTO persons (org_id, account_id, email, name, status)
+     SELECT app.current_org(), id, 'p' || n || '@crowd.test', 'Person ' || n, 'active' FROM unnest($1::uuid[]) WITH ORDINALITY a(id, n)`,
+    [accounts.map((a) => a.id)],
+  );
+}
 async function edit(page: Page, co: Company) {
   await page.goto(co.page('signups'));
   await page.getByRole('button', { name: 'Edit metric' }).click();
@@ -111,14 +123,7 @@ test.describe('an owner edits the metric', () => {
   });
 
   test('an owner is found among hundreds, by keyboard', async ({ page, co, db }) => {
-    const accounts = await db.asPlatform((tx) =>
-      tx.query<{ id: string }>(`INSERT INTO accounts (email, name) SELECT $1 || n, 'x' FROM generate_series(1, 500) n RETURNING id`, [`${co.tag}-`]),
-    );
-    await co.sql(
-      `INSERT INTO persons (org_id, account_id, email, name, status)
-       SELECT app.current_org(), id, 'p' || n || '@crowd.test', 'Person ' || n, 'active' FROM unnest($1::uuid[]) WITH ORDINALITY a(id, n)`,
-      [accounts.map((a) => a.id)],
-    );
+    await crowd(db, co, 500);
     await edit(page, co);
     const all = page.getByRole('group', { name: 'Owners' }).getByRole('checkbox');
     expect(await all.count()).toBeLessThanOrEqual(10);
@@ -136,6 +141,34 @@ test.describe('an owner edits the metric', () => {
     await expect(page.getByText('Nobody else matches')).toBeVisible();
     await save(page).click();
     await expect(main(page)).toContainText(/Owners:\s*Maya, Person 499/);
+  });
+
+  test('a person who was unticked stays in the list, with the focus', async ({ page, co, db }) => {
+    await crowd(db, co, 20);
+    await edit(page, co);
+    const search = page.getByLabel('Find a person');
+    await search.fill('Person 20');
+    await owner(page, 'Person 20').check();
+    await search.fill('Person 1');
+    await owner(page, 'Person 20').focus();
+    await page.keyboard.press('Space');
+    await expect(owner(page, 'Person 20')).not.toBeChecked();
+    await expect(owner(page, 'Person 20')).toBeFocused();
+  });
+
+  test('an owner removed elsewhere meanwhile is listed once', async ({ page, co }) => {
+    await co.sql(
+      `INSERT INTO grants (org_id, who_kind, person_id, metric_id, level, granted_by) VALUES (app.current_org(), 'person', $1, $2, 3, $3)`,
+      [co.people.dev, co.metrics.signups, co.people.priya],
+    );
+    await edit(page, co);
+    await expect(owner(page, 'Dev')).toBeChecked();
+    await co.sql('DELETE FROM grants WHERE person_id = $1', [co.people.dev]);
+    const read = page.waitForResponse(/owner-candidates/);
+    await page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')));
+    await read;
+    await expect(main(page)).toContainText('Owners: Maya');
+    await expect(owner(page, 'Dev')).toHaveCount(1);
   });
 
   test('the focus is never lost: after Cancel, and after a refusal', async ({ page, co }) => {

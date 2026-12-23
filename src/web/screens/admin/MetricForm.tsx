@@ -239,7 +239,7 @@ export function AddMetric(props: ScreenProps) {
   );
 }
 
-function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAdmin<All>>, 'run' | 'action' | 'message' | 'denied'>; me: Me }) {
+function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAdmin<All>>, 'page' | 'run' | 'action' | 'message' | 'denied'>; me: Me }) {
   const live = all.connections.filter((c) => c.status !== 'removed');
   const [connectionId, setConnectionId] = useState(live[0]!.id);
   const connection = live.find((c) => c.id === connectionId) ?? live[0]!;
@@ -276,7 +276,8 @@ function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAd
   const key = JSON.stringify([ask, config]);
   const [preview, setPreview] = useState<{ key: string; got?: Previewed; error?: Failure }>();
   const asking = useRef<AbortController>(undefined);
-  const now = preview?.key === key ? preview : undefined;
+  // Its number too shows only while the last look at the account went well (R105).
+  const now = admin.page.data && preview?.key === key ? preview : undefined;
   const ready = !!now?.got?.ok && now.got.points.length > 0;
   const fetchPreview = async () => {
     asking.current?.abort();
