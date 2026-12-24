@@ -26,6 +26,9 @@ export const session = { lost: () => {} };
 /** Here a 401 is an answer to show, not a session that ended. */
 const ANSWERS_401: Route[] = ['GET /api/me', 'POST /auth/login', 'POST /auth/accept-invite'];
 
+/** Given up, these can simply be tried again. */
+const ONLY_ANSWER: Route[] = ['POST /api/ask', 'POST /api/admin/preview', 'POST /api/admin/connections/:id/test'];
+
 export async function call<R extends Route>(
   route: R,
   send: z.input<Api[R]['request']>,
@@ -45,7 +48,8 @@ export async function call<R extends Route>(
   let body: unknown;
   const stop = new AbortController();
   const abort = () => stop.abort();
-  const limit = setTimeout(abort, method === 'GET' ? 30_000 : 90_000); // Ask may take 60 s, a preview 30
+  let late = false;
+  const limit = setTimeout(() => { late = true; abort(); }, method === 'GET' ? 30_000 : 90_000); // Ask may take 60 s, a preview 30
   signal?.addEventListener('abort', abort);
   try {
     signal?.throwIfAborted();
@@ -53,7 +57,7 @@ export async function call<R extends Route>(
     body = await response.json();
   } catch {
     signal?.throwIfAborted();
-    throw new Failure('internal');
+    throw new Failure('internal', late && method !== 'GET' && !ONLY_ANSWER.includes(route) ? 'No answer came. It may have gone through: check before you try again.' : undefined);
   } finally {
     clearTimeout(limit);
     signal?.removeEventListener('abort', abort);

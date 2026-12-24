@@ -286,6 +286,17 @@ describe('removing a person', () => {
     expect((await elsewhere.get('/test/person')).status).toBe(200);
   });
 
+  it('cancels an invitation only while it is one', async () => {
+    const { here } = await inBoth();
+    const cancel = (id: string) => admin.b.req('DELETE', `/api/admin/people/${id}`, { body: { invited: true } });
+    expect((await cancel(here)).status).toBe(409);
+    expect(await w.inOrg(admin.org, 'SELECT status FROM persons WHERE id = $1', [here])).toEqual([{ status: 'active' }]);
+    const email = uniqueEmail();
+    await invite(email);
+    const [{ id }] = await w.inOrg(admin.org, 'SELECT id FROM persons WHERE email = $1', [email]) as [{ id: string }];
+    expect((await cancel(id)).status).toBe(200);
+  });
+
   it('is for admins of that organization, from our own origin', async () => {
     const { u, here } = await inBoth();
     expect((await u.b.delete(`/api/admin/people/${admin.person}`)).status).toBe(403);

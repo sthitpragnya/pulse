@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
-import { ApiError, audit, Forbidden, limitWait, NotFound, parseBody, refuse, reply, tooBusy } from '../contracts/access.ts';
+import { ApiError, audit, Forbidden, limitWait, NotFound, parseBody, parseRequest, refuse, reply, tooBusy } from '../contracts/access.ts';
 import { api } from '../contracts/api.ts';
 import type { AppDeps } from '../contracts/deps.ts';
 import type { AccountVars } from '../contracts/session.ts';
@@ -211,12 +211,14 @@ export function orgRoutes(app: Hono, deps: AppDeps) {
   });
 
   app.delete('/api/admin/people/:id', requirePerson, async (c) => {
+    const { invited } = parseRequest(api['DELETE /api/admin/people/:id'].request, await c.req.json().catch(() => ({})));
     const id = await asAdmin(deps, c, async (tx) => {
       const [before] = await tx.query<{ id: string; status: string; name: string }>(
-        "SELECT id, status, coalesce(name, email) AS name FROM persons WHERE id = $1 AND status <> 'removed'",
+        "SELECT id, status, coalesce(name, email) AS name FROM persons WHERE id = $1 AND status <> 'removed' FOR UPDATE",
         [target(c)],
       );
       if (!before) throw new NotFound();
+      if (invited && before.status !== 'invited') throw new ApiError('conflict', `${before.name} has joined meanwhile, so there is no invitation to cancel.`);
       // The only check this update can break is the last-admin trigger (R16).
       await tx
         .query("UPDATE persons SET status = 'removed' WHERE id = $1", [before.id])

@@ -35,9 +35,9 @@ export function People(props: ScreenProps) {
       await call('PATCH /api/admin/people/:id', { isAdmin }, { path: { id: p.id } });
       return <Say>{nameOf(p)} is {isAdmin ? 'now' : 'no longer'} an admin.</Say>;
     });
-  const remove = (p: Person, said: string) =>
+  const remove = (p: Person, said: string, invited?: true) =>
     run(async () => {
-      await call('DELETE /api/admin/people/:id', {}, { path: { id: p.id } });
+      await call('DELETE /api/admin/people/:id', { invited }, { path: { id: p.id } });
       return <Say>{said}</Say>;
     }, { last_admin: onlyAdmin(p) });
   const onlyAdmin = (p: Person) => `${nameOf(p)} is the only admin. Make someone else an admin first.`;
@@ -57,7 +57,7 @@ export function People(props: ScreenProps) {
           <Act name={`Cancel invitation for ${name}`} onClick={() => ask({
             title: 'Cancel this invitation?', yes: 'Cancel invitation', no: 'Keep it',
             children: <p>The link sent to {p.email} stops working.</p>,
-            then: () => remove(p, `The invitation for ${name} was cancelled.`),
+            then: () => remove(p, `The invitation for ${name} was cancelled.`, true),
           })}>Cancel invitation</Act>
         </div>
       );

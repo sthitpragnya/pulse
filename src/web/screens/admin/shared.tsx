@@ -35,7 +35,7 @@ export function useAdmin<T>({ reload }: Pick<ScreenProps, 'reload'>, load: (sign
     return said && <Say>{said}</Say>;
   });
   const [own, setOwn] = useState<Own>();
-  const [question, ask] = useState<Question>();
+  const [question, setQuestion] = useState<Question>();
   /** Also for a form with an action of its own. */
   const lost = (error: Failure) => {
     if (error.code === 'forbidden') return denied(error);
@@ -49,8 +49,15 @@ export function useAdmin<T>({ reload }: Pick<ScreenProps, 'reload'>, load: (sign
     if (acted.current && document.activeElement === document.body) document.querySelector<HTMLElement>('h1')?.focus({ preventScroll: true });
     acted.current = false;
   }, [page.data]);
+  /** Nothing starts and nothing is asked while a change, or the reading before a question, is still running. */
+  const waits = () => {
+    if (action.busy) setNote(<p role="status">One moment, the last change is not finished yet.</p>);
+    return action.busy;
+  };
+  const ask = (q: Question) => void (waits() || setQuestion(q));
   /** Makes a change, says what `change` returns, and reads the page again. `own` are words for what can go wrong. */
-  const run = (change: () => Promise<ReactNode>, own?: Own) => {
+  const run = async (change: () => Promise<ReactNode>, own?: Own) => {
+    if (waits()) return;
     setNote(undefined);
     setOwn(own);
     return action.run(async () => {
@@ -71,7 +78,7 @@ export function useAdmin<T>({ reload }: Pick<ScreenProps, 'reload'>, load: (sign
       const next = questions.find((q) => !agreed.includes(key(q)));
       if (!next) return save();
       const again = agreed.some((q) => JSON.parse(q)[0] === next.title);
-      ask({
+      setQuestion({
         ...next,
         children: <>{again && <p><strong>This changed while you were deciding. Please look again.</strong></p>}{next.children}</>,
         then: () => settle(prepare, own, [...agreed, key(next)]),
@@ -83,7 +90,7 @@ export function useAdmin<T>({ reload }: Pick<ScreenProps, 'reload'>, load: (sign
     say: setNote,
     message: <div className="note">{action.error ? <Failed error={action.error} own={own} /> : note}</div>,
     dialog: question && (
-      <Confirm key={question.title} {...question} onYes={() => { ask(undefined); question.then(); }} onNo={() => ask(undefined)} />
+      <Confirm key={question.title} {...question} onYes={() => { setQuestion(undefined); question.then(); }} onNo={() => setQuestion(undefined)} />
     ),
   };
 }
