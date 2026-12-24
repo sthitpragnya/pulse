@@ -133,6 +133,44 @@ describe('hidden things', () => {
     expect(log.filter((q) => q.role === 'org')).toEqual([]);
   });
 
+  it('shows an owner exactly the active followers who can see the metric, 200 of them without a long wait', async () => {
+    const s = await setup();
+    const follow = (ids: string[]) =>
+      s.w.run('INSERT INTO subscriptions (org_id, person_id, metric_id) SELECT app.current_org(), x, $1 FROM unnest($2::uuid[]) x', [s.m.id, ids]);
+    const [both, grouped, labelled, removed] = await Promise.all(['both', 'grouped', 'labelled', 'removed'].map(s.w.person));
+    const [group, label, elsewhere] = [randomUUID(), randomUUID(), randomUUID()];
+    await t.db.asOrg(s.w.org, async (tx) => {
+      const org_id = s.w.org;
+      await insert(tx, 'groups', { id: group, org_id, name: 'Team' });
+      for (const person_id of [both, grouped]) await insert(tx, 'person_groups', { org_id, group_id: group, person_id });
+      for (const [id, name] of [[label, 'here'], [elsewhere, 'elsewhere']]) await insert(tx, 'labels', { id, org_id, name });
+      await insert(tx, 'metric_labels', { org_id, metric_id: s.m.id, label_id: label });
+      const grant = { org_id, granted_by: s.w.admin, level: 1 };
+      await insert(tx, 'grants', { ...grant, who_kind: 'group', group_id: group, metric_id: s.m.id });
+      await insert(tx, 'grants', { ...grant, who_kind: 'person', person_id: labelled, label_id: label });
+      await insert(tx, 'grants', { ...grant, who_kind: 'person', person_id: s.nobody, label_id: elsewhere });
+    });
+    for (const id of [both!, removed!]) await s.w.grant(s.m.id, id, 1);
+    await s.w.run("UPDATE persons SET status = 'removed' WHERE id = $1", [removed]);
+    await follow([s.viewer, both!, grouped!, labelled!, removed!, s.nobody]);
+    const shown = async () => (await s.owner('GET /api/metrics/:id', s.id)).body.followers.map((p: { id: string }) => p.id).sort();
+
+    expect(await shown()).toEqual([s.viewer, both, grouped, labelled].sort());
+    await s.w.run("UPDATE labels SET restricted = true WHERE id = $1", [label]);
+    expect(await shown()).toEqual([s.viewer, both, labelled].sort()); // only what was granted to named people
+    await s.w.run('UPDATE labels SET restricted = false WHERE id = $1', [label]);
+
+    const many = [];
+    for (let i = 0; i < 200; i++) many.push(await s.w.person(`many${i}`));
+    await follow(many);
+    expect(await shown()).toHaveLength(4);
+    await s.w.run("INSERT INTO grants (org_id, granted_by, who_kind, metric_id, level) VALUES (app.current_org(), $1, 'everyone', $2, 1)", [s.w.admin, s.m.id]);
+    const started = performance.now();
+    expect(await shown()).toEqual([s.viewer, both, grouped, labelled, s.nobody, ...many].sort());
+    // Asked once per person on a database without statistics, as this one is, it took 13 s; now 0.1 s.
+    expect(performance.now() - started).toBeLessThan(4000);
+  });
+
   it('wants a signed-in person on every route', async () => {
     const s = await setup();
     const params = { ...s.id, ruleId: randomUUID(), personId: randomUUID() };

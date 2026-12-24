@@ -4,7 +4,7 @@ import OpenAI, { APIError } from 'openai';
 import type { Env } from '../lib/env.ts';
 
 export type ToolDef = { name: string; description: string; parameters: Record<string, unknown> };
-export type ToolCall = { id: string; name: string; input: unknown };
+type ToolCall = { id: string; name: string; input: unknown };
 export type LlmMessage =
   | { role: 'user'; content: string }
   | { role: 'assistant'; content: string; toolCalls?: ToolCall[] }

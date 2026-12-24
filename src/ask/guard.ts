@@ -17,7 +17,7 @@ const HIDDEN = /[\p{M}\p{Default_Ignorable_Code_Point}]/gu;
 
 /** True for text that holds a number in any form. Such a metric name reaches a reply only as a reference (R64). */
 // Both forms: decomposing finds full-width and accented words, but turns a numeral such as "Ⅻ" into letters.
-export const speaksNumbers = (text: string) =>
+const speaksNumbers = (text: string) =>
   [text, text.normalize('NFKD')].some((form) => NUMERIC.test(form.replace(HIDDEN, '')));
 
 /** Phrases where "one" counts nothing. A hyphen after it ("this one-half") is not one of them. */

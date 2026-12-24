@@ -101,16 +101,18 @@ export async function evaluateRules(tx: Tx, metricId: string, now: Date): Promis
      FOR KEY SHARE OF r`, // a rule deleted meanwhile is waited for and left out
     [metricId],
   );
+  // All personal rules at once: app.effective_level for each would plan app.access anew each time.
+  const allowed = rules.some((r) => r.personId)
+    ? await tx.query<{ id: string }>(
+        `SELECT DISTINCT r.id FROM rules r CROSS JOIN LATERAL app.access(r.person_id, $1) a WHERE r.metric_id = $1 AND a.level >= 2`,
+        [metricId],
+      )
+    : [];
+  const speaking = new Set(allowed.map((r) => r.id));
   for (const rule of rules) {
-    if (rule.personId) {
-      const [row] = await tx.query<{ level: number }>('SELECT app.effective_level($1, $2) AS level', [
-        rule.personId,
-        metricId,
-      ]);
-      if (row!.level < 2) {
-        if (rule.alertId) await closeQuietly(tx, rule.alertId, rule.personId, now);
-        continue;
-      }
+    if (rule.personId && !speaking.has(rule.id)) {
+      if (rule.alertId) await closeQuietly(tx, rule.alertId, rule.personId, now);
+      continue;
     }
     const verdict =
       rule.kind === 'stale'

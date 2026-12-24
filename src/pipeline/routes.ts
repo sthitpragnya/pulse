@@ -157,8 +157,10 @@ export function routes(deps: AppDeps): Hono {
     // Other people's names need the organization's view. Read first: what the person may see is checked last.
     const { owners, followers } = await deps.db.asOrg(c.get('orgId'), async (tx) => {
       const following = await tx.query<{ id: string }>(
-        `SELECT s.person_id AS id FROM subscriptions s JOIN persons p ON p.id = s.person_id
-         WHERE s.metric_id = $1 AND p.status = 'active' AND app.effective_level(p.id, $1) > 0`,
+        // Not app.effective_level: called once per row, it would plan app.access anew each time.
+        `SELECT DISTINCT s.person_id AS id FROM subscriptions s JOIN persons p ON p.id = s.person_id
+           CROSS JOIN LATERAL app.access(p.id, $1) a
+         WHERE s.metric_id = $1 AND p.status = 'active'`,
         [id],
       );
       return { owners: await people(tx, await ownerIds(tx, id)), followers: await people(tx, following.map((f) => f.id)) };

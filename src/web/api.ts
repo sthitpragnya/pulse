@@ -4,7 +4,7 @@ import type { ErrorCode } from '../contracts/access.ts';
 import { api, apiError } from '../contracts/api.ts';
 
 type Api = typeof api;
-export type Route = keyof Api;
+type Route = keyof Api;
 export type Reply<R extends Route> = z.output<Api[R]['response']>;
 
 export class Failure extends Error {

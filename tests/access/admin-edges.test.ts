@@ -103,7 +103,7 @@ it('a new group or everyone grant on a metric with a restricted label is refused
   expect((await c.b.post('/api/admin/grants', forPerson(u.person, metric))).status).toBe(200);
 });
 
-it('access an admin gives themselves through a group is a self-grant (R96)', async () => {
+it('access an admin gives themselves through a group or everyone is a self-grant (R96)', async () => {
   const mark = async (run: () => Promise<unknown>) => (await c.audited(run)).entry.detail.self_grant;
   const u = await c.member();
   const metric = await c.metric('Through');
@@ -119,7 +119,7 @@ it('access an admin gives themselves through a group is a self-grant (R96)', asy
   expect(await mark(members(group, u.person))).toBeUndefined(); // leaves
   expect(await mark(grant(toGroup, 2))).toBeUndefined();
   expect(await mark(members(group, u.person, c.person))).toBe(true);
-  expect(await mark(grant({ kind: 'everyone' }, 1))).toBeUndefined();
+  expect(await mark(grant({ kind: 'everyone' }, 1))).toBe(true);
 });
 
 it('the last owner’s grant on a metric stays, unless the person is removed (R96)', async () => {

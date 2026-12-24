@@ -52,7 +52,7 @@ export const auditAction = z.enum([
   'settings.update',
 ]);
 
-export const periodName = z.enum([
+const periodName = z.enum([
   'last-24h', 'today', 'yesterday', 'last-7d', 'last-30d', 'this-week', 'last-week', 'month-to-date', 'last-month',
 ]);
 

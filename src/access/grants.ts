@@ -99,7 +99,7 @@ export function grantRoutes(app: Hono, deps: AppDeps) {
       }
       const [inGroup] = await tx.query('SELECT 1 FROM person_groups WHERE group_id = $1 AND person_id = $2', [made!.group_id, c.var.personId]);
       // From the stored row: an id in the request may be in capitals.
-      const self = made!.person_id === c.var.personId || !!inGroup;
+      const self = made!.person_id === c.var.personId || !!inGroup || made!.who_kind === 'everyone';
       await audit(tx, c.var.personId, 'grant.add', made!.id, { ...detail, ...(self && { self_grant: true }) });
       return shape(made!);
     });

@@ -977,8 +977,10 @@ test.describe('audit', () => {
     await grant({ kind: 'group', groupId: co.groups.Product }, { metricId: co.metrics.checkout }, 1);
     await grant({ kind: 'person', personId: co.people.priya }, { metricId: co.metrics.tickets }, 1);
     await api.patch(`/api/admin/groups/${co.groups.Product}`, { data: { memberIds: [co.people.maya, co.people.priya] } });
+    await grant({ kind: 'everyone' }, { metricId: co.metrics.dau }, 1);
     await open(page, 'audit');
-    const rows = page.getByRole('row');
+    await expect(row(page, 'Gave everyone See on Daily active users')).toContainText('Self-grant');
+    const rows = page.getByRole('row').filter({ hasNotText: 'Gave everyone' });
     await expect(rows.nth(1)).toContainText('Product');
     await expect(rows.nth(1)).toContainText('Self-grant'); // she joined a group that has grants (R96)
     await expect(rows.nth(2)).toContainText('Gave Priya See on Support tickets opened');

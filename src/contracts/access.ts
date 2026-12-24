@@ -7,7 +7,7 @@ import { api, type apiError, type auditAction } from './api.ts';
 export type Level = 0 | 1 | 2 | 3;
 
 export type ErrorCode = z.infer<typeof apiError>['error'];
-export type AuditAction = z.infer<typeof auditAction>;
+type AuditAction = z.infer<typeof auditAction>;
 
 /** app.ts turns these into `{ error: code, message? }`. `message` reaches the client, so it must be safe to show. */
 export class ApiError extends Error {

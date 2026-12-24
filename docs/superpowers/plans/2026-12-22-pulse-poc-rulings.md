@@ -283,8 +283,8 @@ later ruling changed an earlier one, only the current rule is written here.
   `granted by Priya, 12 Dec`. Web shows it as it is.
 - **R96 (Access).** A new group or everyone grant on a metric with a restricted label is refused like one on the label
   itself, and the answer names the label; grants made before the restriction stay, without effect, until it is lifted.
-  `self_grant` also marks a grant to a group the admin is in, and an admin adding themselves to a group that has grants.
-  Removing a metric's last Own grant to a person answers 409 `conflict`, as in R81; removing a person never does.
+  `self_grant` also marks a grant to everyone or to a group the admin is in, and an admin adding themselves to a group
+  that has grants. Removing a metric's last Own grant to a person answers 409 `conflict`, as in R81; removing a person never does.
 - **R97 (Access).** Access is still decided in `app.access` alone, which takes an optional metric so that a question about one
   metric costs only that metric's grants. `app.metric_owners` stays under 0.2 seconds with 500 people, 5,000 grants and a
   metric owned by a group of 500. An admin change waits at most 3 seconds for the organization's lock and then answers

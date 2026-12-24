@@ -12,7 +12,7 @@ export const SCOPES = [
 ];
 
 /** Never sleeps or resends by itself: the outbox does the retrying. */
-export const slackClient = (token?: string) =>
+const slackClient = (token?: string) =>
   new WebClient(token, { rejectRateLimitedCalls: true, retryConfig: { retries: 0 }, timeout: 10_000 });
 
 /** All that is kept of a failed Slack call: the library's errors can carry the request. */

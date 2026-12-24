@@ -8,7 +8,7 @@ type Reason = { via: string; level: Level; grantedBy: string | null; grantedAt: 
 type Explained = { metricId: string; name: string; level: Level; reasons: Reason[] };
 
 /** Only in asOrg, after checking that the caller is this person or an admin. app.access decides; this adds the names. */
-export async function explainAccess(tx: Tx, personId: string): Promise<Explained[]> {
+async function explainAccess(tx: Tx, personId: string): Promise<Explained[]> {
   const rows = await tx.query<Omit<Explained, 'reasons'> & { via: string; grantedBy: string; at: Date }>(
     // The date is a day in the zone of the person whose access it is.
     `SELECT m.id AS "metricId", m.name, a.level, by.name AS "grantedBy", g.created_at AS at,

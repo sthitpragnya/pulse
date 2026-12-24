@@ -94,7 +94,6 @@ function about(draft: string, tools: Tools, query: Query): string[] | null {
   return values.length || chartFor(tools, query) ? named : null;
 }
 
-
 /** jsonb refuses NUL and half a surrogate pair, both of which a model can write. */
 const storable = (s: string) => s.replaceAll('\0', '').toWellFormed();
 const json = (value: unknown) =>

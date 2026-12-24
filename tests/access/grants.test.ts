@@ -47,7 +47,7 @@ describe('grants', () => {
         for (const [entry, action] of [[made.entry, 'grant.add'], [gone.entry, 'grant.remove']] as const) {
           expect(entry).toMatchObject({ action, actor_person_id: c.person, target: made.result.id, detail: { level: 2 } });
           expect(entry.detail.name).toEqual(expect.any(String));
-          expect(entry.detail.self_grant).not.toBe(true);
+          expect(entry.detail.self_grant).toBe(who === everyone && action === 'grant.add' ? true : undefined); // everyone includes the admin
         }
       }
     }

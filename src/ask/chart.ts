@@ -39,7 +39,7 @@ function label(value: number, unit: string): string {
 }
 
 /** A value short enough for an axis: large ones as "IDR 1.25B". */
-export function shortValue(value: number, unit: string, digits?: number): string {
+function shortValue(value: number, unit: string, digits?: number): string {
   const size = Math.abs(value);
   if (size < 1e5 && !digits) return label(value, unit);
   const options: Intl.NumberFormatOptions = {

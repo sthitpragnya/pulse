@@ -17,7 +17,7 @@ export type Interpretation =
   | ({ kind: 'clarify'; period?: PeriodName } & Asked) // keeps what was asked for, for after the choice
   | { kind: 'unrelated' }
   | { kind: 'unsupported' }; // a period or comparison Pulse does not have
-export type Interpret = (
+type Interpret = (
   question: string,
   visible: MetricSummary[],
 ) => Promise<{ result: Interpretation; costUsd: number }>;

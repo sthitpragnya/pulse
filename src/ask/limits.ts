@@ -6,7 +6,7 @@ import type { Env } from '../lib/env.ts';
 import { log } from '../lib/log.ts';
 import { type Llm, MAX_OUTPUT_TOKENS } from './llm.ts';
 
-export const MAX_PER_HOUR = 30;
+const MAX_PER_HOUR = 30;
 
 /** Writes the log row before anything else happens, so a question counts even if it never finishes. Null when over. */
 export function startQuestion(
