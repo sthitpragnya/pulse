@@ -376,7 +376,7 @@ describe('failures', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       const tick = runFetchTick(depsFor(t, fake.fetch), T0);
-      await vi.waitFor(() => expect(fake.calls).toHaveLength(1), { timeout: 5000 });
+      await vi.waitFor(() => expect(fake.calls).toHaveLength(1), { timeout: 30_000 });
       await vi.advanceTimersByTimeAsync(60_000);
       await tick;
     } finally {

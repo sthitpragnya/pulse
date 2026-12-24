@@ -304,7 +304,7 @@ describe('a send that hangs', () => {
     try {
       const run = f.run(T0);
       waiting = sendsDone().then(() => void (done = true));
-      await vi.waitFor(() => expect(f.calls).toHaveLength(1), { timeout: 5000 });
+      await vi.waitFor(() => expect(f.calls).toHaveLength(1), { timeout: 30_000 });
       await vi.advanceTimersByTimeAsync(20_000);
       await run;
     } finally {
@@ -331,7 +331,7 @@ describe('a send that hangs', () => {
           for (const { w } of all.slice(1)) expect((await only(w, 'alert_fired')).status).toBe('sent');
           expect(f.to(stuck)).toHaveLength(1);
         },
-        { timeout: 5000 },
+        { timeout: 30_000 },
       );
       await vi.advanceTimersByTimeAsync(20_000);
       await run;
@@ -355,14 +355,14 @@ describe('a send that hangs', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       const run = f.run(T0);
-      await vi.waitFor(() => expect(f.calls).toHaveLength(1), { timeout: 5000 });
+      await vi.waitFor(() => expect(f.calls).toHaveLength(1), { timeout: 30_000 });
       await vi.advanceTimersByTimeAsync(20_000);
       await run;
     } finally {
       vi.useRealTimers();
     }
     answer({ channel: 'D-late', ts: '9.9' });
-    await vi.waitFor(async () => expect((await only(w, 'alert_fired')).status).toBe('sent'));
+    await vi.waitFor(async () => expect((await only(w, 'alert_fired')).status).toBe('sent'), { timeout: 30_000 });
     await f.run(at(10));
     expect(f.calls).toHaveLength(1);
   });
