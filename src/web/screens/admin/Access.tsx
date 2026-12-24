@@ -428,7 +428,7 @@ export function Ai(props: ScreenProps) {
                 }}
               >
                 <label className="ck"><input type="checkbox" name="on" defaultChecked={was.aiEnabled} /><strong>Answer questions with AI</strong></label>
-                <p className="mut">When it is off, exact commands such as “signups last-week” still work.</p>
+                <p className="mut">When it is off, exact commands such as “signups last week” still work.</p>
                 <Field
                   label="Monthly limit in US dollars"
                   name="cap"

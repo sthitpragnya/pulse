@@ -693,7 +693,15 @@ test.describe('ask', () => {
     await expect(alertBox(page)).toHaveCount(0);
     await co.sql('UPDATE app_settings SET ai_enabled = false');
     await ask(page, 'how are signups doing?');
-    await expect(page.getByText('AI is off. Try: signups last-week')).toBeVisible();
+    await expect(page.getByText('AI is off. Try: signups last week')).toBeVisible();
+    await page.reload();
+    // What the page suggests works without AI: the buttons, and the example in the box.
+    await page.getByRole('button', { name: /vs previous$/ }).click();
+    await expect(main(page)).toContainText(/previous last month/);
+    const box = page.getByLabel('Your question');
+    await ask(page, (await box.getAttribute('placeholder'))!);
+    await expect(main(page)).toContainText('Signups, last week:');
+    await expect(page.getByText('AI is off')).toHaveCount(0);
   });
 
   test('starts with questions to try, waits visibly, and explains a failure', async ({ page, co, signIn }) => {

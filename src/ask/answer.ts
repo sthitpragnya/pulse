@@ -21,7 +21,7 @@ const MAX_OPTIONS = 5;
 const MAX_IN_FLIGHT = 3; // per person, so one person cannot hold the database pool
 const DEADLINE_MS = 60_000;
 
-const TRY = 'Try: signups last-week';
+const TRY = 'Try: signups last week';
 const refused = (text: string): AskReply => ({ kind: 'refused', text });
 const AI_OFF = `AI is off. ${TRY}`;
 // The same for a hidden metric, an invented one and one that was just taken away.
@@ -246,13 +246,19 @@ export function createAsk(
         if (named.some((m) => m.id === metricId)) named = named.filter((m) => m.id === metricId); // chosen
         const { period, comparison } = command;
         const asked = { period, ...(comparison && { comparison }) };
+        // "churn last month" is also all of the name of a metric "Churn last month": ask, and never pick one in silence.
+        const typed = plain(question).replace(/ vs previous$/, '');
+        const whole = named.length ? all.filter((m) => [plain(m.name), plain(m.name).replaceAll('-', ' ')].includes(typed)) : [];
+        const chosen = whole.find((m) => m.id === metricId);
+        if (chosen) return template({ kind: 'query', metricIds: [chosen.id], ...asked, period: 'last-7d' }, false);
+        if (!named.some((m) => m.id === metricId)) named = [...whole, ...named];
         if (named.length > 1) {
           const some = named.slice(0, MAX_OPTIONS);
           const next = named[MAX_OPTIONS];
           const text =
             next &&
             `Which one do you mean? ${named.length} metrics have that name and these are the first ${MAX_OPTIONS}. ` +
-              `For another, ask with its slug, such as: ${next.slug} ${period}${comparison ? ' vs previous' : ''}`;
+              `For another, ask with its slug, such as: ${next.slug} ${period.replaceAll('-', ' ')}${comparison ? ' vs previous' : ''}`;
           return which(some, { kind: 'clarify', metricIds: some.map((m) => m.id), ...asked }, text);
         }
         if (named[0]) return template({ kind: 'query', metricIds: [named[0].id], ...asked }, false);

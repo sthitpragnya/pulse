@@ -14,7 +14,7 @@ type Turn = { said: string; question: string; reply?: Reply<'POST /api/ask'>; er
 type Metric = { id: string; name: string };
 
 /** Exact commands, so that they are answered with AI off too. */
-const TRY = [['last week', 'last-week'], ['this week', 'this-week'], ['last month vs previous', 'last-month vs previous']] as const;
+const TRY = ['last week', 'this week', 'last month vs previous'];
 
 function Chart({ spec }: { spec: ChartSpec }) {
   const [picked, setPicked] = useState<number>();
@@ -151,7 +151,7 @@ export function Ask({ me }: ScreenProps) {
             <strong>Try one of these</strong>
             <div className="acts">
               {data.metrics.slice(0, 3).map((m, i) => (
-                <button key={m.id} type="button" className="bt2" onClick={() => ask(`${m.name} ${TRY[i]![1]}`)}>{m.name} {TRY[i]![0]}</button>
+                <button key={m.id} type="button" className="bt2" onClick={() => ask(`${m.name} ${TRY[i]}`)}>{m.name} {TRY[i]}</button>
               ))}
             </div>
           </div>

@@ -141,6 +141,40 @@ describe('exact commands and names', () => {
     expect(model.calls).toHaveLength(0);
   });
 
+  it('finds a metric whose name ends in a period', async () => {
+    const w = await world(t);
+    await w.rename(w.p.signups, 'Churn last month');
+    const model = signups(w);
+    expect((await model.say(w.p.junior, 'churn last month last week')).text).toBe('Churn last month, last week: 40');
+    expect((await model.say(w.p.junior, 'churn last month last-week vs previous')).text).toContain('previous last week: 20');
+    expect(model.calls).toHaveLength(0);
+  });
+
+  it.each(['churn last week', 'churn last-week', 'churn last week vs previous'])(
+    'asks when %j is a metric with a period, and also begins with the name of another',
+    async (question) => {
+      const w = await world(t);
+      await w.rename(w.p.signups, 'Churn');
+      await w.rename(w.p.latency, question.includes('-') ? 'Churn last-week' : 'Churn last week');
+      const model = signups(w);
+      const reply = await model.say(w.p.junior, question);
+      expect(reply.kind).toBe('clarify');
+      expect((reply as { options: { metricId: string }[] }).options.map((o) => o.metricId).toSorted()).toEqual([w.p.signups, w.p.latency].toSorted());
+      const said = async (metricId: string) => (await model.say(w.p.junior, question, { metricId })).text;
+      expect(await said(w.p.signups)).toMatch(/^Churn, last week: 40/);
+      // It names no period, so it gets the one that a question without any gets.
+      expect(await said(w.p.latency)).toMatch(/^Churn last.week, last 7d: /);
+      expect(model.calls).toHaveLength(0);
+    },
+  );
+
+  it('does not hint at a metric the person cannot see', async () => {
+    const w = await world(t);
+    await w.rename(w.p.signups, 'Churn');
+    await w.rename(w.p.mrr, 'Churn last week');
+    expect((await signups(w).say(w.p.junior, 'churn last week')).text).toBe('Churn, last week: 40');
+  });
+
   it('collapses spaces in names as in the typed text', async () => {
     const w = await world(t);
     await w.rename(w.p.signups, 'Daily  signups');
@@ -175,7 +209,7 @@ describe('a model that fails part-way', () => {
     const w = await world(t);
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const reply = await w.ask({ interpret: { kind: 'qu' } }).say(w.p.junior, 'signups?');
-    expect(reply.text).toBe('AI is off. Try: signups last-week');
+    expect(reply.text).toBe('AI is off. Try: signups last week');
     expect(String(error.mock.calls[0])).toContain('ai_interpretation_unreadable');
     error.mockRestore();
   });
@@ -374,8 +408,8 @@ describe('more metrics of one name than can be offered', () => {
     const reply = await model.say(w.p.junior, 'orders last-week');
     expect((reply as { options: unknown[] }).options).toHaveLength(5);
     expect(reply.text).toContain('6 metrics have that name');
-    const slug = /such as: (\S+) last-week$/.exec(reply.text)![1]!;
-    expect((await model.say(w.p.junior, `${slug} last-week`)).text).toContain(`Orders (${slug}), last week:`);
+    const slug = /such as: (\S+) last week$/.exec(reply.text)![1]!;
+    expect((await model.say(w.p.junior, `${slug} last week`)).text).toContain(`Orders (${slug}), last week:`);
     expect(model.calls).toHaveLength(0);
   });
 });
@@ -428,6 +462,6 @@ describe('one value that is not the plain value of the period (R86)', () => {
       }
     });
     const reply = await signups(w).say(w.p.junior, 'orders last-week vs previous');
-    expect(reply.text).toMatch(/ last-week vs previous$/);
+    expect(reply.text).toMatch(/ last week vs previous$/);
   });
 });

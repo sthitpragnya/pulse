@@ -215,7 +215,7 @@ describe('a process that dies mid-call (R71)', () => {
   });
 });
 
-const AI_OFF = 'AI is off. Try: signups last-week';
+const AI_OFF = 'AI is off. Try: signups last week';
 const down = () => {
   throw new Error('the AI provider call failed with status 500');
 };
@@ -242,7 +242,7 @@ describe.each([
 
   it('compares when the command asks for it', async () => {
     const { w, model } = await setup();
-    const reply = await model.say(w.p.junior, 'signups last-week vs previous');
+    const reply = await model.say(w.p.junior, 'signups last week vs previous');
     for (const shown of ['40', '20', '100%']) expect(reply.text).toContain(shown);
   });
 

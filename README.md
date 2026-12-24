@@ -50,7 +50,7 @@ changes who you are.
 | <http://localhost:5180/auth/dev?email=viktor@fernhill.test> | Viktor, owner of a restricted metric | Monthly recurring revenue, which nobody else can see |
 | <http://localhost:5180/auth/dev?email=mara@fernhill.test> | Mara, the admin | People, Tools, Metrics, Access and Audit. She sees no values, as nobody has given her access to any. |
 
-In Ask, an exact command such as `signups last-week` or `orders last-week vs previous` is answered without an AI model, as
+In Ask, an exact command such as `signups last week` or `orders last week vs previous` is answered without an AI model, as
 Tomas or Ines. Anything freer says that AI is off, until one is set up below.
 
 The demo's values were made up when it was seeded, and no tool sends new ones, so today's figures age. The worker logs the
