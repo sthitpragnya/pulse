@@ -13,9 +13,9 @@ export type Grant = Reply<'GET /api/admin/grants'>['grants'][number];
 export type AdminMetric = Reply<'GET /api/admin/metrics'>['metrics'][number];
 export type Connection = Reply<'GET /api/admin/connections'>['connections'][number];
 type Own = Parameters<typeof words>[1];
-type Question = Omit<ComponentProps<typeof Confirm>, 'onYes' | 'onNo'> & { then: () => void };
+type Question = Omit<ComponentProps<typeof Confirm>, 'onYes' | 'onNo'> & { then: () => void; onNo?: () => void };
 /** `about` is what the question says will happen, to tell whether that is still so. */
-export type Asked = Omit<Question, 'then'> & { about: unknown };
+export type Asked = Omit<Question, 'then' | 'onNo'> & { about: unknown };
 
 export const whenDenied = (reload: ScreenProps['reload']) => (error: Failure) => {
   if (error.code !== 'forbidden') return;
@@ -82,6 +82,8 @@ export function useAdmin<T>({ reload }: Pick<ScreenProps, 'reload'>, load: (sign
         ...next,
         children: <>{again && <p><strong>This changed while you were deciding. Please look again.</strong></p>}{next.children}</>,
         then: () => settle(prepare, own, [...agreed, key(next)]),
+        // A key pressed twice can close it unseen.
+        onNo: () => setNote(<p role="status">Nothing was changed.</p>),
       });
       return undefined;
     }, own);
@@ -90,7 +92,7 @@ export function useAdmin<T>({ reload }: Pick<ScreenProps, 'reload'>, load: (sign
     say: setNote,
     message: <div className="note">{action.error ? <Failed error={action.error} own={own} /> : note}</div>,
     dialog: question && (
-      <Confirm key={question.title} {...question} onYes={() => { setQuestion(undefined); question.then(); }} onNo={() => setQuestion(undefined)} />
+      <Confirm key={question.title} {...question} onYes={() => { setQuestion(undefined); question.then(); }} onNo={() => { setQuestion(undefined); question.onNo?.(); }} />
     ),
   };
 }

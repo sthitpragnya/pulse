@@ -168,3 +168,18 @@ it('takes nothing new while it stops, also on a connection that is open already'
   expect(w.closed()).toBe(1);
   agent.destroy();
 });
+
+it('does not wait for a connection that is kept open after its last answer', async () => {
+  const w = await world();
+  const agent = new Agent({ keepAlive: true });
+  const headers = { cookie: await signIn(t.db, p.junior), 'content-type': 'application/json' };
+  const last = post(w.port, '/api/ask', { headers, body: '{"question":"signups yesterday"}' }, agent);
+  await begun(w);
+  const stopped = w.stop();
+  w.answer({ kind: 'refused', text: 'No such metric.' } as AskReply);
+  expect((await last).status).toBe(200);
+  const answered = performance.now();
+  await stopped;
+  expect(performance.now() - answered).toBeLessThan(2000); // Node keeps an idle connection for 5 s
+  agent.destroy();
+});

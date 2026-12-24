@@ -328,7 +328,8 @@ export const api = {
     ]),
   ),
   'GET /api/admin/metrics': route(empty, obj({ metrics: z.array(adminMetric) })),
-  'POST /api/admin/metrics': route(metricInput, obj({ metric: adminMetric })),
+  // requestId: the same for each try of one form, so that a try after a lost answer adds no second metric (conflict).
+  'POST /api/admin/metrics': route(obj({ ...metricInput.shape, requestId: id.optional() }), obj({ metric: adminMetric })),
   // A field left out changes nothing. ownerIds: adds and removes direct personal Own grants to match, and touches no
   // group or label grant. rules: one with an id is updated in place and keeps its alerts, one without is created, and
   // existing default rules left out are deleted. An id that is not a default rule of this metric is not_found.

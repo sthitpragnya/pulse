@@ -152,6 +152,8 @@ export function routes(deps: AppDeps): Hono {
 
   app.get('/api/metrics/:id', signedIn, async (c) => {
     const id = param(c, 'id');
+    // Before the slow reads: a longer wait for the 404 would tell a hidden metric from an invented one.
+    if (!(await deps.db.asPerson(c.get('personId'), (tx) => getMetric(tx, id)))) throw new NotFound();
     // Other people's names need the organization's view. Read first: what the person may see is checked last.
     const { owners, followers } = await deps.db.asOrg(c.get('orgId'), async (tx) => {
       const following = await tx.query<{ id: string }>(

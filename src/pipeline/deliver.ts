@@ -100,14 +100,17 @@ async function deliver(deps: AppDeps, row: Row, now: Date, blocked: Set<string>)
   if (!c) return;
   const ids = { orgId: row.org, outboxId: row.id };
   // Only while the claim is still this one: a removed person's row stays skipped, a re-claimed one is not ours.
-  const finish = (status: string, notBefore: Date | null = null, sent?: { channel: string; ts: string }) =>
-    deps.db.asOrg(row.org, (tx) =>
-      tx.query(
-        `UPDATE outbox SET status = $3, not_before = coalesce($4, not_before), slack_channel = $5, slack_ts = $6
-         WHERE id = $1 AND status = 'sending' AND claimed_at = $2`,
-        [row.id, now, status, notBefore, sent?.channel ?? null, sent?.ts ?? null],
-      ),
-    );
+  const finish = (status: string, notBefore: Date | null = null, sent?: { channel: string; ts: string }) => {
+    const record = () =>
+      deps.db.asOrg(row.org, (tx) =>
+        tx.query(
+          `UPDATE outbox SET status = $3, not_before = coalesce($4, not_before), slack_channel = $5, slack_ts = $6
+           WHERE id = $1 AND status = 'sending' AND claimed_at = $2`,
+          [row.id, now, status, notBefore, sent?.channel ?? null, sent?.ts ?? null],
+        ),
+      );
+    return record().catch(record); // a lost record sends the message again; done twice, it changes nothing
+  };
   const answered = async (result: Result) => {
     if (!('undeliverable' in result)) return finish('sent', null, result);
     log.error('message undeliverable', { ...ids, reason: result.undeliverable });

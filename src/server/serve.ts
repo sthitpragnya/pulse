@@ -21,7 +21,9 @@ export function serveApp(app: Hono, db: Db, address: Address, listening?: (port:
   /** Lets what runs end, then closes the database. After `answersMs` those who still wait are told to ask again. */
   async function stop(answersMs = 20_000, totalMs = 25_000): Promise<void> {
     stopping = true;
-    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    // close() ends the connections that are idle now; one whose last answer comes later would stay for 5 s.
+    const idle = setInterval(() => 'closeIdleConnections' in server && server.closeIdleConnections(), 200);
+    const closed = new Promise<void>((resolve) => server.close(() => resolve())).finally(() => clearInterval(idle));
     const ended = closed.then(answersDone).then(() => db.close());
     const within = (ms: number, work: Promise<unknown>) => {
       const { promise, resolve } = Promise.withResolvers<boolean>();

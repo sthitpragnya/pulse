@@ -205,12 +205,12 @@ export function Confirm({ title, children, yes, no, onYes, onNo }: {
     return () => clearTimeout(soon);
   }, [title]);
   return (
-    <dialog ref={dialog} aria-labelledby={id} onClose={onNo}>
+    <dialog ref={dialog} aria-labelledby={id} onClose={(e) => { if (e.currentTarget.returnValue !== 'yes') onNo(); }}>
       <div className="col">
         <h2 id={id}>{title}</h2>
         {children}
         <div className="acts">
-          <button type="button" className="red" aria-disabled={!ready} onClick={() => { if (ready) { dialog.current!.close(); onYes(); } }}>{yes}</button>
+          <button type="button" className="red" aria-disabled={!ready} onClick={() => { if (ready) { dialog.current!.close('yes'); onYes(); } }}>{yes}</button>
           <button type="button" className="bt2" ref={safe} onClick={() => dialog.current!.close()}>{no}</button>
         </div>
       </div>

@@ -1406,6 +1406,26 @@ test.describe('one press answers one question', () => {
     expect(await points()).toEqual([{ n: 0 }]);
   });
 
+  for (const key of ['Enter', 'Space']) {
+    test(`a double ${key} on the first question says that nothing was changed`, async ({ page, co }) => {
+      await attach(co, 'tickets', co.labels.finance);
+      const saves = sent(page, 'PATCH /api/admin/metrics');
+      await edit(page, 'Support tickets opened');
+      await tick(page, 'Labels', /restricted:finance/).uncheck();
+      await choice(page, 'Time zone').selectOption('Europe/Berlin');
+      await button(page, 'Save changes').click();
+      const yes = button(page, 'Take it off and save');
+      await expect(yes).toBeEnabled();
+      await yes.focus();
+      await page.keyboard.press(key);
+      await expect(page.getByRole('dialog', { name: /^Start the history/ })).toBeVisible();
+      await page.keyboard.press(key);
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+      await said(page, 'Nothing was changed.');
+      expect(saves).toEqual([]);
+    });
+  }
+
   test('yes is shown as disabled at first, keeps its focus, and works after that', async ({ page }) => {
     await page.clock.install();
     await open(page, 'people');
@@ -1454,6 +1474,25 @@ test('a save that got no answer in time says that it may have gone through', asy
   await page.clock.runFor(91_000);
   await expect(alertBox(page)).toContainText('No answer came. It may have gone through: check before you try again.');
   await expect(page.getByLabel('What it means')).toHaveValue('Accounts.');
+});
+
+test('a metric whose answer was lost is not added twice', async ({ page, co }) => {
+  await anyApi(page);
+  await pick(choice(page, 'Each number covers'), 'A moment');
+  await page.getByLabel('Path to the number').fill('data[*].late');
+  await button(page, 'Fetch preview').click();
+  await page.getByLabel('Name', { exact: true }).fill('Late jobs');
+  await page.route('**/api/admin/metrics', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    await route.fetch();
+    await route.abort();
+  });
+  await button(page, 'Save metric').click();
+  await expect(alertBox(page)).toContainText('Something went wrong');
+  await page.unroute('**/api/admin/metrics');
+  await button(page, 'Save metric').click();
+  await expect(alertBox(page)).toContainText('was added the first time');
+  expect(await co.sql("SELECT count(*)::int AS n FROM metrics WHERE org_id = $1 AND name = 'Late jobs'", [co.org])).toEqual([{ n: 1 }]);
 });
 
 test('cancelling an invitation does not remove somebody who has joined meanwhile', async ({ page, co, mailed, request }) => {

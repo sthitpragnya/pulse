@@ -310,7 +310,10 @@ test('quick returns to a tab do not pile up', async ({ page, co, signIn }) => {
   const asked: string[] = [];
   page.on('request', (r) => asked.push(new URL(r.url()).pathname));
   const release = await hold(page, '**/api/home');
-  for (let i = 0; i < 10; i++) {
+  const held = page.waitForRequest('**/api/home');
+  await lookAgain(page);
+  await held; // from here on something is always being loaded
+  for (let i = 0; i < 9; i++) {
     await lookAgain(page);
     await page.waitForTimeout(20);
   }

@@ -126,6 +126,13 @@ describe('hidden things', () => {
     expect([400, 404]).toContain((await s.owner(route, { ...params, id: 'not-a-uuid' }, body)).status);
   });
 
+  it('reads no owners or followers of a hidden metric, which would make its 404 slower than an unknown one’s', async () => {
+    const s = await setup();
+    const log: Query[] = [];
+    expect((await client(s.w.org, s.nobody, spyDb(t.db, log))('GET /api/metrics/:id', s.id)).status).toBe(404);
+    expect(log.filter((q) => q.role === 'org')).toEqual([]);
+  });
+
   it('wants a signed-in person on every route', async () => {
     const s = await setup();
     const params = { ...s.id, ruleId: randomUUID(), personId: randomUUID() };

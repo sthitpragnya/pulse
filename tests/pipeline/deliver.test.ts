@@ -367,6 +367,18 @@ describe('a send that hangs', () => {
     expect(f.calls).toHaveLength(1);
   });
 
+  it('tries once more to record a send whose record was cut off, so that it does not go out again', async () => {
+    const { w } = await fired();
+    const f = fake();
+    let cut = 0;
+    const db = spyDb(t.db, [], (sql) => sql.includes('slack_ts = $6') && cut++ === 0);
+    await f.run(T0, db);
+    expect(cut).toBe(2);
+    expect(await only(w, 'alert_fired')).toMatchObject({ status: 'sent', slack_ts: '1.0' });
+    await f.run(at(10));
+    expect(f.calls).toHaveLength(1);
+  });
+
   it('gives up on a row that never answers', async () => {
     const { w } = await fired();
     await w.run(`UPDATE outbox SET status = 'sending', claimed_at = $1, attempts = 4`, [T0]);

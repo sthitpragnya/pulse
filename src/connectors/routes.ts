@@ -445,6 +445,12 @@ export function routes(deps: AppDeps): Hono {
     const metric = await asAdmin(c, async (tx) => {
       // Locked, so that it cannot be removed while the source is added.
       const { kind } = live(await findConnection(tx, input.connectionId, true));
+      // The lock above also makes a second try wait for the first.
+      const [before] = await tx.query(
+        `SELECT 1 FROM audit_log WHERE action = 'metric.create' AND detail->>'requestId' = $1`,
+        [input.requestId ?? null],
+      );
+      if (before) throw new ApiError('conflict', 'This metric was added the first time. You find it in the list of metrics.');
       const config = parsed(connectorOf(kind).configSchema, input.config, 'These settings are for another connector');
       refuseWaiting(input.grain, input.rules ?? []);
       requireTimePath(input.grain, kind, config);
@@ -484,6 +490,7 @@ export function routes(deps: AppDeps): Hono {
         labelIds: input.labelIds ?? [],
         ownerIds: owners.added,
         ...(owners.self_grant && { self_grant: true }),
+        ...(input.requestId && { requestId: input.requestId }),
       });
       return adminMetric(tx, id);
     });

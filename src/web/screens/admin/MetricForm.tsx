@@ -264,6 +264,8 @@ function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAd
   const generic = connection.kind === 'generic';
   const removed = connection.id !== connectionId && all.connections.find((c) => c.id === connectionId);
   const zones = useState(() => timeZones(me.person.timeZone))[0];
+  // The same for every try of this form. Browsers have randomUUID on https and localhost only.
+  const [requestId] = useState(() => crypto.randomUUID?.());
 
   const [s, setSource] = useState<Source>({
     method: 'GET', url: '', headers: [{ name: '', value: '' }], body: '', valuePath: '', timestampPath: '', combine: 'sum',
@@ -315,6 +317,7 @@ function Add({ all, admin, me }: { all: All; admin: Pick<ReturnType<typeof useAd
     void admin.run(async () => {
       await call('POST /api/admin/metrics', {
         ...ask,
+        requestId,
         config: checkedConfig(config, grain, generic),
         name: fields.name!,
         description: fields.description!,

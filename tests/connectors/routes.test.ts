@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createFetchSource, connectors } from '../../src/connectors/registry.ts';
@@ -736,6 +737,27 @@ describe('day and week metrics need a timestamp path (R67)', () => {
     expect(onlyConfig).toMatchObject(refused);
     expect(await listed(instant.id)).toEqual(instant);
     expect(await listed(metric.id)).toEqual(metric);
+  });
+});
+
+describe('a metric sent again after a lost answer', () => {
+  it('is not added twice, also when both are on their way', async () => {
+    const connection = await connect();
+    const body = input(connection.id, { requestId: randomUUID() });
+    const replies = await Promise.all([1, 2].map(() => call(admin, 'POST', '/api/admin/metrics', body)));
+    expect(replies.map((r) => r.status).sort()).toEqual([200, 409]);
+    const again = await call(admin, 'POST', '/api/admin/metrics', { ...body, name: 'Changed since' });
+    expect(again).toMatchObject({ status: 409, json: { error: 'conflict', message: expect.stringContaining('was added the first time') } });
+    const names = (await ok('GET', '/api/admin/metrics')).metrics.map((m: { name: string }) => m.name);
+    expect(names.filter((n: string) => n === body.name || n === 'Changed since')).toEqual([body.name]);
+  });
+
+  it('is added again from a new form, or after a refusal', async () => {
+    const connection = await connect();
+    const body = input(connection.id, { requestId: randomUUID() });
+    expect((await call(admin, 'POST', '/api/admin/metrics', { ...body, cadenceSeconds: 61, grain: 'day' })).status).toBe(400);
+    await ok('POST', '/api/admin/metrics', body);
+    await ok('POST', '/api/admin/metrics', { ...body, requestId: randomUUID() });
   });
 });
 
