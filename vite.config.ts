@@ -7,5 +7,6 @@ export default defineConfig({
   root: 'src/web',
   plugins: [react()],
   build: { outDir: '../../dist/web', emptyOutDir: true },
-  server: { port: 5180, strictPort: true, proxy: { '/api': web, '/auth': web, '/slack': web } },
+  // With the slash: '/api' alone would also take the module /api.ts.
+  server: { port: 5180, strictPort: true, proxy: { '^/(api|auth|slack)/': web } },
 });

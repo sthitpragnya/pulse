@@ -86,7 +86,7 @@ async function seed() {
 
   type Demo = { input: object; base: number; growth: number; decimals?: number; owner: string; labelId: string; wave: number };
   const demos: Demo[] = [
-    { input: { name: 'Sign-ups', description: 'New accounts in the shop.', unit: 'count', grain: 'day', rollup: 'sum', synonyms: ['registrations'], rules: [{ kind: 'threshold', op: '<', threshold: 60, forMinutes: 0 }] }, base: 140, growth: 0.35, wave: 0.3, owner: tomas, labelId: company },
+    { input: { name: 'Signups', description: 'New accounts in the shop.', unit: 'count', grain: 'day', rollup: 'sum', synonyms: ['registrations'], rules: [{ kind: 'threshold', op: '<', threshold: 60, forMinutes: 0 }] }, base: 140, growth: 0.35, wave: 0.3, owner: tomas, labelId: company },
     { input: { name: 'Orders', description: 'Paid orders, without returns.', unit: 'count', grain: 'day', rollup: 'sum' }, base: 86, growth: 0.2, wave: 0.35, owner: tomas, labelId: company },
     { input: { name: 'Checkout conversion', description: 'Visits to the checkout that end in an order.', unit: 'percent', grain: 'day', rollup: 'avg' }, base: 0.41, growth: -0.08, decimals: 4, wave: 0.08, owner: tomas, labelId: company },
     { input: { name: 'API response time', description: 'Median time to answer, as the monitor sees it.', unit: 'ms', grain: 'instant', rollup: 'avg', synonyms: ['latency'], rules: [{ kind: 'threshold', op: '>', threshold: 400, forMinutes: 60 }] }, base: 180, growth: 0.05, wave: 0.25, owner: tomas, labelId: reliability },

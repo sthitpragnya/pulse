@@ -1,24 +1,20 @@
 // The server behind the browser tests: the real app and routes on a throwaway database, with fakes for everything
-// outside Pulse, and the built web app. Playwright starts it (playwright.config.ts). All composition is in `deps`:
-// replace it once src/server has a composition that takes its outside services.
+// outside Pulse, and the built web app. Playwright starts it (playwright.config.ts).
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
-import { serveStatic } from '@hono/node-server/serve-static';
 import * as webApi from '@slack/web-api';
 import { Hono } from 'hono';
-import { createSession } from '../../src/access/session.ts';
 import { createAsk } from '../../src/ask/answer.ts';
-import { renderPng } from '../../src/ask/chart.ts';
 import type { Llm } from '../../src/ask/llm.ts';
-import { connectors, createFetchSource } from '../../src/connectors/registry.ts';
+import { connectors } from '../../src/connectors/registry.ts';
 import type { ConnectorCtx, SafeFetch } from '../../src/contracts/connector.ts';
-import type { AppDeps } from '../../src/contracts/deps.ts';
 import { loadEnv } from '../../src/lib/env.ts';
 import { createApp } from '../../src/server/app.ts';
+import { buildDeps } from '../../src/server/deps.ts';
 import { CLIENT_ID, fakeGoogle, fakeMailer } from '../access/helpers.ts';
 import { fakeLlm, result } from '../ask/fake.ts';
 import { createTestDb } from '../helpers/db.ts';
@@ -122,17 +118,9 @@ const env = loadEnv({
 // Every test makes its own addresses, so the list of who may create an organization is a pattern here.
 env.signupAllowlist.includes = (email) => email.startsWith('founder-');
 
-const deps: AppDeps = {
-  db: t.db,
-  env,
-  mailer: mail.mailer,
-  session: createSession({ db: t.db, env }),
-  fetchSource: (...args) => createFetchSource(deps)(...args),
-  messenger: { sendDm: async () => ({ channel: 'D1', ts: '1.1' }) },
-  ask: (input) => createAsk(deps, llm)(input),
-  renderPng,
-};
-app = createApp(deps);
+const deps = buildDeps(env, { db: t.db, mailer: mail.mailer });
+deps.ask = createAsk(deps, llm);
+app = createApp(deps, dist);
 
 outside.get('/__test/mail', (c) => c.json(mail.sent.filter((m) => m.to === c.req.query('to')).map((m) => m.text)));
 // A customer's tool, for the generic connector, behind a key: 9 late yesterday and 5 today. With `note` it also sends that
@@ -167,11 +155,9 @@ outside.get('/__test/google', (c) => {
     <label><input type="checkbox" name="hd"> Company account</label>
     <input type="hidden" name="to" value="${c.req.query('to')!.replaceAll('&', '&amp;')}"><button>Allow</button></form>`);
 });
-outside.use('*', serveStatic({ root: dist }));
-outside.get('*', serveStatic({ root: dist, path: 'index.html' }));
 
 async function handle(request: Request, bindings: object): Promise<Response> {
-  if (!/^\/(api|auth|slack|healthz)(\/|$)/.test(new URL(request.url).pathname)) return outside.fetch(request, bindings);
+  if (new URL(request.url).pathname.startsWith('/__test/')) return outside.fetch(request, bindings);
   const response = await app.fetch(request, bindings);
   const to = response.headers.get('location') ?? '';
   const page = to.startsWith('https://accounts.google.com/') ? 'google' : to.startsWith('https://slack.com/') ? 'slack' : null;

@@ -3,9 +3,9 @@
 Pulse connects the tools your teams already use and sends every metric to the people who own or follow it, on Slack.
 Anyone can ask for a number in plain language, and nobody sees a metric they were not given access to.
 
-> **Status: proof of concept, in development.** The parts below are built, tested and run together as a web server and a
-> worker, but there are no screens yet. Google, Slack, the AI model and email have only been simulated so far, and the web
-> server does not start in production, as there is no mail service. Do not use it with real data yet.
+> **Status: proof of concept, in development.** Pulse is one app now: the screens, a web server and a worker. It has never
+> been connected to the real Google, Slack, an AI model or a mail service; those have only been simulated in tests. The web
+> server does not start in production yet, as there is no mail service. Do not use it with real data yet.
 
 ## What it does
 
@@ -19,7 +19,7 @@ Anyone can ask for a number in plain language, and nobody sees a metric they wer
   to named people only. Admins see no values by default, and every change is in the audit log.
 - **Many organizations, kept apart.** One app and one database, separated by Postgres row-level security.
 
-## Run it locally
+## Try it with the demo company
 
 You need Node 24 or later, and Docker.
 
@@ -32,18 +32,61 @@ NODE_ENV=development
 DATABASE_URL=postgres://pulse_app:pulse_app@127.0.0.1:5440/pulse
 DATABASE_OWNER_URL=postgres://pulse_owner:pulse_owner@127.0.0.1:5440/pulse
 PULSE_MASTER_KEY=$(openssl rand -base64 32)
+PULSE_DEV_LOGIN=1
 EOF
 
 npm run migrate
-npm run dev                     # web on http://localhost:5180, server on port 3100
+npm run seed-demo               # an invented company, Fernhill Bikes, with two months of numbers
+npm run dev                     # leave it running, and open one of the links below
 ```
 
-This starts the web server, the worker and Vite. The API answers, but the page is empty until the screens are built.
+`PULSE_DEV_LOGIN=1` lets these links sign you in without a password. It works only in development. Opening another link
+changes who you are.
+
+| Open this | You are | What to look at |
+|---|---|---|
+| <http://localhost:5180/auth/dev?email=tomas@fernhill.test> | Tomas, who owns metrics | Home with a firing alert, and the metric pages, where he can change limits |
+| <http://localhost:5180/auth/dev?email=ines@fernhill.test> | Ines, who may only look | Home with the three metrics she follows |
+| <http://localhost:5180/auth/dev?email=viktor@fernhill.test> | Viktor, owner of a restricted metric | Monthly recurring revenue, which nobody else can see |
+| <http://localhost:5180/auth/dev?email=mara@fernhill.test> | Mara, the admin | People, Tools, Metrics, Access and Audit. She sees no values, as nobody has given her access to any. |
+
+In Ask, an exact command such as `signups last-week` or `orders last-week vs previous` is answered without an AI model, as
+Tomas or Ines. Anything freer says that AI is off, until one is set up below.
+
+The demo's values were made up when it was seeded, and no tool sends new ones, so today's figures age. The worker logs the
+demo's digests and alert as undeliverable, because no Slack is connected.
+
+### The built app
+
+`npm run dev` serves the pages through Vite. To run what a deployment would run, stop it and start:
+
+```sh
+npm run build
+PULSE_BASE_URL=http://localhost:3100 npm run start:web     # and `npm run start:worker` in another terminal
+```
+
+Everything is then on <http://localhost:3100>, so use the links above with 3100 in place of 5180. Once built, the server
+on port 3100 keeps serving those pages also under `npm run dev`; the current ones are on port 5180.
+
+### Your own organization
+
+Set `PULSE_SIGNUP_ALLOWLIST` to your address, and open <http://localhost:5180/signup>. In development no mail is sent: the
+server prints it, with the link to confirm your address, in the terminal.
+
+### If your local database is older
+
+Until the first deployment, migrations are edited in place, and `npm run migrate` does not notice that. If pages fail with
+"internal" after an update, use a new database. This keeps the old one:
+
+```sh
+docker compose exec postgres createdb -U pulse_owner pulse_new
+```
+
+Then change `/pulse` to `/pulse_new` at the end of both addresses in `.env`, and run `npm run migrate` and
+`npm run seed-demo` again. To delete everything and start afresh instead, run `docker compose down -v`: it **deletes every
+local Pulse database** for good.
 
 `PULSE_MASTER_KEY` encrypts the stored credentials of connected tools. If you lose it, they cannot be read again.
-
-Until the first deployment, migrations are edited in place. If `npm run migrate` leaves you with an old schema, start again
-with `docker compose down -v`, which **deletes the local database**.
 
 ### Optional settings
 
@@ -64,9 +107,11 @@ Leave a whole group out to turn that feature off. A group that is only partly se
 | Command | What it does |
 |---|---|
 | `npm run check` | Type check and all tests. Postgres must be running. |
+| `npm run e2e` | Browser tests. Once before: `npx playwright install --with-deps chromium`. |
 | `npm run build` | Builds the web app into `dist/web` |
 | `npm run migrate` | Applies new database migrations |
-| `npm run seed-demo` | Fills an empty development database with an invented organization. To sign in to it, set `PULSE_DEV_LOGIN=1` in `.env`. |
+| `npm run seed-demo` | Fills an empty development database with the demo company |
+| `npm run dev` | Web server, worker and Vite, which reload when a file changes |
 | `npm run start:web`, `npm run start:worker` | Start one process |
 
 ## Where things are

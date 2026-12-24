@@ -1,3 +1,4 @@
+import './zod.ts';
 import { Component, type ComponentType, type ReactNode, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { call, session } from './api.ts';
