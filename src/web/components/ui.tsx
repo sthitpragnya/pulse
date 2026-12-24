@@ -193,17 +193,24 @@ export function Confirm({ title, children, yes, no, onYes, onNo }: {
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const safe = useRef<HTMLButtonElement>(null);
+  const [ready, setReady] = useState(false);
   useEffect(() => {
     dialog.current!.showModal();
     safe.current!.focus();
   }, []);
+  useEffect(() => {
+    // The second press of a double click was meant for what was here before.
+    setReady(false);
+    const soon = setTimeout(() => setReady(true), 500);
+    return () => clearTimeout(soon);
+  }, [title]);
   return (
     <dialog ref={dialog} aria-labelledby={id} onClose={onNo}>
       <div className="col">
         <h2 id={id}>{title}</h2>
         {children}
         <div className="acts">
-          <button type="button" className="red" onClick={() => { dialog.current!.close(); onYes(); }}>{yes}</button>
+          <button type="button" className="red" aria-disabled={!ready} onClick={() => { if (ready) { dialog.current!.close(); onYes(); } }}>{yes}</button>
           <button type="button" className="bt2" ref={safe} onClick={() => dialog.current!.close()}>{no}</button>
         </div>
       </div>

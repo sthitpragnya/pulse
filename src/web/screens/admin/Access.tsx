@@ -421,8 +421,10 @@ export function Ai(props: ScreenProps) {
                     });
                     setWas(now);
                     // The form holds what is saved, also what another admin changed: the next save compares with it (R110).
-                    (form.elements.namedItem('on') as HTMLInputElement).checked = now.aiEnabled;
-                    (form.elements.namedItem('cap') as HTMLInputElement).value = String(now.aiMonthlyCapUsd);
+                    // What was changed since it was sent stays.
+                    const [box, limit] = ['on', 'cap'].map((name) => form.elements.namedItem(name) as HTMLInputElement);
+                    if (box!.checked === aiEnabled) box!.checked = now.aiEnabled;
+                    if (limit!.value === cap) limit!.value = String(now.aiMonthlyCapUsd);
                     return <Say>{now.aiEnabled ? 'Saved.' : 'Saved. AI is off.'}</Say>;
                   });
                 }}

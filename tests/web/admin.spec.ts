@@ -4,7 +4,7 @@ import type { APIRequestContext, Locator, Page } from '@playwright/test';
 import { auditAction } from '../../src/contracts/api.ts';
 import { createOrg } from '../helpers/seed.ts';
 import {
-  act, checkScreen, type Company, expect, heading, hold, main, type MetricKey, refuse, seedCompany, serviceAccount, signInAs, tabTo, test,
+  act, checkScreen, type Company, expect, heading, hold, main, type MetricKey, PASSWORD, refuse, seedCompany, serviceAccount, signInAs, tabTo, test,
 } from './fixtures.ts';
 
 const PATHS = { people: '/admin/people', tools: '/admin/tools', metrics: '/admin/metrics', access: '/admin/access', audit: '/admin/audit' };
@@ -1195,6 +1195,7 @@ test.describe('every admin screen', () => {
     await expect(button(box, 'Keep Dev')).toBeFocused();
     await page.keyboard.press('Shift+Tab');
     await expect(button(box, 'Remove Dev')).toBeFocused();
+    await expect(button(box, 'Remove Dev')).toBeEnabled(); // it takes no press in the first half second
     await page.keyboard.press('Enter');
     await expect(row(page, co.email('dev'))).toHaveCount(0);
     // The button is gone, so the focus goes somewhere a person can go on from, not to the top of the document.
@@ -1375,6 +1376,110 @@ test.describe('another admin changes something meanwhile (R110)', () => {
     await page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')));
     await said(page, 'Status API was removed.');
   });
+});
+
+test.describe('one press answers one question', () => {
+  test('a double click on the first question does not answer the second, which deletes history', async ({ page, co }) => {
+    await attach(co, 'tickets', co.labels.finance);
+    const points = () => co.sql('SELECT count(*)::int AS n FROM datapoints WHERE metric_id = $1', [co.metrics.tickets]);
+    const saves = sent(page, 'PATCH /api/admin/metrics');
+    await edit(page, 'Support tickets opened');
+    await tick(page, 'Labels', /restricted:finance/).uncheck();
+    await choice(page, 'Time zone').selectOption('Europe/Berlin');
+    await button(page, 'Save changes').click();
+    const yes = button(page, 'Take it off and save');
+    await expect(yes).toBeEnabled();
+    const at = (await yes.boundingBox())!;
+    await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+    await page.mouse.down();
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+    await page.mouse.down();
+    await page.mouse.up();
+    await page.waitForTimeout(700);
+    const box = page.getByRole('dialog', { name: 'Start the history of Support tickets opened again?' });
+    await expect(box).toBeVisible();
+    expect(saves).toEqual([]);
+    expect(await points()).toEqual([{ n: 30 }]);
+    await button(box, 'Change it and start again').click();
+    await said(page, 'Changes to Support tickets opened saved.');
+    expect(await points()).toEqual([{ n: 0 }]);
+  });
+
+  test('yes is shown as disabled at first, keeps its focus, and works after that', async ({ page }) => {
+    await page.clock.install();
+    await open(page, 'people');
+    await expect(button(page, 'Remove Dev')).toBeVisible();
+    await page.clock.pauseAt(Date.now() + 60_000);
+    await button(page, 'Remove Dev').click();
+    const box = page.getByRole('dialog');
+    const yes = button(box, 'Remove Dev');
+    await expect(yes).toBeDisabled();
+    await expect(button(box, 'Keep Dev')).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(yes).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(box).toBeVisible();
+    await page.clock.runFor(500);
+    await expect(yes).toBeEnabled();
+    await expect(yes).toBeFocused();
+    await page.keyboard.press('Enter');
+    await said(page, 'Dev was removed.');
+  });
+
+  test('a slow read does not put its question in the place of another', async ({ page }) => {
+    await open(page, 'people');
+    const release = await hold(page, '**/api/admin/groups');
+    const box = page.getByRole('dialog');
+    await button(page, 'Delete Product').click();
+    await button(page, 'Remove Dev').click();
+    await said(page, 'One moment');
+    await expect(box).toHaveCount(0);
+    release();
+    await expect(box).toContainText('Delete the Product group?');
+    await button(box, 'Keep it').click();
+    await button(page, 'Remove Dev').click();
+    await expect(box).toContainText('Remove Dev from Brindlemoor?');
+  });
+});
+
+test('a save that got no answer in time says that it may have gone through', async ({ page }) => {
+  await page.clock.install();
+  await edit(page, 'Signups');
+  await page.getByLabel('What it means').fill('Accounts.');
+  await page.route('**/api/admin/metrics/*', (route) => (route.request().method() === 'PATCH' ? undefined : route.fallback()));
+  const asked = page.waitForRequest((r) => r.method() === 'PATCH');
+  await button(page, 'Save changes').click();
+  await asked;
+  await page.clock.runFor(91_000);
+  await expect(alertBox(page)).toContainText('No answer came. It may have gone through: check before you try again.');
+  await expect(page.getByLabel('What it means')).toHaveValue('Accounts.');
+});
+
+test('cancelling an invitation does not remove somebody who has joined meanwhile', async ({ page, co, mailed, request }) => {
+  const email = `tomas-${co.tag}@a.test`;
+  await page.request.post('/api/admin/people', { data: { email } });
+  await open(page, 'people');
+  await button(page, `Cancel invitation for ${email}`).click();
+  const token = new URLSearchParams(new URL(await mailed(email, '/invite')).hash.slice(1)).get('token');
+  expect((await request.post('/auth/accept-invite', { data: { token, name: 'Tomas', password: PASSWORD } })).ok()).toBe(true);
+  await button(page.getByRole('dialog'), 'Cancel invitation').click();
+  await expect(alertBox(page)).toContainText('has joined meanwhile');
+  expect(await co.sql('SELECT status FROM persons WHERE email = $1', [email])).toEqual([{ status: 'active' }]);
+});
+
+test('an AI limit typed while a save is running is kept', async ({ page, co }) => {
+  await tab(page, 'AI');
+  const cap = page.getByLabel('Monthly limit in US dollars');
+  await cap.fill('30');
+  const release = await hold(page, '**/api/admin/settings');
+  await button(page, 'Save AI settings').click();
+  await cap.fill('45');
+  release();
+  await said(page, 'Saved.');
+  await expect(cap).toHaveValue('45');
+  await button(page, 'Save AI settings').click();
+  await expect.poll(() => co.sql('SELECT ai_monthly_cap_usd AS cap FROM app_settings')).toEqual([{ cap: 45 }]);
 });
 
 test('a restricted label says beside it who loses access', async ({ page }) => {

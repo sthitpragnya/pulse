@@ -256,7 +256,8 @@ export const api = {
   // An invited email gets a new invitation and the old link stops working; an active person is a conflict.
   'POST /api/admin/people': route(obj({ email, isAdmin: z.boolean().optional() }), obj({ person })),
   'PATCH /api/admin/people/:id': route(obj({ isAdmin: z.boolean() }), obj({ person })),
-  'DELETE /api/admin/people/:id': route(empty, empty),
+  /** `invited`: only while the person has not joined, or 409. */
+  'DELETE /api/admin/people/:id': route(obj({ invited: z.literal(true).optional() }), empty),
   'GET /api/admin/groups': route(empty, obj({ groups: z.array(group) })),
   'POST /api/admin/groups': route(obj({ name }), obj({ group })),
   'PATCH /api/admin/groups/:id': route(obj({ name: name.optional(), memberIds: z.array(id).optional() }), obj({ group })),
